@@ -72,11 +72,11 @@ class Store:
 
 # 全局配置：面板与 CLI 的设置
 CONFIG = Store(env.CONFIG_FILE, defaults={
-    "emby_url": "http://192.168.31.100:8096",
+    "emby_url": "http://192.168.1.100:8096",
     "emby_token": "",
     # 工具与影视同机运行，优先走回环地址（更快、不依赖局域网）
     "media_base": "http://127.0.0.1:5666",
-    "media_host": "192.168.31.100",
+    "media_host": "192.168.1.100",
     "webhook_token": "",
     "sync_enabled": True,
     "sync_images": ["Primary", "Backdrop", "Logo"],

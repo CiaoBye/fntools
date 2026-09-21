@@ -54,7 +54,7 @@ class EmbyPosterSync(Patch):
         requires_modules=["requests"],
         config_schema={
             "emby_url": {"type": "string", "title": "Emby 地址",
-                         "default": "http://192.168.31.100:8096"},
+                         "default": "http://192.168.1.100:8096"},
             "emby_token": {"type": "string", "title": "Emby API Key",
                            "description": "Emby 后台 → 高级 → API 密钥", "secret": True},
             "media_base": {"type": "string", "title": "飞牛影视地址",

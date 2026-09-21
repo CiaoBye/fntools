@@ -25,6 +25,35 @@ ck() {
     fi
 }
 
+# 轮询等待服务就绪：服务启动需要加载配置、注册补丁并初始化，
+# 实测冷启动可达 5 秒（首次运行还要编译 .pyc）。此前写死 sleep 1，
+# 会让紧随其后的 HTTP 断言偶发失败 —— 不是功能坏了，是等待不够。
+# 参数：最长等待秒数（默认 30）。
+wait_ready() {
+    local limit="${1:-30}" i=0
+    while [ "$i" -lt "$limit" ]; do
+        if curl -sf -m 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 轮询等待端口真正释放（stop 后连接应立即被拒绝）
+wait_down() {
+    local limit="${1:-20}" i=0
+    while [ "$i" -lt "$limit" ]; do
+        if ! curl -sf -m 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}
+
 section() { echo; echo "${CYN}── $1 ──${RST}"; }
 
 run_main() {
@@ -59,12 +88,12 @@ ck "未运行时 status 返回 3" test $? -eq 3
 section "启动"
 run_main start
 ck "start 返回 0" test $? -eq 0
-sleep 1
+ck "服务在 30 秒内就绪" wait_ready 60
 run_main status
 ck "启动后 status 返回 0" test $? -eq 0
 ck "HTTP 服务可响应" bash -c "curl -sf -m 5 http://127.0.0.1:${PORT}/api/health >/dev/null"
 ck "健康检查返回 ok" bash -c "curl -s -m 5 http://127.0.0.1:${PORT}/api/health | grep -q '\"ok\": true'"
-ck "补丁清单接口可用" bash -c "curl -s -m 5 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
+ck "补丁清单接口可用" bash -c "curl -s -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
 
 # ---- 3. 幂等启动 ------------------------------------------------------------
 section "重复启动（幂等）"
@@ -74,7 +103,7 @@ ck "服务未被重复拉起" bash -c "curl -sf -m 5 http://127.0.0.1:${PORT}/ap
 
 # ---- 4. 端口冲突保护 --------------------------------------------------------
 section "端口冲突保护"
-run_main stop >/dev/null 2>&1; sleep 1
+run_main stop >/dev/null 2>&1; wait_down 40
 python3 -m http.server "${PORT}" --bind 127.0.0.1 >/dev/null 2>&1 &
 BLOCKER=$!
 sleep 1.5
@@ -87,12 +116,13 @@ sleep 1
 
 # ---- 5. 停止 ---------------------------------------------------------------
 section "停止"
-run_main start >/dev/null 2>&1; sleep 1
+run_main start >/dev/null 2>&1
+ck "重新启动后服务就绪" wait_ready 60
 run_main stop
 ck "stop 返回 0" test $? -eq 0
+ck "端口已释放（连接被拒绝）" wait_down 40
 run_main status
 ck "停止后 status 返回 3" test $? -eq 3
-ck "端口已释放" bash -c "! curl -sf -m 3 http://127.0.0.1:${PORT}/api/health >/dev/null 2>&1"
 ck "PID 文件已清理" test ! -f "${WORK}/var/app.pid"
 
 # ---- 6. 日志 ---------------------------------------------------------------

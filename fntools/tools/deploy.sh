@@ -82,6 +82,7 @@ run_test "无头像演员" "python3 tests/test_hide_no_avatar_actors.py"
 run_test "音乐封面增强" "python3 tests/test_music_artist_enhancer.py"
 run_test "UI与静默认证" "python3 tests/test_ui_and_silent_auth.py"
 run_test "启动兜底与缓存" "python3 tests/test_ui_boot_and_cache.py"
+run_test "探测超时" "python3 tests/test_emby_probe_timeout.py"
 
 # ---- 3. 打包 ---------------------------------------------------------------
 step "打包 .fpk"

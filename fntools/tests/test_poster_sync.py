@@ -514,8 +514,8 @@ def _run_credential_kinds() -> tuple[int, int]:
        MediaClient("http://x", "Cookie: a=1; b=2")._auth_headers() == {"Cookie": "a=1; b=2"})
     ck("空凭据不带认证头", MediaClient("http://x", "")._auth_headers() == {})
 
-    for inp, exp in [("http://192.168.31.100:5666/v", "http://192.168.31.100:5666"),
-                     ("http://192.168.31.100:5666/v/api/v1", "http://192.168.31.100:5666"),
+    for inp, exp in [("http://192.168.1.100:5666/v", "http://192.168.1.100:5666"),
+                     ("http://192.168.1.100:5666/v/api/v1", "http://192.168.1.100:5666"),
                      ("127.0.0.1:5666", "http://127.0.0.1:5666")]:
         ck(f"base 规范化 {inp} → {exp}", normalize_base(inp) == exp,
            f"实际 {normalize_base(inp)}")

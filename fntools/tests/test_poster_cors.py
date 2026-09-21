@@ -9,8 +9,8 @@ class CorsTests(unittest.TestCase):
  def test_only_media_origins_are_allowed(self):
   store.CONFIG.set('media_base','http://127.0.0.1:5666')
   handler=Handler.__new__(Handler)
-  for origin,expected in [('http://192.168.31.100:5666',True),('http://127.0.0.1:5666',True),('http://evil.test:5666',False),('http://192.168.31.100:9999',False),('https://192.168.31.100:5666',False),('null',False),('http://user@192.168.31.100:5666',False)]:
-   handler.headers={'Host':'192.168.31.100:18080','Origin':origin}
+  for origin,expected in [('http://192.168.1.100:5666',True),('http://127.0.0.1:5666',True),('http://evil.test:5666',False),('http://192.168.1.100:9999',False),('https://192.168.1.100:5666',False),('null',False),('http://user@192.168.1.100:5666',False)]:
+   handler.headers={'Host':'192.168.1.100:18080','Origin':origin}
    self.assertEqual(bool(handler._poster_origin()),expected,origin)
  def test_tmdb_credential_is_masked(self):
   store.CONFIG.set('tmdb_token','secret-token-for-testing')
@@ -103,7 +103,7 @@ class CorsTests(unittest.TestCase):
  def test_preview_cors_allowed_for_valid_origin(self):
   store.CONFIG.set('media_base','http://127.0.0.1:5666')
   handler=Handler.__new__(Handler)
-  handler.headers={'Host':'192.168.31.100:18080','Origin':'http://192.168.31.100:5666'}
+  handler.headers={'Host':'192.168.1.100:18080','Origin':'http://192.168.1.100:5666'}
   handler.path='/api/fanart-preview'
   handler.command='GET'
   handler.send_response=Mock()
@@ -112,5 +112,5 @@ class CorsTests(unittest.TestCase):
   handler.wfile=Mock()
   handler._send(200,b'fake','image/jpeg')
   headers=dict(call.args for call in handler.send_header.call_args_list)
-  self.assertEqual(headers.get('Access-Control-Allow-Origin'),'http://192.168.31.100:5666')
+  self.assertEqual(headers.get('Access-Control-Allow-Origin'),'http://192.168.1.100:5666')
 if __name__=='__main__':unittest.main()

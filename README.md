@@ -105,7 +105,7 @@ POST /v/api/v2/user/loginByPassword
 
 ```
 ── 外部服务 ────────────────────────────
-  ✓ Emby http://192.168.31.100:8096  AyuanEmby 4.10.0.22
+  ✓ Emby http://192.168.1.100:8096  MyEmby 4.10.0.22
   ✓ 飞牛影视 http://127.0.0.1:5666  版本 0.9.8
   • 影视 Token 未配置
 ── 建议 ────────────────────────────────
@@ -308,18 +308,19 @@ bash tools/deploy.sh --verify
 
 ## 测试
 
-当前本地测试共 **410 项**，分布在 16 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
+当前本地测试共 **418 项**，分布在 17 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
 
 ```bash
 # 内核与框架
 python3 tests/test_core.py                    # 82 项：内核（备份/回滚/漂移/去重）
 python3 tests/test_patch_transaction.py       #  9 项：补丁事务
-bash    tests/test_lifecycle.sh               # 16 项：应用启停（cmd/main）
+bash    tests/test_lifecycle.sh               #  18 项：应用启停（cmd/main）
 
 # 补丁 1：Emby 海报同步
 python3 tests/test_poster_sync.py             # 152 项：完整链路（mock Emby + mock 影视）
 python3 tests/test_sync_retry.py              #   6 项：失败重试与轮询兜底
-python3 tests/test_media_contract.py          #  11 项：影视接口契约
+python3 tests/test_media_contract.py          #  11 项：影视接口契约（含 photo_type 单复数）
+python3 tests/test_emby_probe_timeout.py      #   6 项：Emby 探测超时（不得拖慢启动）
 
 # 补丁 2：海报三源切换
 python3 tests/test_tmdb_poster.py             #  15 项：TMDB 图片源（部分需要 Node.js）

@@ -126,11 +126,19 @@ def parse_webhook(payload: dict) -> WebhookEvent | None:
 
 
 class EmbyClient:
+    #: 连通性探测的超时。刻意远小于 `timeout`：
+    #: 补丁的 `check()` 会在**服务启动路径**上同步执行，若 Emby 离线或地址不可达，
+    #: 30 秒的连接超时会让服务整整 30 秒不监听端口 ——
+    #: 前端 iframe 表现为打不开或白屏，用户以为应用坏了。
+    #: 探测只回答「能不能连上」，3 秒足够；真正同步图片仍走完整的 `timeout`。
+    PROBE_TIMEOUT = 3
+
     def __init__(self, base: str, token: str = "", *, timeout: int = 30,
-                 user_id: str = ""):
+                 user_id: str = "", probe_timeout: int | None = None):
         self.base = base.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.probe_timeout = self.PROBE_TIMEOUT if probe_timeout is None else probe_timeout
         self.user_id = user_id
 
     # ---- 基础请求 -----------------------------------------------------------
@@ -140,7 +148,8 @@ class EmbyClient:
             h["X-Emby-Token"] = self.token
         return h
 
-    def api(self, path: str, params: dict | None = None) -> tuple[bool, Any, str]:
+    def api(self, path: str, params: dict | None = None,
+            timeout: float | None = None) -> tuple[bool, Any, str]:
         q = dict(params or {})
         if self.token:
             q["api_key"] = self.token
@@ -149,7 +158,7 @@ class EmbyClient:
             url += "?" + urllib.parse.urlencode(q)
         req = urllib.request.Request(url, headers=self._headers())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 return True, json.loads(resp.read().decode("utf-8")), ""
         except urllib.error.HTTPError as exc:
             return False, None, f"HTTP {exc.code}"
@@ -209,7 +218,8 @@ class EmbyClient:
             return None, str(exc)
 
     def test(self) -> tuple[bool, str]:
-        ok, data, err = self.api("/System/Info")
+        """连通性探测：使用短超时，避免拖慢服务启动与补丁状态检查。"""
+        ok, data, err = self.api("/System/Info", timeout=self.probe_timeout)
         if not ok:
             return False, err or "连接失败"
         name = (data or {}).get("ServerName", "")
