@@ -314,6 +314,36 @@ bash tools/deploy.sh --verify
 飞牛的安装接口需要登录态，这一步无法脚本化。
 安装后可用 `fntools doctor` 做环境自检。
 
+### 发版流程（版本说明会自动同步）
+
+版本说明原本散落在四处（`CHANGELOG.md`、`manifest` 的 `changelog`、
+`wizard/install`、`wizard/upgrade`），手工同步必然会漏 —— 曾经就出现过
+「装完新版本，安装页面还在讲三个版本前的功能」。
+
+现在以 `CHANGELOG.md` 为唯一事实来源：
+
+```
+CHANGELOG.md  →  tools/sync_wizard_changelog.py  →  wizard/install + wizard/upgrade
+                            ↑
+                  tools/deploy.sh 打包前自动执行并校验
+```
+
+**发版时只需要做两件事**：写好 `CHANGELOG.md` 的新版本条目、把 `manifest` 与
+`env.py` 的版本号 +1，然后跑 `bash tools/deploy.sh`。
+若版本说明与 CHANGELOG 不一致，部署会**直接中止**，不会打出说明过期的包。
+
+```bash
+python3 tools/sync_wizard_changelog.py          # 手动同步（通常不需要）
+python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
+```
+
+### 升级后自动重启
+
+安装/升级回调会调用 `cmd/main restart` 拉起新代码，并校验运行版本是否已切换
+（`/api/health` 返回的 version 与期望值比对），未切换时写入飞牛弹窗日志。
+此前回调只重新写入补丁文件而不重启，服务会继续跑旧代码 ——
+表现为「装完新版本必须手动停用再启用才生效」。
+
 > **改了 `app/ui/` 下的前端脚本后必须重新打包**：注入脚本由服务进程从
 > 安装目录读取（`/usr/local/apps/@appcenter/fntools/ui/`），
 > 只改本地源码不重装，飞牛音乐页面拿到的仍是旧版本。
@@ -326,13 +356,13 @@ bash tools/deploy.sh --verify
 
 ## 测试
 
-当前本地测试共 **423 项**，分布在 17 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
+当前本地测试共 **442 项**，分布在 18 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
 
 ```bash
 # 内核与框架
 python3 tests/test_core.py                    # 82 项：内核（备份/回滚/漂移/去重）
 python3 tests/test_patch_transaction.py       #  9 项：补丁事务
-bash    tests/test_lifecycle.sh               #  18 项：应用启停（cmd/main）
+bash    tests/test_lifecycle.sh               #  23 项：应用启停与重启（cmd/main）
 
 # 补丁 1：Emby 海报同步
 python3 tests/test_poster_sync.py             # 152 项：完整链路（mock Emby + mock 影视）
@@ -353,6 +383,7 @@ python3 tests/test_hide_no_avatar_actors.py   #  10 项：无头像演员过滤
 python3 tests/test_music_artist_enhancer.py   #  15 项：音乐封面增强（多源/强制刷新/体检）
 python3 tests/test_ui_and_silent_auth.py      #   4 项：面板与静默认证
 python3 tests/test_ui_boot_and_cache.py       #  21 项：前端脚本契约 + 启动兜底 + 缓存策略
+python3 tests/test_wizard_and_restart.py      #  11 项：向导文案一致性 + 升级自动重启
 ```
 
 **`test_core.py`（内核）**

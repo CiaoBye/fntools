@@ -224,6 +224,16 @@ case "$1" in
         stop_process
         exit $?
         ;;
+    restart)
+        # 升级/安装回调专用：先把运行中的旧进程停掉再拉起，
+        # 否则 start_process 会因「已在运行」直接跳过，服务仍在跑旧代码 ——
+        # 这正是「装完新版本要手动停用再启用才生效」的原因。
+        log_msg "重启服务（升级/安装后应用新代码）..."
+        stop_process
+        sleep 1
+        start_process
+        exit $?
+        ;;
     status)
         if status; then
             exit 0
@@ -232,7 +242,7 @@ case "$1" in
         fi
         ;;
     *)
-        echo "用法: $0 {start|stop|status}"
+        echo "用法: $0 {start|stop|restart|status}"
         exit 1
         ;;
 esac

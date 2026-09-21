@@ -130,6 +130,19 @@ section "生命周期日志"
 ck "生成了生命周期日志" test -f "${WORK}/var/logs/lifecycle.log"
 ck "日志记录了启动与停止" bash -c "grep -q '启动服务' '${WORK}/var/logs/lifecycle.log' && grep -q '已停止' '${WORK}/var/logs/lifecycle.log'"
 
+# ---- 7. 重启（升级/安装回调依赖它来应用新代码）-------------------------------
+section "重启服务"
+run_main start >/dev/null 2>&1
+ck "重启前服务就绪" wait_ready 60
+OLD_PID="$(cat "${WORK}/var/app.pid" 2>/dev/null)"
+run_main restart
+ck "restart 返回 0" test $? -eq 0
+ck "重启后服务就绪" wait_ready 60
+NEW_PID="$(cat "${WORK}/var/app.pid" 2>/dev/null)"
+ck "进程已更换（不是复用旧进程）" test -n "${NEW_PID}" -a "${NEW_PID}" != "${OLD_PID}"
+ck "旧进程已退出" bash -c "! kill -0 ${OLD_PID} 2>/dev/null"
+run_main stop >/dev/null 2>&1; wait_down 40
+
 # ---- 结果 ------------------------------------------------------------------
 echo
 if [ "${FAIL}" -eq 0 ]; then

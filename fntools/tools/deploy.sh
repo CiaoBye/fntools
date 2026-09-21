@@ -40,15 +40,37 @@ echo "${BLD}FnTools 部署${RST}"
 echo "  版本 ${VERSION}    作者 ${MAINTAINER}"
 echo "  远端 ${HOST}:${REMOTE_DIR}"
 
-# ---- 1. 同步源码 ------------------------------------------------------------
+# ---- 1. 同步版本说明（CHANGELOG → 安装/升级向导）-----------------------------
+step "同步版本说明到向导"
+if out=$(python3 "${ROOT}/tools/sync_wizard_changelog.py" 2>&1); then
+    ok "$(echo "$out" | tail -1)"
+else
+    bad "版本说明同步失败"
+    echo "$out" | tail -10
+    exit 1
+fi
+if out=$(python3 "${ROOT}/tools/sync_wizard_changelog.py" --check 2>&1); then
+    ok "一致性校验通过"
+else
+    bad "向导与 CHANGELOG 不一致"
+    echo "$out" | tail -10
+    exit 1
+fi
+
+# ---- 2. 同步源码 ------------------------------------------------------------
 step "同步源码到 NAS"
 ssh "$HOST" "mkdir -p '${REMOTE_DIR}'"
 rsync -az --delete \
     --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
     -e ssh "${ROOT}/" "${HOST}:${REMOTE_DIR}/"
-ok "已同步"
+# CHANGELOG 在仓库根目录（fntools 的上一层），rsync 只同步了 fntools/ 的内容。
+# 版本说明的同步与校验都要读它，缺了会让远程测试整批失败。
+if [ -f "${ROOT}/../CHANGELOG.md" ]; then
+    scp -q "${ROOT}/../CHANGELOG.md" "${HOST}:${REMOTE_DIR}/CHANGELOG.md"
+fi
+ok "已同步（含 CHANGELOG）"
 
-# ---- 2. 跑测试 --------------------------------------------------------------
+# ---- 3. 跑测试 --------------------------------------------------------------
 step "在 NAS 上运行测试"
 run_test() {
     local name="$1" cmd="$2"
@@ -83,8 +105,9 @@ run_test "音乐封面增强" "python3 tests/test_music_artist_enhancer.py"
 run_test "UI与静默认证" "python3 tests/test_ui_and_silent_auth.py"
 run_test "启动兜底与缓存" "python3 tests/test_ui_boot_and_cache.py"
 run_test "探测超时" "python3 tests/test_emby_probe_timeout.py"
+run_test "向导与重启" "python3 tests/test_wizard_and_restart.py"
 
-# ---- 3. 打包 ---------------------------------------------------------------
+# ---- 4. 打包 ---------------------------------------------------------------
 step "打包 .fpk"
 ssh "$HOST" "cd '${REMOTE_DIR}' && \
     find . -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null; \
@@ -98,13 +121,13 @@ if [ "${PYCACHE_COUNT}" != "0" ]; then
 fi
 ok "打包完成，包内容干净"
 
-# ---- 4. 下载到本地 ---------------------------------------------------------
+# ---- 5. 下载到本地 ---------------------------------------------------------
 step "下载到本地"
 scp -q "${HOST}:${REMOTE_DIR}/fntools.fpk" "${LOCAL_FPK}"
 SIZE=$(wc -c < "${LOCAL_FPK}" | tr -d ' ')
 ok "$(basename "${LOCAL_FPK}")  ${SIZE} 字节"
 
-# ---- 5. 可选的安装状态验证 --------------------------------------------------
+# ---- 6. 可选的安装状态验证 --------------------------------------------------
 if [ "${VERIFY}" -eq 1 ]; then
     step "验证 NAS 上的安装状态"
     INSTALLED_VER=$(ssh "$HOST" "grep -E '^version' /var/apps/fntools/manifest 2>/dev/null | sed 's/.*=[[:space:]]*//'" || echo "")
@@ -122,7 +145,7 @@ if [ "${VERIFY}" -eq 1 ]; then
     fi
 fi
 
-# ---- 6. 指引 ---------------------------------------------------------------
+# ---- 7. 指引 ---------------------------------------------------------------
 step "下一步"
 cat <<EOF
   1. 打开飞牛【应用中心】→ 左下角「手动安装」

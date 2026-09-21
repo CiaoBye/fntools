@@ -34,6 +34,18 @@ mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" 2>/dev/null
 
     chmod +x "${TRIM_APPDEST}/server/bin/fntools" 2>/dev/null
     chmod +x "${TRIM_APPDEST}/server/server.py" 2>/dev/null
+
+    # 重启服务以加载本次安装的代码。
+    # 首次安装时服务尚未运行，restart 内部的 stop 是幂等的；
+    # 覆盖安装（同版本重装）时若旧进程还在跑，不重启就会继续用旧代码。
+    MAIN="${TRIM_APPDEST}/cmd/main"
+    if [ -x "${MAIN}" ]; then
+        echo "── 重启服务以应用新版本 ──"
+        bash "${MAIN}" restart 2>&1
+    else
+        echo "！未找到生命周期脚本 ${MAIN}，跳过重启"
+    fi
+
     echo "===== 初始化完成 ====="
 } >> "${LOG}" 2>&1
 
