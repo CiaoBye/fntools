@@ -71,7 +71,7 @@ function check(name, ok, detail = '') {
   // ---- 歌曲 tab ----
   const songs = await page.evaluate((sel) => {
     const btn = document.querySelector(sel);
-    const sort = document.querySelector('#sort-songs');
+    const sort = document.querySelector('#sort-btn');
     const row = document.querySelector('#action-row');
     if (!btn) return { found: false };
     const b = btn.getBoundingClientRect();
@@ -80,6 +80,7 @@ function check(name, ok, detail = '') {
     return {
       found: true,
       parentIsRow: btn.parentElement === row,
+      inSidebar: !!btn.closest('aside'),
       afterSort: Boolean(sort.compareDocumentPosition(btn) & Node.DOCUMENT_POSITION_FOLLOWING),
       sameRow: Math.abs((b.top + b.height / 2) - (s.top + s.height / 2)) < 6,
       withinRow: b.top >= r.top - 2 && b.bottom <= r.bottom + 2,
@@ -93,6 +94,7 @@ function check(name, ok, detail = '') {
   check('按钮已注入', songs.found);
   if (songs.found) {
     check('父容器就是官方按钮行', songs.parentIsRow);
+    check('未挂到侧边栏（侧边栏同样有排序按钮，必须限定作用域）', !songs.inSidebar);
     check('位于排序按钮之后', songs.afterSort);
     check('与排序按钮同一水平行', songs.sameRow);
     check('未溢出按钮行', songs.withinRow);
@@ -102,12 +104,12 @@ function check(name, ok, detail = '') {
   }
 
   // ---- 专辑 tab ----
-  await page.click('.tab[data-tab="albums"]');
+  await page.click('#tab-albums');
   await page.waitForTimeout(800);
 
   const albums = await page.evaluate((sel) => {
     const btn = document.querySelector(sel);
-    const sort = document.querySelector('#sort-albums');
+    const sort = document.querySelector('#sort-btn');
     const row = document.querySelector('#action-row');
     if (!btn) return { found: false };
     const b = btn.getBoundingClientRect();

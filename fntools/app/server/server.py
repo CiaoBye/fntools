@@ -326,6 +326,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/env" and method == "GET":
             return self.json(200, env.describe())
 
+        # GET /api/version：版本检测的完整依据（读了哪些路径、读到什么）
+        # 用于排查「升级后版本不更新」：读不到安装清单就不会触发自愈，
+        # 而表面现象与「重启失败」一模一样，必须能看到卡在哪一步。
+        if path == "/api/version" and method == "GET":
+            detail = env.version_check_detail()
+            probe = "；".join(f"{p} → {why}" for p, why in detail["candidates"])
+            return self.json(200, {
+                **detail,
+                "probe": probe,
+            })
+
         # GET /api/patches
         if path == "/api/patches" and method == "GET":
             return self.json(200, {"patches": [patch_view(p) for p in _patch.all_patches()]})

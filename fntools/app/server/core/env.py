@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.3.22"
+APP_VERSION = "0.3.23"
 SERVER_PORT_DEFAULT = 18080
 
 
@@ -59,39 +59,73 @@ RUN_USER = os.environ.get("TRIM_RUN_USERNAME") or "unknown"
 APP_ROOT = APP_DEST.parent
 
 
+def _probe_manifests() -> list[tuple[Path, str]]:
+    """按优先级探测所有可能位置的 manifest，返回 (路径, 未命中的原因)。
+
+    真实环境的布局比预期分散（实测）：
+      · `/usr/local/apps/@appcenter/fntools/` 只有 server、ui、config、www，**没有 manifest**；
+      · 真正带 manifest 的是 `/var/apps/fntools/`（安装清单与 cmd 都在这里）；
+      · 但不同安装方式下也可能就在应用根目录。
+    因此不能只查固定几个路径，要从 APP_DEST 向上逐层找「manifest 与 fntools 目录同级」
+    的各种形态，否则读不到版本 → 自愈永远不触发，表面现象却是「升级后版本不更新」。
+    """
+    probes: list[tuple[Path, str]] = []
+
+    def add(path: Path) -> None:
+        if path not in [p for p, _ in probes]:
+            probes.append((path, ""))
+
+    # 1) 应用根与其兄弟目录（覆盖 @appcenter/fntools 与 /var/apps/fntools 两种）
+    node = Path(APP_DEST)
+    for _ in range(3):
+        add(node / "manifest")
+        add(node.parent / "manifest")
+        if node.parent == node:
+            break
+        node = node.parent
+
+    # 2) 已知的绝对位置
+    for prefix in ("/var/apps", "/usr/local/apps/@appcenter", "/usr/local/apps/@appdata"):
+        add(Path(prefix) / APP_NAME / "manifest")
+
+    # 3) 代码目录向上兜底（开发环境）
+    here = Path(__file__).resolve()
+    node = here.parent
+    for _ in range(4):
+        add(node / "manifest")
+        if node.parent == node:
+            break
+        node = node.parent
+
+    out: list[tuple[Path, str]] = []
+    for path, _ in probes:
+        try:
+            if path.is_file():
+                out.append((path, ""))
+            else:
+                out.append((path, "不存在"))
+        except PermissionError:
+            out.append((path, "权限不足"))
+        except OSError as exc:
+            out.append((path, f"{type(exc).__name__}"))
+    return out
+
+
 def code_version() -> str:
     """读取**当前安装包**声明的版本（磁盘上的 manifest）。
 
     与 `APP_VERSION`（本进程加载的代码版本）对比即可判断「装好了新版本，
-    但服务还跑着旧代码」。飞牛的应用中心会自行拉起服务，可能与升级回调
-    互相覆盖 —— 所以不能只依赖回调里的重启，需要能自查。
-
-    路径布局在不同环境不一致：`TRIM_APPDEST` 可能指向应用根（`.../fntools`，
-    manifest 与 server/ 平级），也可能指向代码目录本身；开发环境下代码在
-    `fntools/app/server/`，manifest 在 `fntools/`。因此从两个起点向上逐层找，
-    而不是写死层级。
+    但服务还跑着旧代码」—— 飞牛的应用中心会自行拉起服务，可能与升级回调
+    互相覆盖，所以不能只依赖回调里的重启，必须能自查。
     """
-    here = Path(__file__).resolve()
-    starts = [APP_DEST, here.parent, here.parent.parent]
-
-    seen: set[Path] = set()
-    for start in starts:
-        node = Path(start)
-        for _ in range(4):          # 最多上溯 4 层
-            if node in seen:
-                break
-            seen.add(node)
-            candidate = node / "manifest"
-            try:
-                if candidate.is_file():
-                    found = _read_manifest_version(candidate)
-                    if found:
-                        return found
-            except OSError:
-                pass
-            if node.parent == node:
-                break
-            node = node.parent
+    for candidate, _ in _probe_manifests():
+        try:
+            if candidate.is_file():
+                found = _read_manifest_version(candidate)
+                if found:
+                    return found
+        except OSError:
+            continue
     return ""
 
 
@@ -113,6 +147,37 @@ def version_drift() -> tuple[bool, str]:
     if not found or found == APP_VERSION:
         return False, found
     return True, found
+
+
+def version_check_detail() -> dict:
+    """版本检测的完整依据：读到了什么、从哪里读的。
+
+    必要性：这个检测依赖「找到安装清单」，而清单位置在真实环境里并不直观
+    （`@appcenter/fntools` 下没有 manifest，真正的位置在 `/var/apps/fntools`）。
+    读不到就永远不会触发自愈，表面现象却是「升级后版本不更新」，极难排查。
+    把候选路径逐一列出，一眼就能看出卡在哪。
+    """
+    candidates: list[tuple[str, str]] = []
+    for path, miss in _probe_manifests():
+        if miss:
+            candidates.append((str(path), miss))
+            continue
+        try:
+            found = _read_manifest_version(path)
+            candidates.append((str(path), found or "存在但未解析出版本"))
+        except PermissionError:
+            candidates.append((str(path), "权限不足"))
+        except OSError as exc:
+            candidates.append((str(path), f"{type(exc).__name__}"))
+
+    found_version = code_version()
+    need_restart, _ = version_drift()
+    return {
+        "running_version": APP_VERSION,
+        "found_version": found_version or "(未读到)",
+        "restart_required": need_restart,
+        "candidates": candidates,
+    }
 
 
 def _resolve_ui_dir() -> Path:
@@ -235,9 +300,13 @@ def ensure_dirs() -> None:
 
 def describe() -> dict:
     """返回环境摘要，供面板与排查使用。"""
+    drift = version_check_detail()
     return {
         "app_name": APP_NAME,
         "app_version": APP_VERSION,
+        # 磁盘上安装包的版本，以及是否需要重启才能生效
+        "code_version": drift["found_version"],
+        "restart_required": drift["restart_required"],
         "is_package": IS_PACKAGE,
         "installed": INSTALLED,
         "run_user": RUN_USER,

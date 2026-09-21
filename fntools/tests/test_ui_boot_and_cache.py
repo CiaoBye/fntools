@@ -266,7 +266,12 @@ class TestStaticCachePolicy(unittest.TestCase):
 
 
 class TestVersionDriftDetection(unittest.TestCase):
-    """服务端版本漂移检测：磁盘已装新版但进程仍是旧代码。"""
+    """服务端版本漂移检测：磁盘已装新版但进程仍是旧代码。
+
+    这是「升级后必须停用再启用」的根因 —— 读不到安装清单，自愈就永远不触发。
+    真实布局下 `@appcenter/fntools/` 里**没有** manifest，清单在 `/var/apps/fntools/`，
+    所以两种情形都要覆盖。
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -277,27 +282,67 @@ class TestVersionDriftDetection(unittest.TestCase):
         target = cls.tmp / "target"
         (target / "server").mkdir(parents=True)
         shutil.copytree(ROOT / "app" / "server" / "core", target / "server" / "core")
-        # 关键：manifest 在应用根（与 server 平级），TRIM_APPDEST 指向应用根
+        # 场景 A：manifest 就在应用根（与 server 平级）
         (target / "manifest").write_text(
             "appname = fntools\nversion = 9.9.9\n", encoding="utf-8")
-        script = (
+
+        import os
+        cls.env_vars = dict(os.environ, TRIM_APPDEST=str(target))
+        cls.target = target
+
+        script_a = (
             "import sys\n"
             f"sys.path.insert(0, {str(target / 'server')!r})\n"
             "from core import env\n"
             "print(env.code_version())\n"
             "print(env.version_drift()[0])\n"
         )
-        import os
-        cls.env_vars = dict(os.environ, TRIM_APPDEST=str(target))
         cls.result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True,
+            [sys.executable, "-c", script_a], capture_output=True, text=True,
             env=cls.env_vars)
-        cls.target = target
+
+        # 场景 B：应用根没有 manifest，只有 /var/apps/<name>/manifest 那一份
+        elsewhere = cls.tmp / "var/apps/fntools"
+        elsewhere.mkdir(parents=True)
+        (elsewhere / "manifest").write_text(
+            "appname = fntools\nversion = 8.8.8\n", encoding="utf-8")
+        (target / "manifest").unlink()
+
+        script_b = (
+            "import sys, pathlib\n"
+            f"sys.path.insert(0, {str(target / 'server')!r})\n"
+            "from core import env\n"
+            f"real = pathlib.Path({str(elsewhere / 'manifest')!r})\n"
+            "orig = env._probe_manifests\n"
+            "def patched():\n"
+            "    out = []\n"
+            "    for p, miss in orig():\n"
+            "        if str(p) == '/var/apps/fntools/manifest':\n"
+            "            p, miss = real, ''\n"
+            "        out.append((p, miss))\n"
+            "    return out\n"
+            "env._probe_manifests = patched\n"
+            "print(env.code_version())\n"
+            "print(env.version_drift()[0])\n"
+        )
+        cls.result_b = subprocess.run(
+            [sys.executable, "-c", script_b], capture_output=True, text=True,
+            env=cls.env_vars)
 
     @classmethod
     def tearDownClass(cls):
         import shutil
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_reads_version_from_other_install_location(self):
+        """应用根没有 manifest 时，仍要从 /var/apps/<name>/manifest 读到版本。
+
+        这正是真实机器的布局：读不到 → 自愈不触发 → 升级后版本号不更新。
+        """
+        lines = self.result_b.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2, self.result_b.stderr[-400:])
+        self.assertEqual(lines[0], "8.8.8", "未能从 /var/apps 位置读到 manifest 版本")
+        self.assertEqual(lines[1], "True", "应判定为需要重启")
 
     def test_reads_version_from_install_root(self):
         """TRIM_APPDEST 指向应用根时也要能找到 manifest（层级不能写死）。"""

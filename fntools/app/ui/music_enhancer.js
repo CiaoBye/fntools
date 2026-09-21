@@ -1199,80 +1199,123 @@
             //       {专辑 tab：<排序按钮>}
             // 以**官方排序/筛选按钮所在行**为锚点，两个 tab 都能落到同一视觉位置；
             // 旧实现插进「播放全部」的父容器，歌曲 tab 下会落进工具栏内层导致错位换行。
-            const findSortButton = () => {
+            // 详情页结构（实测）：
+            //   <div class="flex max-w-full flex-wrap items-center gap-2">   ← 按钮行
+            //     <button>播放全部</button><span aria-label="排序">…</span><span aria-label="筛选">…</span>
+            //   </div>
+            //
+            // 重要教训：**不要用「N 首歌 · M 张专辑」定位作用域**。
+            // 侧边栏歌手列表里每位歌手都带这段文字，实测页面上有 24 个匹配叶子节点，
+            // 会全部命中侧边栏，把作用域指到错误的地方。
+            // 反过来以「播放全部」为唯一锚点（全页仅 1 个）推导容器才可靠。
+
+            const inNoise = (el) => !!(el.closest('aside') || el.closest('nav') ||
+                el.closest('#fn-music-manage-modal') || el.closest('#fn-enh-action-btn'));
+
+            // 唯一的「播放全部」主按钮
+            const findPlayAllButton = () => {
+                for (const el of document.querySelectorAll('button')) {
+                    if (inNoise(el)) continue;
+                    if ((el.textContent || '').trim() === '播放全部') return el;
+                }
+                return null;
+            };
+
+            // 按钮行 = 包含「播放全部」的**最小 flex 行**（歌曲 tab，实测唯一且稳定）。
+            // 专辑 tab 没有「播放全部」，改用「详情页头部那一行」：详情页的统计文本
+            // （"N 首歌 · M 张专辑"）与按钮行**左边界对齐**，而侧边栏里那 20+ 个同名
+            // 文本的左边界明显更靠左 —— 用坐标比对即可把两侧区分开。
+            // 绝不回退到「最近的 flex 祖先」：页面渲染中会一路退到 MAIN.flex，
+            // 把按钮挂到页面右上角（实测踩过）。宁可这一轮不挂载。
+            const resolveActionRow = () => {
+                const playAll = findPlayAllButton();
+                const classOf = (node) => {
+                    const cls = node && node.className;
+                    return typeof cls === 'string' ? cls : '';
+                };
+                const rowOf = (el) => {
+                    let node = el && el.parentElement;
+                    for (let i = 0; i < 6 && node && node !== document.body; i++) {
+                        if (classOf(node).includes('flex')) return node;
+                        node = node.parentElement;
+                    }
+                    return null;
+                };
+
+                if (playAll) return rowOf(playAll);
+
+                // 专辑 tab 等场景：靠统计文本找到详情页头部，再在其中取一行按钮
+                const statsLeaf = Array.from(document.querySelectorAll('div, span, p'))
+                    .filter(el => el.children.length === 0 &&
+                        /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
+                for (const leaf of statsLeaf) {
+                    const lr = leaf.getBoundingClientRect();
+                    if (lr.width === 0) continue;
+                    let node = leaf.parentElement;
+                    for (let i = 0; i < 6 && node && node !== document.body; i++) {
+                        const buttons = Array.from(node.querySelectorAll('button, [role="button"], span'))
+                            .filter(el => !inNoise(el) && !(el.textContent || '').trim() &&
+                                el.querySelector && el.querySelector('svg'));
+                        // 该容器里出现图标按钮，且这些图标的左边界贴近统计文本 → 就是详情页头部
+                        const aligned = buttons.some(el => {
+                            const br = el.getBoundingClientRect();
+                            return br.width > 0 && Math.abs(br.x - lr.x) < 40;
+                        });
+                        if (buttons.length && aligned && classOf(node).includes('flex')) return node;
+                        node = node.parentElement;
+                    }
+                }
+                return null;
+            };
+
+            // 行内的官方图标按钮（排序 / 筛选）：纯图标、无可见文字，容器通常是
+            // <span class="inline-flex" aria-label="排序">。带名字的排在前面。
+            const findRowIconButtons = (row) => {
+                if (!row) return [];
                 let localeSort = '';
                 try {
                     const i18n = window.__MUSIC_I18N__ || window.i18n || window.$t;
                     localeSort = (i18n && i18n.t && i18n.t('common.menu.sort')) || '';
-                } catch (e) { /* i18n 形态未知时忽略，继续走文本与图标兜底 */ }
-                const looksLikeSortIcon = (el) => {
-                    const svg = el.querySelector && el.querySelector('svg');
-                    if (!svg) return false;
-                    const html = svg.outerHTML || '';
-                    if (html.length > 700) return false;
-                    const shapes = svg.querySelectorAll('path, line, rect, circle');
-                    // 官方排序图标是几条横线（hamburger / 递减线）
-                    return shapes.length > 0 && shapes.length <= 6 && /(h1|h2|h3|v1|v2|v3)/i.test(html);
-                };
-                for (const el of document.querySelectorAll('button, [role="button"]')) {
-                    if (el.closest('aside') || el.closest('nav') ||
-                        el.closest('#fn-music-manage-modal') || el.closest('#fn-enh-action-btn')) continue;
+                } catch (e) { /* i18n 形态未知时忽略 */ }
+                const found = [];
+                for (const el of row.children) {
+                    if (el.id === 'fn-enh-action-btn' || inNoise(el)) continue;
+                    if ((el.textContent || '').trim()) continue;      // 有文字的（如播放全部）跳过
+                    if (!el.querySelector || !el.querySelector('svg')) continue;
                     const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-                    const text = (el.textContent || '').trim();
-                    if ((localeSort && (label === localeSort || text === localeSort)) ||
-                        label.includes('排序') || text.includes('排序')) {
-                        return el;
-                    }
-                    // 歌曲 tab 的筛选按钮与排序同排，等价锚点
-                    if (label.includes('筛选') || text.includes('筛选')) return el;
-                    if (!label && !text && looksLikeSortIcon(el)) return el;
+                    const named = (localeSort && label === localeSort) ||
+                        label.includes('排序') || label.includes('筛选');
+                    found.push({ el, named });
                 }
-                return null;
+                return found.sort((a, b) => Number(b.named) - Number(a.named)).map(x => x.el);
             };
 
-            const findPlayAllButton = () => {
-                for (const el of document.querySelectorAll('button, div, span')) {
-                    if (el.closest('aside') || el.closest('nav') || el.closest('#fn-music-manage-modal')) continue;
-                    const txt = (el.textContent || '').trim();
-                    if (txt === '播放全部' || (txt.includes('播放全部') && txt.length <= 8)) {
-                        return el.closest('button') || el;
-                    }
-                }
-                return null;
+            const findSortButton = () => {
+                const row = resolveActionRow();
+                const icons = findRowIconButtons(row);
+                return icons.length ? icons[0] : null;
             };
 
             // 解析歌名/歌手名：优先用「N 首歌 · M 张专辑」这段统计文本定位头部容器，
-            // 找不到再退回锚点向上找。统计文本是歌手详情页最有辨识度的特征，
-            // 官方改版删掉 class、虚拟机前端结构不同，它通常都还在。
+            // 歌手名解析：从按钮行向上找头部容器，取其中字号最大的短文本。
+            // 同样**不使用**「N 首歌 · N 张专辑」定位 —— 侧边栏列表里到处都是这段文字。
             const resolveArtistName = (anchor) => {
-                let container = null;
-
-                const statEl = Array.from(document.querySelectorAll('div, span, p'))
-                    .find(el => /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
-                if (statEl) {
-                    container = statEl.parentElement;
-                    for (let i = 0; i < 4 && container; i++) {
-                        if (container.querySelector('h1, h2, h3')) break;
-                        container = container.parentElement;
-                    }
+                if (!anchor) return '';
+                let container = anchor;
+                for (let i = 0; i < 7 && container; i++) {
+                    if (container.querySelector && container.querySelector('h1, h2, h3')) break;
+                    container = container.parentElement;
                 }
-
-                if (!container && anchor) {
-                    container = anchor;
-                    for (let i = 0; i < 6 && container; i++) {
-                        if (container.querySelector && container.querySelector('h1, h2, h3')) break;
-                        container = container.parentElement;
-                    }
-                }
-                if (!container) return '';
+                if (!container || !container.querySelectorAll) return '';
 
                 let name = '';
                 let maxFs = 0;
-                container.querySelectorAll('h1, h2, h3, div, span').forEach(n => {
+                container.querySelectorAll('h1, h2, h3, div, span, p').forEach(n => {
+                    if (n.children.length > 0) return;      // 只看叶子节点，避免取到整块容器
                     const t = (n.textContent || '').trim();
-                    if (!t || t.includes('播放全部') || t.includes('首歌') || t.includes('专辑') ||
+                    if (!t || t.length > 30) return;
+                    if (t.includes('播放全部') || t.includes('首歌') || t.includes('专辑') ||
                         t.includes('排序') || t.includes('筛选')) return;
-                    if (t.length > 30 || n.children.length > 2) return;
                     const fs = parseFloat(window.getComputedStyle(n).fontSize) || 0;
                     if (fs > maxFs && fs >= 16) { maxFs = fs; name = t; }
                 });
@@ -1285,46 +1328,14 @@
                 mountWebButtons._detailArtist = '';
             }
 
-            // 锚点优先级：排序/筛选按钮 → 播放全部按钮；都找不到就不注入，宁可没有也不乱放
+            // 锚点优先级：官方排序/筛选图标 → 播放全部按钮
             const anchor = findSortButton() || findPlayAllButton();
+            const row = resolveActionRow();
+            const artistName = resolveArtistName(row || anchor);
 
-            // 向上找到「官方按钮行」。官方结构（取自前端 bundle）：
-            //   <div className="min-w-0 flex-1">
-            //     <ArtistHeader/>
-            //     <div className="mt-super-loose flex w-full flex-wrap items-center gap-2">  ← 目标行
-            //       {歌曲 tab：<span class="flex …">播放全部 + 排序 + 筛选</span>}
-            //       {专辑 tab：<排序按钮>}
-            // 判据用类特征 `flex` + `w-full`，而不是宽度测量：
-            //  - 只取第一层会落进歌曲工具栏的内层 <span>（切到专辑 tab 随它隐藏 → 按钮消失）；
-            //  - 取最外层会落进「封面 + 信息」那一整行（按钮跑到封面旁边）；
-            //  - 不依赖 getBoundingClientRect，测试环境（jsdom 无布局）同样成立。
-            const resolveActionRow = (el) => {
-                if (!el || !el.parentElement) return null;
-                const classOf = (node) => {
-                    const cls = node && node.className;
-                    return typeof cls === 'string' ? cls : '';
-                };
-                const isFlex = (node) => classOf(node).includes('flex');
-                const isFullWidthRow = (node) => {
-                    const cls = classOf(node);
-                    return isFlex(node) && /\bw-full\b/.test(cls);
-                };
-                const closest = document.querySelector('#fn-enh-action-btn');
-                if (closest) {
-                    const currentRow = closest.parentElement;
-                    if (currentRow && isFullWidthRow(currentRow)) return currentRow;
-                }
-                let node = el.parentElement;
-                for (let i = 0; i < 6 && node && node !== document.body; i++) {
-                    if (isFullWidthRow(node)) return node;
-                    node = node.parentElement;
-                }
-                // 兜底：官方若改了类名，退回到「包含锚点的那一层」，至少不抛错也不乱放
-                return el.parentElement;
-            };
-            const row = anchor ? resolveActionRow(anchor) : null;
-            const artistName = anchor ? resolveArtistName(anchor) : '';
-
+            // 页面还在渲染（「播放全部」尚未出现）时不做任何挂载，
+            // 更不能退回到「最近的 flex 祖先」—— 那会把按钮挂到页面级容器上，
+            // 表现为跑到右上角（实测踩过）。等 MutationObserver 下一轮再试。
             if (anchor && row && artistName) {
                 let btn = document.querySelector('#fn-enh-action-btn');
                 if (!btn) {

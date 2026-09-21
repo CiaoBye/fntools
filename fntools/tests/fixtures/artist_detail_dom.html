@@ -2,11 +2,11 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>歌手详情页 DOM 复刻（用于挂载位置验证）</title>
+<title>歌手详情页 DOM 复刻（按真实页面实测结构，用于挂载位置验证）</title>
 <style>
   body { margin: 0; background: #1a1b1f; color: #eee; font: 14px/1.5 -apple-system, "PingFang SC", sans-serif; }
-  /* 复刻官方结构：Tailwind 等价样式 */
   .flex { display: flex; }
+  .flex-col { flex-direction: column; }
   .flex-wrap { flex-wrap: wrap; }
   .items-center { align-items: center; }
   .gap-2 { gap: 8px; }
@@ -14,19 +14,21 @@
   .mb-6 { margin-bottom: 24px; }
   .mt-super-loose { margin-top: 16px; }
   .w-full { width: 100%; }
+  .overlay-hidden { overflow: hidden; }
   .min-w-0 { min-width: 0; }
   .flex-1 { flex: 1; }
   .shrink-0 { flex-shrink: 0; }
   .cover { width: 200px; height: 200px; border-radius: 50%; background: #333; }
-  .artist-name { font-size: 32px; font-weight: 700; }
+  .artist-name { font-size: 32px; font-weight: 700; margin: 0; }
   .artist-stat { color: #999; font-size: 14px; }
-  .btn-primary {
+  .action-btn {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 8px 18px; border-radius: 20px; border: none;
+    padding: 8px 18px; border-radius: 22px; border: none;
     background: rgba(255,255,255,.1); color: #eee; font-size: 14px; cursor: pointer;
+    height: 44px;
   }
   .icon-btn {
-    width: 32px; height: 32px; min-width: 32px; padding: 0;
+    width: 44px; height: 44px; min-width: 44px; padding: 0;
     display: inline-flex; align-items: center; justify-content: center;
     border-radius: 50%; border: none; background: rgba(255,255,255,.08);
     color: rgba(255,255,255,.7); cursor: pointer;
@@ -35,55 +37,66 @@
   .tab { padding: 8px 0; background: none; border: none; color: #999; cursor: pointer; font-size: 14px; }
   .tab.active { color: #fff; border-bottom: 2px solid #fff; }
   .hidden { display: none !important; }
+  .sidebar-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; }
+  .sidebar-stat { color: #888; font-size: 12px; }
 </style>
 </head>
 <body>
-<div id="root">
-  <!-- 与官方 bundle 一致：封面 + min-w-0 flex-1（内含标题与按钮行） -->
-  <div class="flex shrink-0 items-center gap-6 mb-6">
-    <div class="cover"></div>
-    <div class="min-w-0 flex-1">
-      <div class="artist-name" id="artist-name">6501</div>
-      <div class="artist-stat" id="artist-stat">47 首歌 · 4 张专辑</div>
+<!-- 侧边栏：真实页面里歌手列表也带「N 首歌 · M 张专辑」文本，且先于详情页出现在 DOM 中。
+     这是此前把按钮挂到页面角落的元凶 —— 统计文本匹配会全部命中这里。 -->
+<aside style="display:flex;flex-direction:column;gap:2px;width:240px;padding:10px 0;border-right:1px solid #333">
+  <div style="display:flex;align-items:center;gap:8px;padding:10px 16px">
+    <span>飞牛音乐</span>
+    <button class="icon-btn" id="sidebar-sort" aria-label="排序" style="width:24px;height:24px;min-width:24px">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h12M3 18h6"/></svg>
+    </button>
+    <button class="icon-btn" id="sidebar-manage" aria-label="歌手管理" style="width:24px;height:24px;min-width:24px">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/></svg>
+    </button>
+  </div>
+  <div class="sidebar-item"><div class="cover" style="width:36px;height:36px"></div>
+    <div><div>12 Rods</div><div class="sidebar-stat">6 首歌 · 1 张专辑</div></div></div>
+  <div class="sidebar-item"><div class="cover" style="width:36px;height:36px"></div>
+    <div><div>6501</div><div class="sidebar-stat">47 首歌 · 4 张专辑</div></div></div>
+  <div class="sidebar-item"><div class="cover" style="width:36px;height:36px"></div>
+    <div><div>Amon Tobin</div><div class="sidebar-stat">13 首歌 · 1 张专辑</div></div></div>
+</aside>
 
-      <!-- ★ 按钮行：官方为 mt-super-loose flex w-full flex-wrap items-center gap-2 -->
-      <div class="mt-super-loose flex w-full flex-wrap items-center gap-2" id="action-row">
-        <!-- 歌曲 tab：播放全部 + 排序 + 筛选 -->
-        <span id="toolbar-songs" class="flex items-center gap-2">
-          <button class="btn-primary" id="play-all">
-            <svg width="14" height="14" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
-            <span>播放全部</span>
-          </button>
-          <button class="icon-btn" id="sort-songs" aria-label="排序">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M3 6h18M3 12h12M3 18h6"/>
-            </svg>
-          </button>
-          <button class="icon-btn" id="filter-songs" aria-label="筛选">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M3 5h18l-7 8v6l-4 2v-8z"/>
-            </svg>
-          </button>
-        </span>
+<main class="flex flex-1" style="min-height:0;overflow:hidden">
+  <div class="flex flex-col flex-1" style="min-width:0">
+    <!-- 详情页头部：封面 + 信息（与真实页面一致） -->
+    <div class="flex shrink-0 items-center gap-6 mb-6">
+      <div class="cover"></div>
+      <div class="min-w-0 flex-1">
+        <h1 class="artist-name" id="artist-name">12 Rods</h1>
+        <div class="artist-stat" id="artist-stat">6 首歌 · 1 张专辑</div>
 
-        <!-- 专辑 tab：只有一个排序按钮 -->
-        <span id="toolbar-albums" class="hidden">
-          <button class="icon-btn" id="sort-albums" aria-label="排序">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M3 6h18M3 12h12M3 18h6"/>
-            </svg>
-          </button>
-        </span>
+        <!-- ★ 官方按钮行（实测结构）：class="flex max-w-full flex-wrap items-center gap-2" -->
+        <div class="mt-super-loose" style="position:relative;min-height:44px">
+          <div class="flex flex-wrap items-center gap-2" id="action-row" style="overflow:hidden">
+            <button class="action-btn" id="play-all">
+              <svg width="16" height="16" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+              <span>播放全部</span>
+            </button>
+            <span class="icon-btn" id="sort-btn" role="button" aria-label="排序" style="background:transparent">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h12M3 18h6"/></svg>
+            </span>
+            <span class="icon-btn" id="filter-btn" role="button" aria-label="筛选" style="background:transparent">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>
+            </span>
+          </div>
+        </div>
       </div>
     </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="songs" id="tab-songs">歌曲 6</button>
+      <button class="tab" data-tab="albums" id="tab-albums">专辑 1</button>
+    </div>
+    <div id="songs-panel">歌曲列表</div>
+    <div id="albums-panel" class="hidden">专辑列表</div>
   </div>
-  <div class="tabs">
-    <button class="tab active" data-tab="songs">歌曲 47</button>
-    <button class="tab" data-tab="albums">专辑 4</button>
-  </div>
-  <div id="songs-panel" class="flex items-center gap-2"><span>歌曲列表</span></div>
-  <div id="albums-panel" class="hidden">专辑列表</div>
-</div>
+</main>
 
 <script>
   // 官方前端把 i18n 实例挂在 window 上；这里给出常见形态之一供脚本读取
@@ -92,8 +105,6 @@
     tab.onclick = () => {
       const name = tab.dataset.tab;
       document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
-      document.getElementById('toolbar-songs').classList.toggle('hidden', name !== 'songs');
-      document.getElementById('toolbar-albums').classList.toggle('hidden', name !== 'albums');
       document.getElementById('songs-panel').classList.toggle('hidden', name !== 'songs');
       document.getElementById('albums-panel').classList.toggle('hidden', name !== 'albums');
     };
