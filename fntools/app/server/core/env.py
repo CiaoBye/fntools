@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.3.21"
+APP_VERSION = "0.3.22"
 SERVER_PORT_DEFAULT = 18080
 
 
@@ -57,6 +57,62 @@ RUN_USER = os.environ.get("TRIM_RUN_USERNAME") or "unknown"
 #     target/ui/       ← 前端面板
 # 即 UI 与 server **平级**，不是 server/ui。
 APP_ROOT = APP_DEST.parent
+
+
+def code_version() -> str:
+    """读取**当前安装包**声明的版本（磁盘上的 manifest）。
+
+    与 `APP_VERSION`（本进程加载的代码版本）对比即可判断「装好了新版本，
+    但服务还跑着旧代码」。飞牛的应用中心会自行拉起服务，可能与升级回调
+    互相覆盖 —— 所以不能只依赖回调里的重启，需要能自查。
+
+    路径布局在不同环境不一致：`TRIM_APPDEST` 可能指向应用根（`.../fntools`，
+    manifest 与 server/ 平级），也可能指向代码目录本身；开发环境下代码在
+    `fntools/app/server/`，manifest 在 `fntools/`。因此从两个起点向上逐层找，
+    而不是写死层级。
+    """
+    here = Path(__file__).resolve()
+    starts = [APP_DEST, here.parent, here.parent.parent]
+
+    seen: set[Path] = set()
+    for start in starts:
+        node = Path(start)
+        for _ in range(4):          # 最多上溯 4 层
+            if node in seen:
+                break
+            seen.add(node)
+            candidate = node / "manifest"
+            try:
+                if candidate.is_file():
+                    found = _read_manifest_version(candidate)
+                    if found:
+                        return found
+            except OSError:
+                pass
+            if node.parent == node:
+                break
+            node = node.parent
+    return ""
+
+
+def _read_manifest_version(path: Path) -> str:
+    """从 manifest 文本里取 version = x.y.z（fnOS 格式为 key = value）。"""
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "version":
+                return value.strip().strip("`").split()[0] if value.strip() else ""
+    except OSError:
+        return ""
+    return ""
+
+
+def version_drift() -> tuple[bool, str]:
+    """返回 (是否需要重启, 磁盘版本)。未安装或无法读取时视为无需重启。"""
+    found = code_version()
+    if not found or found == APP_VERSION:
+        return False, found
+    return True, found
 
 
 def _resolve_ui_dir() -> Path:

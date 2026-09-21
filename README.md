@@ -337,12 +337,20 @@ python3 tools/sync_wizard_changelog.py          # 手动同步（通常不需要
 python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 ```
 
-### 升级后自动重启
+### 升级后自动重启（三层保障）
 
-安装/升级回调会调用 `cmd/main restart` 拉起新代码，并校验运行版本是否已切换
-（`/api/health` 返回的 version 与期望值比对），未切换时写入飞牛弹窗日志。
-此前回调只重新写入补丁文件而不重启，服务会继续跑旧代码 ——
-表现为「装完新版本必须手动停用再启用才生效」。
+「装完新版本必须停用再启用」曾反复出现，根因是**运行中的进程始终是旧代码**。
+现在用三层机制覆盖，且不依赖飞牛平台的启动时序：
+
+| 层 | 机制 | 说明 |
+|---|---|---|
+| 1 | 升级/安装回调调 `cmd/main restart` | 先停旧进程再拉起，避开 `start` 的「已在运行」短路 |
+| 2 | 服务自检**版本漂移**并自愈 | 每 30 秒比对磁盘 `manifest` 与进程加载的版本，不一致就自动退出一次让平台重拉 |
+| 3 | 面板提示 + 一键重启 | `/api/health` 暴露 `restart_required`，面板顶部显示提示条与「↻ 立即重启服务」 |
+
+> 自动退出带防循环保护：同一进程只尝试一次、跳过启动 20 秒内的进程。
+> 若平台没把服务拉起来，第 3 层的手动按钮仍可用。
+> `POST /api/restart` 只在真实检测到漂移时才允许执行，不会误踢正在使用的服务。
 
 > **改了 `app/ui/` 下的前端脚本后必须重新打包**：注入脚本由服务进程从
 > 安装目录读取（`/usr/local/apps/@appcenter/fntools/ui/`），
@@ -356,7 +364,7 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-当前本地测试共 **442 项**，分布在 18 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
+当前本地测试共 **445 项**，分布在 18 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
 
 ```bash
 # 内核与框架
@@ -382,7 +390,7 @@ python3 tests/test_poster_cors.py             #  11 项：跨源限制与凭据�
 python3 tests/test_hide_no_avatar_actors.py   #  10 项：无头像演员过滤
 python3 tests/test_music_artist_enhancer.py   #  15 项：音乐封面增强（多源/强制刷新/体检）
 python3 tests/test_ui_and_silent_auth.py      #   4 项：面板与静默认证
-python3 tests/test_ui_boot_and_cache.py       #  21 项：前端脚本契约 + 启动兜底 + 缓存策略
+python3 tests/test_ui_boot_and_cache.py       #  24 项：前端契约 + 启动兜底 + 缓存 + 版本自愈
 python3 tests/test_wizard_and_restart.py      #  11 项：向导文案一致性 + 升级自动重启
 ```
 

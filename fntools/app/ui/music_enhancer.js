@@ -1175,9 +1175,20 @@
         }
 
         // 2. 单歌手详情页挂载 icon-only 换封面按钮（仅在歌手详情页路由生效）
-        const isArtistDetail = (
-            location.pathname === '/artists' || location.pathname.endsWith('/artists')
-        ) && new URLSearchParams(location.search).has('artistId');
+        // 歌手详情页判定：以「结构特征」为主、路由为辅。
+        // 此前只认 /artists + artistId 查询参数，在路由格式不同的环境（虚拟机 /
+        // 官方前端改版）会完全判定失败 —— 按钮直接消失。现在只要页面确实是
+        // 歌手详情页（出现「N 首歌 · M 张专辑」或「播放全部」）就注入。
+        const onArtistsPath = (
+            location.pathname === '/artists' || location.pathname.endsWith('/artists') ||
+            location.pathname.includes('/artist')
+        );
+        const detailStats = Array.from(document.querySelectorAll('div, span, p'))
+            .some(el => /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
+        const hasPlayAll = Array.from(document.querySelectorAll('button, div, span'))
+            .some(el => (el.textContent || '').trim() === '播放全部');
+        const isArtistDetail = (onArtistsPath && (new URLSearchParams(location.search).has('artistId') ||
+            detailStats || hasPlayAll)) || (detailStats && hasPlayAll);
 
         if (isArtistDetail) {
             // 官方详情页结构（取自前端 bundle，两个 tab 布局不同）：
@@ -1230,14 +1241,31 @@
                 return null;
             };
 
+            // 解析歌名/歌手名：优先用「N 首歌 · M 张专辑」这段统计文本定位头部容器，
+            // 找不到再退回锚点向上找。统计文本是歌手详情页最有辨识度的特征，
+            // 官方改版删掉 class、虚拟机前端结构不同，它通常都还在。
             const resolveArtistName = (anchor) => {
-                // 从锚点向上找到包含歌手名的头部容器，再取字号最大的短文本。
-                let container = anchor;
-                for (let i = 0; i < 6 && container; i++) {
-                    if (container.querySelector && container.querySelector('h1, h2, h3')) break;
-                    container = container.parentElement;
+                let container = null;
+
+                const statEl = Array.from(document.querySelectorAll('div, span, p'))
+                    .find(el => /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
+                if (statEl) {
+                    container = statEl.parentElement;
+                    for (let i = 0; i < 4 && container; i++) {
+                        if (container.querySelector('h1, h2, h3')) break;
+                        container = container.parentElement;
+                    }
+                }
+
+                if (!container && anchor) {
+                    container = anchor;
+                    for (let i = 0; i < 6 && container; i++) {
+                        if (container.querySelector && container.querySelector('h1, h2, h3')) break;
+                        container = container.parentElement;
+                    }
                 }
                 if (!container) return '';
+
                 let name = '';
                 let maxFs = 0;
                 container.querySelectorAll('h1, h2, h3, div, span').forEach(n => {
@@ -1339,6 +1367,22 @@
                 }
                 // 同步当前歌手名（仅在有值时覆盖，避免解析失败把可用值清空）
                 mountWebButtons._detailArtist = artistName;
+            } else if (!mountWebButtons._warnedDetail) {
+                // 已在歌手详情页却挂不上：把判定依据打到控制台，便于远程定位环境差异
+                // （官方改版、虚拟机前端不同等）。只提示一次，避免刷屏。
+                mountWebButtons._warnedDetail = true;
+                console.warn(
+                    '[FnTools] 未能挂载「更换歌手封面」按钮，请把这条信息反馈给开发者：',
+                    {
+                        pathname: location.pathname,
+                        search: location.search,
+                        hasPlayAll: !!findPlayAllButton(),
+                        hasSortButton: !!findSortButton(),
+                        anchorFound: !!anchor,
+                        rowFound: !!row,
+                        artistName: artistName || '(未解析到歌手名)',
+                    }
+                );
             }
         }
     }

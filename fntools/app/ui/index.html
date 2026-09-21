@@ -1660,6 +1660,81 @@ function hideBootMask() {
   }, 160);
 }
 
+/* ---------- 版本漂移监视：装好新版本但服务仍是旧代码 ----------
+   飞牛装完新包会自行拉起服务，可能与升级回调里的重启互相覆盖，
+   结果进程仍加载旧代码：应用中心显示新版本，面板却还是旧版本号。
+   服务端已能自愈（自动退出让平台重拉），面板负责把状态说清楚并提供手动入口。 */
+let versionTimer = null;
+
+function showVersionBanner(runningVersion, codeVersion) {
+  if ($('#version-banner')) return;
+  const bar = document.createElement('div');
+  bar.id = 'version-banner';
+  bar.style.cssText = [
+    'position:sticky', 'top:0', 'z-index:60',
+    'display:flex', 'align-items:center', 'justify-content:center', 'gap:12px',
+    'flex-wrap:wrap', 'padding:10px 16px',
+    'background:var(--warn-subtle)', 'border-bottom:1px solid var(--warn)',
+    'color:var(--fg)', 'font-size:13px',
+  ].join(';');
+  bar.innerHTML = `
+    <span>⚠️ 已安装新版本 <b>v${esc(codeVersion)}</b>，但服务仍在运行 v${esc(runningVersion)}。</span>
+    <span class="muted">服务会自动重启一次；若一直停在这里，点右侧按钮手动重启。</span>
+    <button class="btn primary btn-sm" id="version-restart-btn">↻ 立即重启服务</button>
+  `;
+  document.body.insertBefore(bar, document.body.firstChild);
+
+  $('#version-restart-btn').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '正在重启…';
+    try {
+      const r = await api('/api/restart', { method: 'POST', body: {} });
+      toast(r.message || '服务正在重启，页面将自动刷新', 'ok');
+      // 服务重启期间轮询，恢复后整页刷新以加载新的前端资源
+      let tries = 0;
+      const wait = setInterval(async () => {
+        tries += 1;
+        try {
+          const res = await fetch('/api/health', { cache: 'no-store' });
+          const health = await res.json();
+          if (health.version === codeVersion) {
+            clearInterval(wait);
+            location.reload();
+          }
+        } catch (err) { /* 服务尚未恢复，继续等待 */ }
+        if (tries > 30) clearInterval(wait);
+      }, 1000);
+    } catch (err) {
+      toast('重启请求失败：' + err.message, 'err');
+      btn.disabled = false;
+      btn.textContent = '↻ 立即重启服务';
+    }
+  };
+}
+
+function hideVersionBanner() {
+  const bar = $('#version-banner');
+  if (bar) bar.remove();
+}
+
+function startVersionWatch() {
+  clearInterval(versionTimer);
+  const poll = async () => {
+    try {
+      const health = await api('/api/health');
+      if (health.restart_required && health.code_version &&
+          health.code_version !== health.version) {
+        showVersionBanner(health.version, health.code_version);
+      } else {
+        hideVersionBanner();
+      }
+    } catch (err) { /* 服务重启中，忽略 */ }
+  };
+  poll();
+  versionTimer = setInterval(poll, 15000);
+}
+
 async function boot() {
   if (bootRunning) return;
   bootRunning = true;
@@ -1679,6 +1754,7 @@ async function boot() {
   if (ok) {
     bootAttempts = 0;
     hideBootMask();
+    startVersionWatch();
     return;
   }
   if ($('#boot-mask').classList.contains('is-hidden')) return;  // 已进入主界面，不打扰

@@ -170,6 +170,25 @@ class TestPanelBootGuard(unittest.TestCase):
         self.assertIn("hideBootMask()", self.html)
         self.assertIn("is-hidden", self.html)
 
+    def test_version_drift_banner_and_restart(self):
+        """装好新版本但服务仍是旧代码时，面板必须能提示并提供重启入口。
+
+        否则表现为「应用中心显示新版本，面板还是旧版本号，必须停用再启用」。
+        """
+        self.assertIn("startVersionWatch", self.html, "缺少版本漂移监视")
+        self.assertIn("/api/restart", self.html, "缺少一键重启入口")
+        self.assertIn("version-banner", self.html, "缺少版本提示条")
+        self.assertRegex(self.html, r"health\.restart_required",
+                         "未读取服务端返回的 restart_required 状态")
+        self.assertIsNotNone(
+            re.search(r"^\s*startVersionWatch\(\);\s*$", self.html, re.MULTILINE),
+            "监视函数未被调用，提示永远不会出现",
+        )
+
+    def test_version_banner_polls_periodically(self):
+        """提示不能只查一次：服务自愈重启后状态会变化，需要轮询。"""
+        self.assertRegex(self.html, r"setInterval\(poll,\s*\d+\)")
+
 
 class TestStaticCachePolicy(unittest.TestCase):
     """静态资源与 API 的缓存策略必须是分开的。"""
@@ -244,6 +263,48 @@ class TestStaticCachePolicy(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=5) as response:
             raw = response.headers.get_all("Cache-Control") or []
         self.assertEqual(len(raw), 1, f"Cache-Control 头重复：{raw}")
+
+
+class TestVersionDriftDetection(unittest.TestCase):
+    """服务端版本漂移检测：磁盘已装新版但进程仍是旧代码。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        import shutil
+        import subprocess
+        cls.tmp = Path(tempfile.mkdtemp(prefix="fntools-drift-"))
+        target = cls.tmp / "target"
+        (target / "server").mkdir(parents=True)
+        shutil.copytree(ROOT / "app" / "server" / "core", target / "server" / "core")
+        # 关键：manifest 在应用根（与 server 平级），TRIM_APPDEST 指向应用根
+        (target / "manifest").write_text(
+            "appname = fntools\nversion = 9.9.9\n", encoding="utf-8")
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(target / 'server')!r})\n"
+            "from core import env\n"
+            "print(env.code_version())\n"
+            "print(env.version_drift()[0])\n"
+        )
+        import os
+        cls.env_vars = dict(os.environ, TRIM_APPDEST=str(target))
+        cls.result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            env=cls.env_vars)
+        cls.target = target
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_reads_version_from_install_root(self):
+        """TRIM_APPDEST 指向应用根时也要能找到 manifest（层级不能写死）。"""
+        lines = self.result.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2, self.result.stderr[-400:])
+        self.assertEqual(lines[0], "9.9.9", "未能从安装根目录读到 manifest 版本")
+        self.assertEqual(lines[1], "True", "应判定为需要重启")
 
 
 if __name__ == "__main__":

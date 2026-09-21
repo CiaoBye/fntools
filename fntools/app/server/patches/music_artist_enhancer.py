@@ -401,6 +401,32 @@ class MusicArtistEnhancer(Patch):
         "/vol2/@appdata/trim.music/db/music.db",
     )
 
+    def _scan_media_layout(self) -> dict[str, list[str]]:
+        """只读一层，列出可能承载音乐数据的目录结构。
+
+        用途：候选路径全落空时（虚拟机、非标准安装），光说「找不到」无法定位差异；
+        列出真实存在的 music/trim 相关目录，就能直接看出该把哪个路径加入候选。
+        刻意不递归、不遍历整盘，避免在 NAS 上造成 IO 压力。
+        """
+        layout: dict[str, list[str]] = {}
+        for root in ("/vol1", "/vol2", "/volume1",
+                     "/usr/local/apps", "/var/apps", "/home",
+                     "/usr/local/apps/@appdata", "/usr/local/apps/@appcenter"):
+            try:
+                if not os.path.isdir(root):
+                    continue
+                entries = []
+                for name in sorted(os.listdir(root)):
+                    low = name.lower()
+                    if "music" in low or "trim" in low or low.startswith("@app"):
+                        entries.append(name)
+                layout[root] = entries[:25]
+            except PermissionError:
+                layout[root] = ["（权限不足，无法列出）"]
+            except OSError:
+                continue
+        return layout
+
     def _probe_path(self, path: str) -> tuple[bool, str]:
         """探测路径可用性，区分「不存在」与「存在但没权限」。
 
@@ -1149,6 +1175,16 @@ class MusicArtistEnhancer(Patch):
                  "请以 root 运行或通过应用中心启动（manifest 已声明 run-as root）"
                  if blocked else
                  "若虚拟飞牛把音乐数据装在别处，请把实际路径告知以便加入候选"))
+
+        # ---- 2b. 实际目录结构 ----
+        # 候选路径全落空时，光说「找不到」无法定位差异（虚拟机/非标准安装的布局不同）。
+        # 这里只读一层、限定名字含 music/trim 的目录，既轻量又能直接看出真实布局。
+        layout = self._scan_media_layout()
+        report["fingerprint"]["layout"] = layout
+        if layout:
+            add("目录结构（定位实际路径用）", None,
+                "；".join(f"{root} → {', '.join(entries)}" if entries else f"{root} → （无可读子目录）"
+                          for root, entries in layout.items()))
 
         if db_path:
             add("music.db 可读", os.access(str(db_path), os.R_OK), str(db_path))

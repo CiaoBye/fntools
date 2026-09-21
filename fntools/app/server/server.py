@@ -24,6 +24,12 @@ from core import store as _store
 UI_DIR = env.UI_DIR   # 与 server 平级的 ui/ 目录
 START_TS = time.time()
 
+# 版本漂移状态：磁盘已装新版本但本进程仍是旧代码（详见 version_watch_loop）
+_RESTART_STATE: dict[str, Any] = {"required": False, "disk_version": ""}
+# 上一次自动重启前记录的 PID：用于判断「平台是否真的把我们重新拉起过」，
+# 避免服务起不来时陷入无限自动重启。
+_AUTO_RESTART_PID = 0
+
 # 允许从面板直接修改的配置项（白名单，避免任意写入）
 CONFIG_WHITELIST = {
     "emby_url", "emby_token", "media_base", "media_host", "media_token",
@@ -281,8 +287,40 @@ class Handler(BaseHTTPRequestHandler):
 
         # GET /api/health
         if path == "/api/health" and method == "GET":
-            return self.json(200, {"ok": True, "uptime": int(time.time() - START_TS),
-                                   "version": env.APP_VERSION})
+            need_restart, disk_version = env.version_drift()
+            if need_restart:
+                _RESTART_STATE.update(required=True, disk_version=disk_version)
+            return self.json(200, {
+                "ok": True,
+                "uptime": int(time.time() - START_TS),
+                "version": env.APP_VERSION,
+                # 面板据此提示「已安装新版本，点此重启生效」
+                "code_version": disk_version or env.APP_VERSION,
+                "restart_required": bool(_RESTART_STATE["required"]),
+            })
+
+        # POST /api/restart：让服务进程退出，交由飞牛（或用户手动）重新拉起以加载新代码。
+        # 只在确实检测到版本漂移时执行，避免误操作把正在使用的服务踢掉。
+        if path == "/api/restart" and method == "POST":
+            need_restart, disk_version = env.version_drift()
+            if not need_restart:
+                return self.json(409, {
+                    "ok": False,
+                    "error": f"无需重启：当前运行的已是磁盘上的版本 {env.APP_VERSION}",
+                })
+            _log.warn(f"收到重启请求，将以新版本 {disk_version} 重新启动", tag="version")
+
+            def _exit_soon() -> None:
+                time.sleep(0.6)      # 先把 HTTP 响应发出去再退出
+                _log.info("服务退出以应用新版本，等待平台或用户重新启动", tag="version")
+                os._exit(0)
+
+            threading.Thread(target=_exit_soon, daemon=True, name="fntools-restart").start()
+            return self.json(200, {
+                "ok": True,
+                "message": f"服务正在重启以加载 {disk_version}，约 5 秒后会自动恢复",
+                "target_version": disk_version,
+            })
 
         # GET /api/env
         if path == "/api/env" and method == "GET":
@@ -583,6 +621,54 @@ def make_server(port: int | None = None) -> ThreadingHTTPServer:
     return httpd
 
 
+def version_watch_loop(interval: int = 30) -> None:
+    """监视「装好了新版本、但服务还在跑旧代码」的漂移状态，并尝试自愈。
+
+    场景：飞牛装完新包会自行拉起服务，这可能与升级回调里的重启互相覆盖，
+    结果进程仍加载旧代码 —— 表现为「装完新版本，面板还是旧版本号，
+    必须手动停用再启用」。这里不依赖任何平台时序：
+
+      1. 发现漂移 → 标记状态，面板显示「立即重启」入口；
+      2. 宽限期后仍漂移 → 自动退出一次，交给平台重新拉起（真正加载新代码）。
+
+    防循环：同一进程只自动退出一次，并记下退出前的 PID；
+    若平台没把我们拉起来，下次进来对不上 PID 就不再自动退出，只保留提示。
+    """
+    global _AUTO_RESTART_PID
+    while True:
+        time.sleep(interval)
+        try:
+            need_restart, disk_version = env.version_drift()
+            if not need_restart:
+                if _RESTART_STATE["required"]:
+                    _RESTART_STATE.update(required=False, disk_version="")
+                _AUTO_RESTART_PID = 0
+                continue
+            if not _RESTART_STATE["required"]:
+                _RESTART_STATE.update(required=True, disk_version=disk_version)
+                _log.warn(
+                    f"检测到新版本 {disk_version} 已安装，但服务仍运行 {env.APP_VERSION}；"
+                    f"需要重启以加载新代码", tag="version")
+
+            # 跳过刚启动的进程（避免与平台启动流程抢时序），
+            # 且同一 PID 只尝试一次（服务起不来时不至于无限重启）。
+            if time.time() - START_TS < 20:
+                continue
+            if _AUTO_RESTART_PID == os.getpid():
+                continue
+            _AUTO_RESTART_PID = os.getpid()
+            _log.warn(f"自动重启以应用新版本 {disk_version}（本进程退出，由平台重新拉起）",
+                      tag="version")
+
+            def _exit_soon() -> None:
+                time.sleep(0.5)
+                os._exit(0)
+
+            threading.Thread(target=_exit_soon, daemon=True, name="fntools-auto-restart").start()
+        except Exception as exc:
+            _log.error(f"版本监视异常：{exc}")
+
+
 def health_loop(interval: int = 300) -> None:
     """定期校验已启用补丁是否仍然生效。
 
@@ -668,6 +754,8 @@ def serve(port: int | None = None) -> None:
             _log.error(f"补丁 {p.meta.id} 启动同步失败：{exc}")
     # 补丁健康校验（发现被升级覆盖等情况）
     threading.Thread(target=health_loop, daemon=True, name="fntools-health").start()
+    # 版本漂移监视：装好新版本但本进程仍是旧代码时自愈（详见函数注释）
+    threading.Thread(target=version_watch_loop, daemon=True, name="fntools-version").start()
     httpd = make_server(port)
     _log.info(f"FnTools 服务已启动：http://0.0.0.0:{httpd.server_address[1]}")
     try:
