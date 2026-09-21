@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import ssl
 import time
 import urllib.error
@@ -67,22 +68,45 @@ COVER_FILENAMES = ["artist.jpg", "artist.png", "artist.jpeg", "artist.webp", "fo
 # ---------------------------------------------------------------------------
 
 def search_kugou_artists(keyword: str, limit: int = 8) -> list[dict]:
+    """酷狗歌手搜索。
+
+    注意：`mobilecdn` 接口的返回结构已经变化过 ——
+      · 旧结构：`data = {"info": [{"imgurl": "...", "albumcount": n, ...}]}`
+      · 新结构：`data = [{singername, singerid}, ...]`（数组，且不再返回头像字段）
+    只按旧结构解析会让整个酷狗源静默返回 0 条（实测 6 位歌手全部为空）。
+    这里同时兼容两种结构，并在缺少头像字段时用官方规则拼出头像地址。
+    """
     results = []
     try:
-        url = f"http://mobilecdn.kugou.com/api/v3/search/singer?keyword={urllib.parse.quote(keyword)}&page=1&pagesize={limit}"
+        url = ("http://mobilecdn.kugou.com/api/v3/search/singer"
+               f"?keyword={urllib.parse.quote(keyword)}&page=1&pagesize={limit}")
         req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
         with urllib.request.urlopen(req, timeout=6, context=SSL_CONTEXT) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            info_list = data.get("data", {}).get("info", [])
+            payload = data.get("data") or {}
+            if isinstance(payload, dict):
+                info_list = payload.get("info") or []
+            elif isinstance(payload, list):
+                info_list = payload
+            else:
+                info_list = []
+
             for item in info_list:
-                img = item.get("imgurl", "").replace("{size}", "480")
-                if not img:
+                if not isinstance(item, dict):
                     continue
+                singer_id = str(item.get("singerid") or item.get("SingerId") or "")
+                name = item.get("singername") or item.get("SingerName") or ""
+                if not singer_id or not name:
+                    continue
+                # 新结构没有头像字段：按官方规则拼（该地址实测 HTTP 200）
+                img = (item.get("imgurl") or "").replace("{size}", "480")
+                if not img:
+                    img = f"https://imge.kugou.com/soft/collection/{singer_id}.jpg"
                 results.append({
                     "platform": "kugou",
                     "platform_name": "酷狗音乐",
-                    "artist_id": str(item.get("singerid", "")),
-                    "name": item.get("singername", ""),
+                    "artist_id": singer_id,
+                    "name": name,
                     "avatar_url": img,
                     "album_count": item.get("albumcount", 0),
                     "song_count": item.get("songcount", 0),
@@ -90,6 +114,8 @@ def search_kugou_artists(keyword: str, limit: int = 8) -> list[dict]:
                 })
     except Exception as e:
         logger.debug(f"酷狗音乐搜图失败: {e}")
+    if not results:
+        logger.debug(f"酷狗音乐未返回结果（keyword={keyword}）")
     return results
 
 
@@ -183,7 +209,78 @@ def search_qq_artists(keyword: str, limit: int = 8) -> list[dict]:
     return results
 
 
+def _normalize_artist_name(name: str) -> str:
+    """归一化歌手名用于对比：去空白、去括号补充、统一大小写。"""
+    text = re.sub(r"[（(【\[].*?[)）】\]]", "", (name or "").strip())
+    return re.sub(r"\s+", "", text).lower()
+
+
+def _relevance(item: dict, keyword: str) -> tuple:
+    """排序键（越小越靠前）：优先与关键词精确/包含匹配，再按歌曲数。"""
+    name = _normalize_artist_name(item.get("name", ""))
+    kw = _normalize_artist_name(keyword)
+    if name == kw:
+        tier = 0
+    elif name.startswith(kw) or kw.startswith(name):
+        tier = 1
+    elif kw and kw in name:
+        tier = 2
+    else:
+        # 兜底：宽松包含（去空格后仍可能因中英混排差异而错过）
+        tier = 3 if kw and kw in name.replace(" ", "") else 4
+    songs = item.get("song_count") or 0
+    try:
+        songs = int(songs)
+    except (TypeError, ValueError):
+        songs = 0
+    return (tier, -songs)
+
+
+def _is_derived_account(name: str, keyword: str) -> bool:
+    """判断是否为「关键词 + 平台化后缀」的派生账号。
+
+    例如「周杰伦战队」「周杰伦个人主播」是翻唱号/粉丝号，不是歌手本人；
+    而「安溥 anpu」「6501乐队」是正常的别名/乐队名，必须保留。
+    因此判据偏保守：只认中文运营词后缀与纯符号后缀，宁可漏判也不误伤。
+    仅在存在正主时才过滤，且被过滤项会移到列表尾部而非删除。
+    """
+    norm = _normalize_artist_name(name)
+    kw = _normalize_artist_name(keyword)
+    if not norm or not kw or norm == kw:
+        return False
+    if not norm.startswith(kw):
+        return False
+    suffix = norm[len(kw):]
+    if not suffix:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", suffix):
+        return any(w in suffix for w in ("战队", "粉丝", "音乐", "电台", "合集", "歌单",
+                                         "账号", "搬运", "翻唱", "伴奏", "现场",
+                                         "官方", "工作室", "频道", "大全", "精选",
+                                         "主播", "微博", "台", "馆", "站", "君"))
+    # 纯符号/数字后缀（如「周杰伦.」「周杰伦123」）也属派生账号；
+    # 含字母的后缀（如「安溥anpu」）视为别名，保留。
+    return not re.search(r"[a-z]", suffix)
+
+
+def _filter_derived(items: list[dict], keyword: str, min_core: int = 1) -> list[dict]:
+    """剪掉派生账号：仅当保留下来的正主数量达到 min_core 时才剪枝。"""
+    core = [it for it in items if not _is_derived_account(it.get("name", ""), keyword)]
+    if len(core) < min_core:
+        return items
+    derived = [it for it in items if _is_derived_account(it.get("name", ""), keyword)]
+    return core + derived     # 派生项挪到尾部，既清爽又不丢数据
+
+
 def search_all_sources(keyword: str, platform: str = "all", limit: int = 12) -> list[dict]:
+    """聚合多平台搜图结果。
+
+    做三件此前缺失的事：
+      1. 按**歌手名**去重（原先只按图片 URL 去重，同一位歌手在不同平台重复出现）；
+      2. 按与关键词的相关性排序（QQ/酷狗会返回「周杰伦战队」这类翻唱号，
+         原先按平台顺序原样展示，真正要找的歌手可能被挤到后面）；
+      3. 过滤派生账号，但只把它们移到尾部 —— 既不干扰主结果，也不丢数据。
+    """
     kw = (keyword or "").strip()
     if not kw:
         return []
@@ -195,14 +292,35 @@ def search_all_sources(keyword: str, platform: str = "all", limit: int = 12) -> 
     if platform in ("all", "kugou"):
         combined.extend(search_kugou_artists(kw, limit=limit))
 
+    # 同名去重：保留歌曲数最多的那条（更有可能是正主）
+    best_by_name: dict[str, dict] = {}
+    ordered: list[dict] = []
     seen_urls = set()
-    unique_list = []
     for item in combined:
         url = item.get("avatar_url")
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            unique_list.append(item)
-    return unique_list
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        name_key = _normalize_artist_name(item.get("name", ""))
+        if not name_key:
+            ordered.append(item)
+            continue
+        if name_key not in best_by_name:
+            best_by_name[name_key] = item
+            ordered.append(item)
+            continue
+        current = best_by_name[name_key]
+        try:
+            if int(item.get("song_count") or 0) > int(current.get("song_count") or 0):
+                ordered[ordered.index(current)] = item
+                best_by_name[name_key] = item
+        except (ValueError, TypeError):
+            pass
+
+    # 顺序很重要：先排序、再剪派生账号。
+    # 反过来会被排序把派生项拉回前排 —— 「周杰伦战队」的前缀匹配得分比「张悬」高。
+    ordered = sorted(ordered, key=lambda it: _relevance(it, kw))
+    return _filter_derived(ordered, kw)
 
 
 def download_image(image_url: str, max_size_mb: int = 15) -> tuple[bytes, str]:
@@ -275,29 +393,60 @@ class MusicArtistEnhancer(Patch):
         default_enabled=True,
     )
 
+    #: 数据库候选路径（诊断与查找共用，避免两处各写一份而易漂移）
+    DB_CANDIDATES = (
+        "/usr/local/apps/@appdata/trim.music/db/music.db",
+        "/var/apps/trim.music/db/music.db",
+        "/vol1/@appdata/trim.music/db/music.db",
+        "/vol2/@appdata/trim.music/db/music.db",
+    )
+
+    def _probe_path(self, path: str) -> tuple[bool, str]:
+        """探测路径可用性，区分「不存在」与「存在但没权限」。
+
+        这个区分很关键：非 root 运行时 `stat` 会直接抛 PermissionError，
+        若一律当成「不存在」，诊断就会把「权限问题」误报成「版本/路径不匹配」，
+        把排查引到完全错误的方向（实测踩到过）。
+
+        注意必须用 `os.stat` 而不是 `os.path.isfile` ——
+        后者内部把 PermissionError 吞掉并返回 False，区分不出来。
+        """
+        try:
+            st = os.stat(path)
+            return (stat.S_ISREG(st.st_mode), "" if stat.S_ISREG(st.st_mode) else "不是普通文件")
+        except PermissionError:
+            return False, "权限不足"
+        except FileNotFoundError:
+            return False, "不存在"
+        except OSError as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
     def _find_music_db(self, ctx: PatchContext | None = None) -> Path | None:
         if ctx and ctx.settings.get("db_path"):
             p = Path(ctx.settings["db_path"])
-            if p.is_file():
-                return p
-
-        candidates = [
-            Path("/usr/local/apps/@appdata/trim.music/db/music.db"),
-            Path("/var/apps/trim.music/db/music.db"),
-        ]
-        for c in candidates:
             try:
-                if c.is_file():
-                    return c
-            except Exception:
+                if p.is_file():
+                    return p
+            except OSError:
                 pass
 
-        for p in glob.glob("/vol*/@appdata/trim.music/db/music.db"):
+        for c in self.DB_CANDIDATES:
+            try:
+                if Path(c).is_file():
+                    return Path(c)
+            except OSError:
+                pass
+
+        try:
+            volumes = sorted(glob.glob("/vol*/@appdata/trim.music/db/music.db"))
+        except OSError:
+            volumes = []
+        for p in volumes:
             try:
                 cand = Path(p)
                 if cand.is_file():
                     return cand
-            except Exception:
+            except OSError:
                 pass
         return None
 
@@ -577,8 +726,15 @@ class MusicArtistEnhancer(Patch):
 
         return artists
 
-    def scan_and_import_local_covers(self) -> dict:
-        """一键全量扫描并导入本地所有 artist.jpg。"""
+    def scan_and_import_local_covers(self, force: bool = False) -> dict:
+        """扫描并导入本地 artist.jpg。
+
+        增量语义（解决「第三方工具改了封面，这里不动」的问题）：
+          · 默认：仅当本地 artist.jpg 比封面库中的现有封面**更新**时才重新导入，
+            既能同步外部改动，又不会每次把全库重导一遍；
+          · `force=True`：忽略时间戳，全部重新导入 —— 供「强制刷新」按钮使用
+            （应对时间戳没变但内容被替换、或上次导入中断等情况）。
+        """
         db_path = self._find_music_db()
         cover_root = self._find_cover_root()
         if not db_path or not cover_root:
@@ -589,12 +745,25 @@ class MusicArtistEnhancer(Patch):
             cur = conn.cursor()
             imported = []
             skipped = []
+            up_to_date = []
 
             for aid, item in artists_map.items():
                 local_cover = item.get("local_cover")
                 if not local_cover or not is_valid_image_file(local_cover):
                     skipped.append(item["name"])
                     continue
+
+                # 增量判断：封面库里的现有封面是否已经比本地文件新
+                existing = item.get("cover_guid") or ""
+                if existing and not force:
+                    stored = cover_root / existing[:2] / existing
+                    try:
+                        if (stored.is_file() and
+                                os.path.getmtime(stored) >= os.path.getmtime(local_cover)):
+                            up_to_date.append(item["name"])
+                            continue
+                    except OSError:
+                        pass    # 取不到时间戳就走正常导入流程
 
                 try:
                     # 读取图片并生成稳定的 cover_guid
@@ -634,6 +803,8 @@ class MusicArtistEnhancer(Patch):
             "total_artists": len(artists_map),
             "imported_count": len(imported),
             "skipped_count": len(skipped),
+            "up_to_date_count": len(up_to_date),
+            "force": bool(force),
             "imported": imported,
         }
 
@@ -914,7 +1085,180 @@ class MusicArtistEnhancer(Patch):
     # REST API 处理器
     # -----------------------------------------------------------------------
 
+    def diagnose(self, ctx: PatchContext | None = None) -> dict:
+        """环境体检：一次性回答「为什么这台机器上用不了」。
+
+        重点覆盖差异环境（虚拟飞牛 / 非标准安装 / 非 root）里最容易失效的假设：
+        路径位置、可写权限、数据库结构、前端资源位置、封面库位置。
+        返回结构化结果，可读也可贴给人看。
+        """
+        report: dict[str, Any] = {"checks": [], "conclusion": "", "fingerprint": {}}
+
+        def add(name: str, ok: bool | None, detail: str, hint: str = "",
+                level: str = "error") -> None:
+            row = {"name": name, "ok": ok, "detail": detail}
+            if hint:
+                row["hint"] = hint
+            if ok is False:
+                row["level"] = level
+            report["checks"].append(row)
+
+        # ---- 1. 运行环境 ----
+        import platform
+        report["fingerprint"] = {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "is_root": os.geteuid() == 0 if hasattr(os, "geteuid") else None,
+            "cwd": os.getcwd(),
+        }
+        # 内核版本：虚拟飞牛常与真实机不同，用于判断是否同一套目录布局
+        for candidate in ("/etc/os-release", "/etc/fnos-release", "/proc/version"):
+            try:
+                p = Path(candidate)
+                if p.is_file():
+                    text = p.read_text(encoding="utf-8", errors="ignore")[:300]
+                    report["fingerprint"][p.name] = text.strip().splitlines()[0][:120]
+                    break
+            except Exception:
+                continue
+
+        if hasattr(os, "geteuid"):
+            is_root = os.geteuid() == 0
+            add("以 root 运行", is_root,
+                "当前 uid=%d" % os.geteuid(),
+                "补丁需要写系统数据库与封面库，必须以 root 运行（manifest 已声明 run-as root）")
+
+        # ---- 2. 关键路径 ----
+        db_path = self._find_music_db(ctx)
+        report["fingerprint"]["db_path"] = str(db_path) if db_path else None
+        if db_path:
+            add("找到 music.db", True, str(db_path))
+        else:
+            # 逐条探测并区分「不存在 / 权限不足」，否则会把权限问题误判成路径不匹配
+            probe_lines = []
+            blocked = []
+            for cand in self.DB_CANDIDATES:
+                usable, why = self._probe_path(cand)
+                probe_lines.append(f"{cand} → {why or '可用'}")
+                if why == "权限不足":
+                    blocked.append(cand)
+            add("找到 music.db", False,
+                "；".join(probe_lines),
+                ("这些路径因权限不足无法访问：非 root 运行时看不到音乐数据库，"
+                 "请以 root 运行或通过应用中心启动（manifest 已声明 run-as root）"
+                 if blocked else
+                 "若虚拟飞牛把音乐数据装在别处，请把实际路径告知以便加入候选"))
+
+        if db_path:
+            add("music.db 可读", os.access(str(db_path), os.R_OK), str(db_path))
+            # 数据库结构：虚拟飞牛的版本可能表结构不同
+            try:
+                with sqlite3.connect(str(db_path)) as conn:
+                    tables = {r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    need = {"artist", "album", "track", "track_artist"}
+                    missing = sorted(need - tables)
+                    add("数据库表结构完整", not missing,
+                        f"缺失：{missing}" if missing else f"含 {len(tables)} 张表，关键表齐备",
+                        "虚拟飞牛若版本不同，表名可能变化；请提供上面列出的实际表名")
+                    for table, col in (("artist", "cover_guid"), ("artist", "name")):
+                        if table in tables:
+                            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                            report["fingerprint"][f"{table}.columns"] = sorted(cols)
+                            add(f"{table}.{col} 字段存在", col in cols,
+                                f"{table} 字段：{sorted(cols)}",
+                                "字段缺失说明数据库版本不匹配，需要适配")
+            except Exception as exc:
+                add("数据库可查询", False, f"{type(exc).__name__}: {exc}")
+        else:
+            add("数据库可查询", None, "跳过（未找到数据库）")
+
+        cover_root = self._find_cover_root(ctx)
+        report["fingerprint"]["cover_root"] = str(cover_root) if cover_root else None
+        add("找到官方封面库", bool(cover_root),
+            str(cover_root) if cover_root else "所有候选路径都不存在",
+            "已尝试 /vol*/@appmeta/trim.music/cover/artist、"
+            "/volume*/@appmeta/... 、/usr/local/apps/@appdata/... —— "
+            "虚拟飞牛的多存储卷命名可能不同")
+        if cover_root:
+            add("封面库可写", os.access(str(cover_root), os.W_OK), str(cover_root),
+                "无法写入时「应用封面」会失败")
+            try:
+                layers = [d.name for d in cover_root.iterdir() if d.is_dir()]
+                report["fingerprint"]["cover_layers"] = len(layers)
+                add("封面库有内容", len(layers) > 0,
+                    f"{len(layers)} 个子目录", level="warning")
+            except Exception as exc:
+                add("封面库可列举", False, f"{type(exc).__name__}: {exc}")
+
+        web_html = self._find_web_html(ctx)
+        report["fingerprint"]["web_html"] = str(web_html) if web_html else None
+        add("找到音乐前端 index.html", bool(web_html),
+            str(web_html) if web_html else "所有候选路径都不存在",
+            "找不到就无法注入按钮；虚拟飞牛的音乐应用安装位置可能不同")
+        if web_html:
+            add("音乐前端可写", os.access(str(web_html), os.W_OK), str(web_html),
+                "无法写入时补丁无法注入【歌手管理】按钮")
+            try:
+                text = web_html.read_text(encoding="utf-8")
+                injected = HTML_MARKER_START in text
+                add("补丁已注入前端", injected,
+                    "已注入" if injected else "未注入（补丁可能处于停用状态）",
+                    level="warning")
+            except Exception as exc:
+                add("前端可读取", False, f"{type(exc).__name__}: {exc}")
+
+        # ---- 3. 媒体目录（本地 artist.jpg 来源）----
+        try:
+            if db_path:
+                with sqlite3.connect(str(db_path)) as conn:
+                    row = conn.execute(
+                        "SELECT af.path FROM audio_file af LIMIT 1").fetchone()
+                    if row and row[0]:
+                        sample = Path(row[0])
+                        report["fingerprint"]["sample_audio"] = str(sample)
+                        add("音频文件可访问", sample.exists(), str(sample),
+                            "媒体目录未挂载或路径变化时，导入本地封面会全部跳过")
+                    else:
+                        add("媒体库有音频记录", False, "audio_file 表为空",
+                            "虚拟飞牛若未挂载媒体库，本地封面导入无从进行", level="warning")
+        except Exception as exc:
+            add("媒体库探测", False, f"{type(exc).__name__}: {exc}")
+
+        # ---- 4. 封面库实际写入探测 ----
+        if cover_root:
+            try:
+                probe = cover_root / ".fntools-write-probe"
+                probe.write_bytes(b"probe")
+                probe.unlink()
+                add("封面库实际可写", True, "已成功写入并删除探针文件")
+            except Exception as exc:
+                add("封面库实际可写", False, f"{type(exc).__name__}: {exc}",
+                    "只读挂载或权限不足；这是「用不了」的最常见原因")
+
+        failures = [c for c in report["checks"] if c.get("ok") is False]
+        blockers = [c for c in failures if c.get("level") != "warning"]
+        if not failures:
+            report["conclusion"] = "环境自检通过：路径、权限、数据库结构均正常。"
+        elif not blockers:
+            report["conclusion"] = "环境基本可用，但存在告警项：" + "；".join(
+                c["name"] for c in failures)
+        else:
+            report["conclusion"] = "环境存在阻断项：" + "；".join(
+                c["name"] for c in blockers) + "。请把本报告完整提供以便修复。"
+        report["ok"] = not blockers
+        return report
+
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
+        # GET /diagnose: 环境体检（虚拟飞牛等异常环境用来自助定位问题）
+        if path == "/diagnose" and method == "GET":
+            try:
+                return 200, {"ok": True, "data": self.diagnose(None)}
+            except Exception as exc:
+                logger.exception("音乐诊断失败")
+                return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
         # GET /script.js: 前端挂载 JS 脚本
         # 注意：这里刻意沿用内核 `_send` 的默认 `Cache-Control: no-store`，
         # 与此前「静态资源必须回源校验」的改动不冲突 —— 注入标签里的 URL
@@ -1001,9 +1345,11 @@ class MusicArtistEnhancer(Patch):
             }
 
         # POST /scan-import-local: 一键扫描并导入所有本地 artist.jpg
+        # body 可选 {"force": true} —— 忽略时间戳全量重导（强制刷新）
         if path == "/scan-import-local" and method == "POST":
             try:
-                res = self.scan_and_import_local_covers()
+                force = bool((body or {}).get("force"))
+                res = self.scan_and_import_local_covers(force=force)
                 return 200, {"ok": True, "data": res}
             except Exception as e:
                 return 500, {"error": str(e)}

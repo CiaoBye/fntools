@@ -2,11 +2,13 @@
 """飞牛音乐歌手封面增强补丁测试套件。"""
 
 import base64
+import json
 import os
 import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -171,6 +173,165 @@ class TestMusicArtistEnhancer(unittest.TestCase):
                 target_file = self.cover_root / guid[:2] / guid
                 self.assertTrue(target_file.is_file())
                 self.assertEqual(target_file.read_bytes(), self.fake_jpg_bytes)
+
+    def test_scan_and_import_force_refresh(self):
+        """强制刷新必须忽略时间戳重新导入；默认模式应跳过已最新的歌手。"""
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
+             patch.object(self.patch, "_find_cover_root", return_value=self.cover_root):
+            first = self.patch.scan_and_import_local_covers()
+            self.assertEqual(first["imported_count"], 1)
+            self.assertFalse(first["force"])
+
+            # 第二次默认调用：本地文件未变 → 应识别为「已是最新」而不是重复导入
+            second = self.patch.scan_and_import_local_covers()
+            self.assertEqual(second["imported_count"], 0)
+            self.assertEqual(second["up_to_date_count"], 1)
+
+            # 强制刷新：即使时间戳没变也要重新导入
+            forced = self.patch.scan_and_import_local_covers(force=True)
+            self.assertEqual(forced["imported_count"], 1)
+            self.assertTrue(forced["force"])
+
+    def test_scan_and_import_detects_external_change(self):
+        """第三方软件改过 artist.jpg（时间戳更新）后，默认模式应重新导入。"""
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
+             patch.object(self.patch, "_find_cover_root", return_value=self.cover_root):
+            self.patch.scan_and_import_local_covers()
+            # 模拟外部工具替换图片并写入更新的时间戳
+            new_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00EXTERNAL"
+            self.artist1_cover.write_bytes(new_bytes)
+            future = time.time() + 60
+            os.utime(self.artist1_cover, (future, future))
+
+            res = self.patch.scan_and_import_local_covers()
+            self.assertEqual(res["imported_count"], 1, "外部改动应被重新导入")
+            with sqlite3.connect(str(self.db_path)) as conn:
+                guid = conn.execute("SELECT cover_guid FROM artist WHERE id = 1").fetchone()[0]
+            stored = self.cover_root / guid[:2] / guid
+            self.assertEqual(stored.read_bytes(), new_bytes, "封面库应更新为外部改动后的图片")
+
+    def test_diagnose_reports_missing_environment(self):
+        """体检报告必须结构完整，并在缺数据库时给出结论与提示。"""
+        with patch.object(self.patch, "_find_music_db", return_value=None), \
+             patch.object(self.patch, "_find_cover_root", return_value=None), \
+             patch.object(self.patch, "_find_web_html", return_value=None):
+            report = self.patch.diagnose(None)
+        self.assertIn("checks", report)
+        self.assertIn("conclusion", report)
+        self.assertIn("fingerprint", report)
+        self.assertFalse(report["ok"])
+        names = {c["name"]: c for c in report["checks"]}
+        self.assertIn("找到 music.db", names)
+        self.assertFalse(names["找到 music.db"]["ok"])
+        self.assertIn("hint", names["找到 music.db"])
+        self.assertIn("python", report["fingerprint"])
+
+    def test_diagnose_verifies_db_schema(self):
+        """体检要真正校验表结构，而不只是看文件是否存在。"""
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
+             patch.object(self.patch, "_find_cover_root", return_value=self.cover_root), \
+             patch.object(self.patch, "_find_web_html", return_value=None):
+            report = self.patch.diagnose(None)
+        names = {c["name"]: c for c in report["checks"]}
+        self.assertIn("数据库表结构完整", names)
+        self.assertTrue(names["数据库表结构完整"]["ok"], names["数据库表结构完整"]["detail"])
+        self.assertIn("artist.columns", report["fingerprint"])
+
+    def test_kugou_parses_new_array_payload(self):
+        """酷狗接口已把 data 从 {info:[...]} 改成数组，且不再返回图片字段。
+
+        此前只按旧结构解析 → 整个酷狗源静默返回 0 条（实测 6 位歌手全空）。
+        """
+        new_payload = json.dumps({
+            "status": 1,
+            "data": [{"singername": "周杰伦", "singerid": 3520}],
+        }).encode("utf-8")
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return new_payload
+
+        with patch("urllib.request.urlopen", return_value=FakeResp()):
+            from patches.music_artist_enhancer import search_kugou_artists
+            results = search_kugou_artists("周杰伦", limit=5)
+        self.assertEqual(len(results), 1, "新结构数组必须能解析出结果")
+        self.assertEqual(results[0]["name"], "周杰伦")
+        self.assertEqual(results[0]["artist_id"], "3520")
+        self.assertIn("imge.kugou.com", results[0]["avatar_url"])
+        self.assertIn("3520", results[0]["avatar_url"])
+
+    def test_kugou_keeps_backward_compatibility(self):
+        """旧结构（data.info + imgurl）仍要能解析，避免老环境回退。"""
+        old_payload = json.dumps({
+            "status": 1,
+            "data": {"info": [{"singername": "老结构", "singerid": 999,
+                               "imgurl": "https://imge.kugou.com/x/{size}.jpg",
+                               "albumcount": 3, "songcount": 20}]},
+        }).encode("utf-8")
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return old_payload
+
+        with patch("urllib.request.urlopen", return_value=FakeResp()):
+            from patches.music_artist_enhancer import search_kugou_artists
+            results = search_kugou_artists("老结构", limit=5)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["album_count"], 3)
+        self.assertIn("480", results[0]["avatar_url"], "{size} 占位符应被替换")
+
+    def test_search_all_sources_dedup_and_relevance(self):
+        """同名歌手去重，且正主排在派生账号（翻唱号/粉丝号）之前。"""
+        from patches.music_artist_enhancer import search_all_sources
+
+        def fake_netease(kw, limit=8):
+            return [
+                {"platform": "netease", "platform_name": "网易云音乐", "name": "周杰伦",
+                 "avatar_url": "https://n/1.jpg", "song_count": 1000},
+                {"platform": "netease", "platform_name": "网易云音乐", "name": "周杰伦",
+                 "avatar_url": "https://n/2.jpg", "song_count": 5},
+            ]
+
+        def fake_qq(kw, limit=8):
+            return [
+                {"platform": "qq", "platform_name": "QQ音乐", "name": "周杰伦战队",
+                 "avatar_url": "https://q/1.jpg", "song_count": 3},
+                {"platform": "qq", "platform_name": "QQ音乐", "name": "周杰伦",
+                 "avatar_url": "https://q/2.jpg", "song_count": 800},
+            ]
+
+        def fake_kugou(kw, limit=8):
+            return [
+                {"platform": "kugou", "platform_name": "酷狗音乐", "name": "张悬",
+                 "avatar_url": "https://k/1.jpg", "song_count": 500},
+            ]
+
+        with patch("patches.music_artist_enhancer.search_netease_artists", fake_netease), \
+             patch("patches.music_artist_enhancer.search_qq_artists", fake_qq), \
+             patch("patches.music_artist_enhancer.search_kugou_artists", fake_kugou):
+            results = search_all_sources("周杰伦", "all")
+
+        names = [r["name"] for r in results]
+        self.assertEqual(names.count("周杰伦"), 1, "同名歌手应只保留一条")
+        self.assertEqual(names[0], "周杰伦", "正主必须排第一")
+        self.assertIn("张悬", names, "非同名歌手不应被误删")
+        if "周杰伦战队" in names:
+            self.assertGreater(names.index("周杰伦战队"), names.index("周杰伦"))
+        kept = next(r for r in results if r["name"] == "周杰伦")
+        self.assertEqual(kept["song_count"], 1000, "应保留歌曲数更多的平台结果")
+
+    def test_derived_account_detection(self):
+        """派生账号识别：后缀型干扰项要被认出，正常名字不能被误伤。"""
+        from patches.music_artist_enhancer import _is_derived_account
+        for name in ["周杰伦战队", "周杰伦个人主播", "周杰伦微博台", "周杰伦."]:
+            with self.subTest(name=name):
+                self.assertTrue(_is_derived_account(name, "周杰伦"))
+        for name, kw in [("周杰伦", "周杰伦"), ("安溥 anpu", "安溥"),
+                         ("6501乐队", "6501"), ("张悬", "安溥")]:
+            with self.subTest(name=name):
+                self.assertFalse(_is_derived_account(name, kw))
 
     def test_save_artist_cover_and_sync_local(self):
         new_cover_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIFnewartistcoverimage"

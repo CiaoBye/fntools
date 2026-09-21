@@ -80,6 +80,7 @@ fntools rollback <backup_id>        # 回滚指定备份
 fntools rollback-all                # 一键回滚全部
 fntools config --set max_width=2000 # 改配置
 fntools logs --type audit -n 100    # 审计日志
+fntools music-diagnose              # 音乐环境体检（路径/权限/数据库结构），加 --json 便于上报
 ```
 
 ### 凭据获取（不需要手动找 token）
@@ -187,10 +188,15 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 （`/vol*/@appmeta/trim.music/cover/artist/`），并把管理中心原生注入官方 Web 页面。
 
 - **原生 Web 集成**：在飞牛音乐「歌手」页工具栏注入【🎨 歌手管理】按钮，
-  在单歌手详情页注入圆形相机图标按钮（与官方「排序/筛选」图标同规格）；
+  在单歌手详情页注入圆形相机图标按钮 —— 位置对齐官方「排序/筛选」图标所在行，
+  歌曲与专辑两个标签页都一致；
 - **本地封面一键导入**：自动关联音频与歌手目录，扫描 `artist.jpg` 批量导入，
   可选写回本地媒体目录永久归档，Web 端与手机 App 端同步点亮；
+  导入是**增量**的：本地文件比封面库更新时才重导，已是最新的会跳过并汇报数量；
+- **🔄 强制刷新**：用其他软件（Mp3tag、foobar2000 等）改过歌手图片或歌词之后，
+  用这个忽略时间戳全量重导一遍 —— 这是「第三方改动不同步」的官方解决入口；
 - **免密多源在线搜图**：网易云 / QQ 音乐 / 酷狗高清图源，在线换图并可同步写回本地；
+  结果按歌手名去重、按相关度排序，粉丝/翻唱号会被排到末尾；
 - **仅保留专辑艺术家**：把合唱/客串曲目的歌手归并对齐到主专辑艺术家，
   并清理无独立专辑的客串歌手；对齐前自动建备份表，
   提供一键**无损还原**（`_fntools_backup_track_artist` / `_fntools_backup_artist`）。
@@ -199,6 +205,18 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 > 换封面按钮只在**歌手详情页**（`/artists?artistId=…`）出现，
 > 专辑、歌单等同样有「播放全部」按钮的页面不会被误注入。
+> 按钮位置以官方排序按钮为锚点动态计算，官方前端改版导致找不到锚点时会**不注入**，
+> 而不是把按钮放到错误的位置。
+
+**在虚拟机 / 非标准环境里用不了时**，先跑环境体检，它会指出具体卡在哪一步：
+
+```bash
+fntools music-diagnose            # 逐项检查运行身份、数据库、封面库、前端资源与权限
+fntools music-diagnose --json     # 输出 JSON，便于复制上报
+```
+
+体检覆盖最常见的失败原因：非 root 运行、数据库位置与表结构不匹配、
+封面库只读、音乐前端路径不同、媒体目录未挂载。
 
 ---
 
@@ -308,7 +326,7 @@ bash tools/deploy.sh --verify
 
 ## 测试
 
-当前本地测试共 **418 项**，分布在 17 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
+当前本地测试共 **423 项**，分布在 17 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
 
 ```bash
 # 内核与框架
@@ -332,7 +350,7 @@ python3 tests/test_poster_cors.py             #  11 项：跨源限制与凭据�
 
 # 补丁 3 / 4 与面板
 python3 tests/test_hide_no_avatar_actors.py   #  10 项：无头像演员过滤
-python3 tests/test_music_artist_enhancer.py   #   7 项：音乐封面增强（数据库/注入/端点）
+python3 tests/test_music_artist_enhancer.py   #  15 项：音乐封面增强（多源/强制刷新/体检）
 python3 tests/test_ui_and_silent_auth.py      #   4 项：面板与静默认证
 python3 tests/test_ui_boot_and_cache.py       #  21 项：前端脚本契约 + 启动兜底 + 缓存策略
 ```

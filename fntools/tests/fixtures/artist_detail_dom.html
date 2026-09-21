@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>歌手详情页 DOM 复刻（用于挂载位置验证）</title>
+<style>
+  body { margin: 0; background: #1a1b1f; color: #eee; font: 14px/1.5 -apple-system, "PingFang SC", sans-serif; }
+  /* 复刻官方结构：Tailwind 等价样式 */
+  .flex { display: flex; }
+  .flex-wrap { flex-wrap: wrap; }
+  .items-center { align-items: center; }
+  .gap-2 { gap: 8px; }
+  .gap-6 { gap: 24px; }
+  .mb-6 { margin-bottom: 24px; }
+  .mt-super-loose { margin-top: 16px; }
+  .w-full { width: 100%; }
+  .min-w-0 { min-width: 0; }
+  .flex-1 { flex: 1; }
+  .shrink-0 { flex-shrink: 0; }
+  .cover { width: 200px; height: 200px; border-radius: 50%; background: #333; }
+  .artist-name { font-size: 32px; font-weight: 700; }
+  .artist-stat { color: #999; font-size: 14px; }
+  .btn-primary {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 8px 18px; border-radius: 20px; border: none;
+    background: rgba(255,255,255,.1); color: #eee; font-size: 14px; cursor: pointer;
+  }
+  .icon-btn {
+    width: 32px; height: 32px; min-width: 32px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 50%; border: none; background: rgba(255,255,255,.08);
+    color: rgba(255,255,255,.7); cursor: pointer;
+  }
+  .tabs { display: flex; gap: 20px; margin: 20px 0 10px; border-bottom: 1px solid #333; }
+  .tab { padding: 8px 0; background: none; border: none; color: #999; cursor: pointer; font-size: 14px; }
+  .tab.active { color: #fff; border-bottom: 2px solid #fff; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="root">
+  <!-- 与官方 bundle 一致：封面 + min-w-0 flex-1（内含标题与按钮行） -->
+  <div class="flex shrink-0 items-center gap-6 mb-6">
+    <div class="cover"></div>
+    <div class="min-w-0 flex-1">
+      <div class="artist-name" id="artist-name">6501</div>
+      <div class="artist-stat" id="artist-stat">47 首歌 · 4 张专辑</div>
+
+      <!-- ★ 按钮行：官方为 mt-super-loose flex w-full flex-wrap items-center gap-2 -->
+      <div class="mt-super-loose flex w-full flex-wrap items-center gap-2" id="action-row">
+        <!-- 歌曲 tab：播放全部 + 排序 + 筛选 -->
+        <span id="toolbar-songs" class="flex items-center gap-2">
+          <button class="btn-primary" id="play-all">
+            <svg width="14" height="14" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+            <span>播放全部</span>
+          </button>
+          <button class="icon-btn" id="sort-songs" aria-label="排序">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 6h18M3 12h12M3 18h6"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="filter-songs" aria-label="筛选">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 5h18l-7 8v6l-4 2v-8z"/>
+            </svg>
+          </button>
+        </span>
+
+        <!-- 专辑 tab：只有一个排序按钮 -->
+        <span id="toolbar-albums" class="hidden">
+          <button class="icon-btn" id="sort-albums" aria-label="排序">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 6h18M3 12h12M3 18h6"/>
+            </svg>
+          </button>
+        </span>
+      </div>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="songs">歌曲 47</button>
+    <button class="tab" data-tab="albums">专辑 4</button>
+  </div>
+  <div id="songs-panel" class="flex items-center gap-2"><span>歌曲列表</span></div>
+  <div id="albums-panel" class="hidden">专辑列表</div>
+</div>
+
+<script>
+  // 官方前端把 i18n 实例挂在 window 上；这里给出常见形态之一供脚本读取
+  window.__MUSIC_I18N__ = { t: (k) => (k === 'common.menu.sort' ? '排序' : k) };
+  document.querySelectorAll('.tab').forEach(tab => {
+    tab.onclick = () => {
+      const name = tab.dataset.tab;
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
+      document.getElementById('toolbar-songs').classList.toggle('hidden', name !== 'songs');
+      document.getElementById('toolbar-albums').classList.toggle('hidden', name !== 'albums');
+      document.getElementById('songs-panel').classList.toggle('hidden', name !== 'songs');
+      document.getElementById('albums-panel').classList.toggle('hidden', name !== 'albums');
+    };
+  });
+</script>
+</body>
+</html>

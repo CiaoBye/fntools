@@ -946,8 +946,11 @@ function patchCard(p) {
         📊 全库 <b>${total}</b> 歌手 · <b>${hasCover}</b> 已有封面 · 可导入本地 <b>${hasLocal}</b>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-sm" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 自动导入官方封面库">
+        <button class="btn btn-sm" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 自动导入官方封面库（已是最新的会自动跳过）">
           ⚡ 一键导入本地封面 (${hasLocal})
+        </button>
+        <button class="btn btn-sm" data-act="music-force-refresh" data-id="${m.id}" title="用其他软件改过歌手图片或歌词后，用这个忽略时间戳全量重导一次">
+          🔄 强制刷新
         </button>
         <button class="btn btn-sm" data-act="music-align-artists" data-id="${m.id}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手，使歌手列表与专辑保持整洁">
           🧹 仅保留专辑艺术家
@@ -1189,13 +1192,23 @@ document.addEventListener('click', async (e) => {
     } finally {
       actBtn.disabled = false;
     }
-  } else if (act === 'music-import-local') {
+  } else if (act === 'music-import-local' || act === 'music-force-refresh') {
+    const force = act === 'music-force-refresh';
+    if (force && !confirm('强制刷新会忽略时间戳，把本地 artist.jpg 全部重新导入一遍。\n\n适用于用其他软件改过歌手图片或歌词、但这里仍显示旧封面的情况。\n\n是否继续？')) {
+      return;
+    }
     actBtn.disabled = true;
-    toast('正在扫描本地 artist.jpg 并导入官方封面库...', '');
+    toast(force ? '正在强制刷新本地封面...' : '正在扫描本地 artist.jpg 并导入官方封面库...', '');
     try {
-      const r = await api('/api/patch-custom/music-artist-enhancer/scan-import-local', { method: 'POST', body: {} });
+      const r = await api('/api/patch-custom/music-artist-enhancer/scan-import-local', {
+        method: 'POST',
+        body: { force },
+      });
       if (r.ok && r.data) {
-        toast(`成功导入 ${r.data.imported_count || 0} 位歌手封面！官方全端即时生效。`, 'ok');
+        const upToDate = r.data.up_to_date_count || 0;
+        toast(force
+          ? `强制刷新完成！已重新导入 ${r.data.imported_count || 0} 位歌手封面。`
+          : `导入完成：新导入 ${r.data.imported_count || 0} 位${upToDate ? `，${upToDate} 位已是最新` : ''}。`, 'ok');
       } else {
         toast('导入未完成：' + (r.error || '未知原因'), 'err');
       }

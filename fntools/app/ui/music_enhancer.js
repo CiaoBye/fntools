@@ -602,9 +602,13 @@
                         <span id="fn-mm-status-tag" class="fn-badge fn-badge-album" style="font-size:11px;padding:3px 8px;">加载中...</span>
                     </div>
                     <div class="fn-mm-actions-top">
-                        <button id="fn-mm-import-all-btn" class="fn-mm-action-chip" title="批量扫描所有本地歌手目录并导入 artist.jpg">
+                        <button id="fn-mm-import-all-btn" class="fn-mm-action-chip" title="批量扫描所有本地歌手目录并导入 artist.jpg（自动跳过已是最新的）">
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                             <span>一键导入本地封面</span>
+                        </button>
+                        <button id="fn-mm-force-refresh-btn" class="fn-mm-action-chip" title="用其他软件改过歌手图片或歌词后，用这个忽略时间戳全量重导一次">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+                            <span>强制刷新</span>
                         </button>
                         <button id="fn-mm-align-btn" class="fn-mm-action-chip danger" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手，使歌手列表与专辑保持整洁">
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"></path></svg>
@@ -657,7 +661,10 @@
             if (e.target === modalEl) closeManageModal();
         };
 
-        modalEl.querySelector('#fn-mm-import-all-btn').onclick = doImportAllLocal;
+        // 注意：必须用箭头函数包一层。直接把函数赋给 onclick 会把「点击事件对象」
+        // 作为第一个参数传进去，而 Event 是 truthy —— 普通导入会误入强制模式并弹确认框。
+        modalEl.querySelector('#fn-mm-import-all-btn').onclick = () => doImportAllLocal(false);
+        modalEl.querySelector('#fn-mm-force-refresh-btn').onclick = () => doImportAllLocal(true);
         modalEl.querySelector('#fn-mm-align-btn').onclick = doAlignAlbumArtists;
         modalEl.querySelector('#fn-mm-revert-btn').onclick = doRevertAlbumArtists;
 
@@ -1010,17 +1017,31 @@
         }
     }
 
-    async function doImportAllLocal() {
+    async function doImportAllLocal(force = false) {
         if (state.isBatchOperating) return;
+        if (force && !confirm(
+            '强制刷新会忽略时间戳，把本地 artist.jpg 全部重新导入一遍。\n\n' +
+            '适用于：用其他软件（如 Mp3tag、foobar2000、群晖/威联通工具）改过歌手图片或歌词，' +
+            '但这里仍显示旧封面的情况。\n\n是否继续？'
+        )) return;
         state.isBatchOperating = true;
-        showToast('正在扫描全库本地 artist.jpg 并批量导入官方库...');
+        showToast(force
+            ? '正在强制刷新：全量重新导入本地 artist.jpg...'
+            : '正在扫描全库本地 artist.jpg 并批量导入官方库...');
         try {
-            const resp = await fetch(`${API_BASE}/scan-import-local`, { method: 'POST' });
+            const resp = await fetch(`${API_BASE}/scan-import-local`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ force: !!force }),
+            });
             const data = await resp.json();
             if (!resp.ok || !data.ok) throw new Error(data.error || '批量导入失败');
 
             const count = data.data?.imported_count || 0;
-            showToast(`批量导入成功！已点亮 ${count} 位歌手封面。`);
+            const upToDate = data.data?.up_to_date_count || 0;
+            showToast(force
+                ? `强制刷新完成！已重新导入 ${count} 位歌手封面。`
+                : `导入完成：新导入 ${count} 位${upToDate ? `，另有 ${upToDate} 位已是最新` : ''}。`);
             await loadArtistsAndStats();
         } catch (e) {
             showToast('批量导入失败：' + e.message);
@@ -1159,66 +1180,165 @@
         ) && new URLSearchParams(location.search).has('artistId');
 
         if (isArtistDetail) {
-            const buttons2 = Array.from(document.querySelectorAll('button, div, span'));
-            let playAllBtn = null;
-            for (const el of buttons2) {
-                if (el.closest('aside') || el.closest('nav') || el.closest('#fn-music-manage-modal')) continue;
-                const txt = (el.textContent || '').trim();
-                if (txt === '播放全部' || (txt.includes('播放全部') && txt.length <= 8)) {
-                    playAllBtn = el.closest('button') || el;
-                    break;
+            // 官方详情页结构（取自前端 bundle，两个 tab 布局不同）：
+            //   <div className="min-w-0 flex-1">
+            //     <ArtistHeader/>                        // 歌手名 + "N 首歌 · M 张专辑"
+            //     <div className="... flex ... gap-2">   ← 按钮应落在这一行
+            //       {歌曲 tab：<播放全部 + 排序/筛选/选择 工具栏>}
+            //       {专辑 tab：<排序按钮>}
+            // 以**官方排序/筛选按钮所在行**为锚点，两个 tab 都能落到同一视觉位置；
+            // 旧实现插进「播放全部」的父容器，歌曲 tab 下会落进工具栏内层导致错位换行。
+            const findSortButton = () => {
+                let localeSort = '';
+                try {
+                    const i18n = window.__MUSIC_I18N__ || window.i18n || window.$t;
+                    localeSort = (i18n && i18n.t && i18n.t('common.menu.sort')) || '';
+                } catch (e) { /* i18n 形态未知时忽略，继续走文本与图标兜底 */ }
+                const looksLikeSortIcon = (el) => {
+                    const svg = el.querySelector && el.querySelector('svg');
+                    if (!svg) return false;
+                    const html = svg.outerHTML || '';
+                    if (html.length > 700) return false;
+                    const shapes = svg.querySelectorAll('path, line, rect, circle');
+                    // 官方排序图标是几条横线（hamburger / 递减线）
+                    return shapes.length > 0 && shapes.length <= 6 && /(h1|h2|h3|v1|v2|v3)/i.test(html);
+                };
+                for (const el of document.querySelectorAll('button, [role="button"]')) {
+                    if (el.closest('aside') || el.closest('nav') ||
+                        el.closest('#fn-music-manage-modal') || el.closest('#fn-enh-action-btn')) continue;
+                    const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+                    const text = (el.textContent || '').trim();
+                    if ((localeSort && (label === localeSort || text === localeSort)) ||
+                        label.includes('排序') || text.includes('排序')) {
+                        return el;
+                    }
+                    // 歌曲 tab 的筛选按钮与排序同排，等价锚点
+                    if (label.includes('筛选') || text.includes('筛选')) return el;
+                    if (!label && !text && looksLikeSortIcon(el)) return el;
                 }
-            }
+                return null;
+            };
 
-            if (playAllBtn) {
-                let container = playAllBtn.parentElement;
-                for (let i = 0; i < 5 && container; i++) {
-                    if (container.querySelector('img, .el-avatar, .semi-avatar')) break;
-                    container = container.parentElement;
-                }
-
-                if (container) {
-                    let artistName = '';
-                    let maxFs = 0;
-                    container.querySelectorAll('h1, h2, h3, div, span').forEach(n => {
-                        const t = (n.textContent || '').trim();
-                        if (!t || t.includes('播放全部') || t.includes('首歌') || t.includes('专辑') || t.length > 30) return;
-                        if (n.children.length > 2) return;
-                        const fs = parseFloat(window.getComputedStyle(n).fontSize) || 0;
-                        if (fs > maxFs && fs >= 16) {
-                            maxFs = fs;
-                            artistName = t;
-                        }
-                    });
-
-                    if (artistName) {
-                        const bar = playAllBtn.parentElement;
-                        if (bar && !bar.querySelector('#fn-enh-action-btn')) {
-                            injectStyles();
-                            const btn = document.createElement('button');
-                            btn.id = 'fn-enh-action-btn';
-                            btn.className = 'fn-enh-detail-icon-btn';
-                            btn.setAttribute('title', '更换歌手封面');
-                            btn.setAttribute('aria-label', '更换歌手封面');
-                            btn.innerHTML = `
-                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
-                                    <circle cx="12" cy="13" r="4"/>
-                                </svg>
-                            `;
-                            btn.onclick = (e) => {
-                                e.stopPropagation();
-                                openManageModal(artistName);
-                            };
-
-                            if (playAllBtn.nextSibling) {
-                                bar.insertBefore(btn, playAllBtn.nextSibling);
-                            } else {
-                                bar.appendChild(btn);
-                            }
-                        }
+            const findPlayAllButton = () => {
+                for (const el of document.querySelectorAll('button, div, span')) {
+                    if (el.closest('aside') || el.closest('nav') || el.closest('#fn-music-manage-modal')) continue;
+                    const txt = (el.textContent || '').trim();
+                    if (txt === '播放全部' || (txt.includes('播放全部') && txt.length <= 8)) {
+                        return el.closest('button') || el;
                     }
                 }
+                return null;
+            };
+
+            const resolveArtistName = (anchor) => {
+                // 从锚点向上找到包含歌手名的头部容器，再取字号最大的短文本。
+                let container = anchor;
+                for (let i = 0; i < 6 && container; i++) {
+                    if (container.querySelector && container.querySelector('h1, h2, h3')) break;
+                    container = container.parentElement;
+                }
+                if (!container) return '';
+                let name = '';
+                let maxFs = 0;
+                container.querySelectorAll('h1, h2, h3, div, span').forEach(n => {
+                    const t = (n.textContent || '').trim();
+                    if (!t || t.includes('播放全部') || t.includes('首歌') || t.includes('专辑') ||
+                        t.includes('排序') || t.includes('筛选')) return;
+                    if (t.length > 30 || n.children.length > 2) return;
+                    const fs = parseFloat(window.getComputedStyle(n).fontSize) || 0;
+                    if (fs > maxFs && fs >= 16) { maxFs = fs; name = t; }
+                });
+                return name;
+            };
+
+            // 记住当前绑定的歌手名：官方 SPA 切歌手时按钮节点可能被复用，
+            // 若闭包里始终是第一位歌手，点开的就是错误的歌手。
+            if (typeof mountWebButtons._detailArtist !== 'string') {
+                mountWebButtons._detailArtist = '';
+            }
+
+            // 锚点优先级：排序/筛选按钮 → 播放全部按钮；都找不到就不注入，宁可没有也不乱放
+            const anchor = findSortButton() || findPlayAllButton();
+
+            // 向上找到「官方按钮行」。官方结构（取自前端 bundle）：
+            //   <div className="min-w-0 flex-1">
+            //     <ArtistHeader/>
+            //     <div className="mt-super-loose flex w-full flex-wrap items-center gap-2">  ← 目标行
+            //       {歌曲 tab：<span class="flex …">播放全部 + 排序 + 筛选</span>}
+            //       {专辑 tab：<排序按钮>}
+            // 判据用类特征 `flex` + `w-full`，而不是宽度测量：
+            //  - 只取第一层会落进歌曲工具栏的内层 <span>（切到专辑 tab 随它隐藏 → 按钮消失）；
+            //  - 取最外层会落进「封面 + 信息」那一整行（按钮跑到封面旁边）；
+            //  - 不依赖 getBoundingClientRect，测试环境（jsdom 无布局）同样成立。
+            const resolveActionRow = (el) => {
+                if (!el || !el.parentElement) return null;
+                const classOf = (node) => {
+                    const cls = node && node.className;
+                    return typeof cls === 'string' ? cls : '';
+                };
+                const isFlex = (node) => classOf(node).includes('flex');
+                const isFullWidthRow = (node) => {
+                    const cls = classOf(node);
+                    return isFlex(node) && /\bw-full\b/.test(cls);
+                };
+                const closest = document.querySelector('#fn-enh-action-btn');
+                if (closest) {
+                    const currentRow = closest.parentElement;
+                    if (currentRow && isFullWidthRow(currentRow)) return currentRow;
+                }
+                let node = el.parentElement;
+                for (let i = 0; i < 6 && node && node !== document.body; i++) {
+                    if (isFullWidthRow(node)) return node;
+                    node = node.parentElement;
+                }
+                // 兜底：官方若改了类名，退回到「包含锚点的那一层」，至少不抛错也不乱放
+                return el.parentElement;
+            };
+            const row = anchor ? resolveActionRow(anchor) : null;
+            const artistName = anchor ? resolveArtistName(anchor) : '';
+
+            if (anchor && row && artistName) {
+                let btn = document.querySelector('#fn-enh-action-btn');
+                if (!btn) {
+                    injectStyles();
+                    btn = document.createElement('button');
+                    btn.id = 'fn-enh-action-btn';
+                    btn.className = 'fn-enh-detail-icon-btn';
+                    btn.setAttribute('title', '更换歌手封面');
+                    btn.setAttribute('aria-label', '更换歌手封面');
+                    btn.innerHTML = `
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                            <circle cx="12" cy="13" r="4"/>
+                        </svg>
+                    `;
+                    btn.onclick = (e) => {
+                        e.stopPropagation();
+                        // 读共享变量而非创建时的常量：切歌手后仍指向当前歌手
+                        openManageModal(mountWebButtons._detailArtist || artistName);
+                    };
+                }
+                // 每次都校正位置：切 tab 会让官方重渲染按钮行，
+                // 旧按钮可能还留在已隐藏的容器里（等于消失），必须搬到当前行。
+                //
+                // 参照点必须是**与按钮同容器**的节点：锚点可能包在内层 <span> 里，
+                // 直接拿它的 nextSibling 去行里 insertBefore 会因「参照节点不是该容器的子节点」抛错。
+                // 因此：锚点的父容器就是行本身 → 插到锚点之后；否则（锚点在内层包装里）
+                // 追加到行尾，视觉上同样紧跟排序/筛选按钮。
+                const container = anchor.parentElement === row ? row : null;
+                const reference = container ? anchor.nextSibling : null;
+                const alreadyPlaced = btn.parentElement === row && (container
+                    ? btn.previousElementSibling === anchor
+                    : btn === row.lastElementChild);
+                if (!alreadyPlaced) {
+                    if (reference) {
+                        row.insertBefore(btn, reference);
+                    } else {
+                        row.appendChild(btn);
+                    }
+                }
+                // 同步当前歌手名（仅在有值时覆盖，避免解析失败把可用值清空）
+                mountWebButtons._detailArtist = artistName;
             }
         }
     }
