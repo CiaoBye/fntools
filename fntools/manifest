@@ -1,0 +1,19 @@
+appname               = fntools
+version               = 0.3.19
+display_name          = 飞牛工具箱
+desc                  = `飞牛工具箱（FnTools）—— 个人开发的自用工具，为飞牛 fnOS 提供可扩展、可回滚的系统级补丁框架。<br><b>关于安装提示</b>：本应用为第三方未签名应用，飞牛会显示「未经飞牛验证」的安全提示，这是平台对所有非官方应用的统一行为，不影响功能。<br>• 🧩 补丁式改进：每个痛点一个独立补丁，按需启用<br>• 🛡️ 安全可恢复：应用前自动备份，一键回滚，全程审计日志<br>• 🔍 改动可见：支持 dry-run 预演、匹配诊断、备份浏览<br>• 🎵 内置补丁：飞牛音乐歌手封面增强（原生 Web 管理、仅保留专辑艺术家、兼容本地 artist.jpg、多源搜图）<br>• 🎬 内置补丁：Emby 海报变更自动同步到飞牛影视<br>• 🌐 内置补丁：海报搜索支持飞牛原生中英文、TMDB 与 Fanart 三大来源切换<br>• 🎭 内置补丁：飞牛影视详情页隐藏无头像演员（可选同时隐藏无头像幕后人员）<br>• 💻 同时提供 Web 管理面板与命令行工具（fntools）`
+source                = thirdparty
+maintainer            = CiaoBye
+maintainer_url        = https://github.com/CiaoBye
+distributor           = CiaoBye
+distributor_url       = https://github.com/CiaoBye
+platform              = x86
+arch                  = x86_64
+os_min_version        = 0.9.0
+install_type          = root
+service_port          = 18080
+checkport             = true
+desktop_uidir         = ui
+desktop_applaunchname = fntools.Application
+changelog             = `v0.3.19<br>• 修复歌手详情页换封面按钮：改为与官方「排序/筛选」完全一致的圆形图标按钮（32×32、纯相机图标 + 悬停提示），彻底消除按钮冗余与行内布局错乱；<br>• 修复专辑页误注入：换封面按钮新增歌手详情页路由判定（仅 /artists?artistId= 生效），专辑、歌单等含「播放全部」的页面不再出现多余按钮；<br>• 修复桌面打开工具箱白屏：管理面板新增可见启动状态与失败自动重试（最多 6 次），服务未就绪时给出明确提示而不是空白页；<br>• 优化页面缓存策略：静态资源改为「必须回源校验 + ETag 条件请求」，升级后立即生效且内容未变时只回 304，接口状态保持实时不缓存。<br><br>v0.3.18<br>• 仅保留专辑艺术家（净化专辑与歌手列表）：针对合唱曲目（如五条人 feat. 左小祖咒）仅保留主专辑艺术家，彻底消除歌曲信息双头像与专辑曲目不一致，并清理 27 位无专辑客串歌手，全端歌手列表收敛至真正的专辑艺术家，自带一键无损还原机制；<br>• 飞牛音乐 Web 端原生深度集成：将全库歌手封面管理中心直接注入飞牛音乐官方 Web 页面（「歌手」页工具栏【🎨 歌手管理】），采用飞牛原生暗黑磨砂玻璃与高亮 Accent 设计，彻底告别独立端口与浅色弹窗；<br>• 全功能管理能力：支持全库歌手按状态即时检索过滤、多源（网易云/QQ/酷狗）在线搜图、一键导入本地 artist.jpg 与本地双向同步。<br><br>v0.3.17<br>• 新增内置补丁「飞牛音乐歌手封面增强」：吸收重构 fnmusic-artist-enhancer，彻底摒弃高风险 Socket 代理劫持，改用直读直写官方数据库与封面库的安全原生架构；<br>• 完美兼容本地音乐目录 artist.jpg：自动关联音频与歌手目录，提供「⚡ 一键全量导入本地封面」能力，Web 端与手机 App 端秒级同步点亮；<br>• 修复官方封面路径探测不全：全面支持 /vol*/@appmeta/trim.music/cover/artist/ 动态多存储卷探测；<br>• 免密多源在线搜图：集成网易云、QQ 音乐、酷狗高清图片源，支持在线换图并可选同步写回本地 artist.jpg。`
+

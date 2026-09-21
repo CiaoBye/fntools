@@ -1,0 +1,238 @@
+#!/bin/bash
+# FnTools 应用生命周期管理
+#   start  : 启动 Web 服务（成功 exit 0，失败 exit 1）
+#   stop   : 停止服务
+#   status : 运行中 exit 0，未运行 exit 3
+
+APP_NAME="fntools"
+APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
+SERVER_DIR="${APP_DEST}/server"
+DATA_DIR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/fntools}"
+LOG_FILE="${DATA_DIR}/logs/lifecycle.log"
+PID_FILE="${DATA_DIR}/app.pid"
+ERR_FILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+PORT="${TRIM_SERVICE_PORT:-18080}"
+PYTHON="$(command -v python3 || echo /usr/bin/python3)"
+
+mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null
+}
+
+fail() {
+    # 写入飞牛系统日志文件，前端会以弹窗展示
+    echo "$1" > "${ERR_FILE}" 2>/dev/null
+    log_msg "ERROR: $1"
+    exit 1
+}
+
+check_process() {
+    kill -0 "$1" 2>/dev/null
+}
+
+read_pid() {
+    [ -r "${PID_FILE}" ] || return 1
+    head -n 1 "${PID_FILE}" | tr -d '[:space:]'
+}
+
+# 端口是否已被占用
+# 注意：ss / netstat 在不同系统上的可用性与参数差异很大（macOS 的 netstat 不支持 -t，
+# 精简系统可能没有 ss），因此统一用 Python 探测，行为一致且可靠。
+port_in_use() {
+    "${PYTHON}" - "$PORT" <<'PYEOF' 2>/dev/null
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    # connect_ex 返回 0 表示端口已被监听
+    sys.exit(0 if s.connect_ex(("127.0.0.1", port)) == 0 else 1)
+finally:
+    s.close()
+PYEOF
+}
+
+find_running_server_pid() {
+    "${PYTHON}" - "${SERVER_DIR}" <<'PYEOF' 2>/dev/null
+import os, sys, subprocess
+server_dir = os.path.realpath(sys.argv[1]) if sys.argv[1:] else ""
+my_pid = os.getpid()
+if os.path.exists('/proc'):
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit() or int(entry) == my_pid:
+            continue
+        try:
+            with open(f'/proc/{entry}/cmdline', 'rb') as f:
+                cmd = f.read().decode('utf-8', errors='ignore')
+                if 'server.py' in cmd and (server_dir in cmd or 'fntools' in cmd):
+                    print(entry)
+                    sys.exit(0)
+        except Exception:
+            pass
+
+try:
+    out = subprocess.check_output(['ps', '-ax', '-o', 'pid,command'], stderr=subprocess.DEVNULL).decode('utf-8', errors='ignore')
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            pid, cmd = parts
+            if pid.isdigit() and int(pid) != my_pid and 'server.py' in cmd and (server_dir in cmd or 'fntools' in cmd):
+                print(pid)
+                sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PYEOF
+}
+
+status() {
+    local pid
+    pid="$(read_pid)"
+    if [ -n "${pid}" ] && check_process "${pid}"; then
+        return 0
+    fi
+    local active_pid
+    active_pid="$(find_running_server_pid)"
+    if [ -n "${active_pid}" ] && check_process "${active_pid}" && port_in_use; then
+        log_msg "恢复运行中进程 PID: ${active_pid}"
+        printf "%s" "${active_pid}" > "${PID_FILE}"
+        return 0
+    fi
+    rm -f "${PID_FILE}"
+    return 1
+}
+
+start_process() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active fntools.service >/dev/null 2>&1 || [ -f /etc/systemd/system/fntools.service ]; then
+            log_msg "清理外部 systemd fntools.service 冲突..."
+            systemctl stop fntools.service 2>/dev/null || true
+            systemctl disable fntools.service 2>/dev/null || true
+            rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+    fi
+
+    if status; then
+        log_msg "已在运行 (pid=$(read_pid))，跳过启动"
+        return 0
+    fi
+    if port_in_use; then
+        local orphan_pid
+        orphan_pid="$(find_running_server_pid)"
+        if [ -n "${orphan_pid}" ]; then
+            log_msg "端口 ${PORT} 被遗留 fntools 进程 (${orphan_pid}) 占用，尝试安全回收..."
+            kill -TERM "${orphan_pid}" 2>/dev/null || true
+            local count=0
+            while check_process "${orphan_pid}" && [ $count -lt 5 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if check_process "${orphan_pid}"; then
+                kill -KILL "${orphan_pid}" 2>/dev/null || true
+                sleep 1
+            fi
+        fi
+        if port_in_use; then
+            fail "端口 ${PORT} 已被占用，FnTools 无法启动。请检查是否有其他程序占用该端口。"
+        fi
+    fi
+
+    [ -d "${SERVER_DIR}" ] || fail "程序目录不存在：${SERVER_DIR}"
+    [ -x "${PYTHON}" ] || fail "未找到 python3，无法启动 FnTools。"
+
+    log_msg "启动服务: ${PYTHON} server.py (port=${PORT})"
+    cd "${SERVER_DIR}" || fail "无法进入目录 ${SERVER_DIR}"
+
+    nohup "${PYTHON}" "${SERVER_DIR}/server.py" \
+        >> "${DATA_DIR}/logs/stdout.log" 2>&1 &
+    local pid=$!
+    printf "%s" "${pid}" > "${PID_FILE}"
+
+    # 等待端口就绪，最多 15 秒
+    local i=0
+    while [ $i -lt 15 ]; do
+        if ! check_process "${pid}"; then
+            rm -f "${PID_FILE}"
+            fail "FnTools 启动失败，详情见 ${DATA_DIR}/logs/stdout.log"
+        fi
+        if port_in_use; then
+            log_msg "启动成功 (pid=${pid}, port=${PORT})"
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+
+    log_msg "启动超时，但进程仍在 (pid=${pid})"
+    return 0
+}
+
+stop_process() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop fntools.service 2>/dev/null || true
+        systemctl disable fntools.service 2>/dev/null || true
+        rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
+    local pid
+    pid="$(read_pid)"
+    if [ -z "${pid}" ]; then
+        local orphan_pid
+        orphan_pid="$(find_running_server_pid)"
+        if [ -n "${orphan_pid}" ]; then
+            log_msg "未找到 pidfile，但发现运行中的 server.py (${orphan_pid})，进行停止..."
+            pid="${orphan_pid}"
+        else
+            log_msg "未找到 pidfile 与运行进程，判定为未运行"
+            return 0
+        fi
+    fi
+    if ! check_process "${pid}"; then
+        rm -f "${PID_FILE}"
+        log_msg "进程 ${pid} 不存在，已清理 pidfile"
+        return 0
+    fi
+
+    log_msg "停止进程 ${pid} ..."
+    kill -TERM "${pid}" 2>/dev/null
+
+    local count=0
+    while check_process "${pid}" && [ $count -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+
+    if check_process "${pid}"; then
+        log_msg "进程未响应 TERM，发送 KILL"
+        kill -KILL "${pid}" 2>/dev/null
+        sleep 1
+    fi
+    rm -f "${PID_FILE}"
+    log_msg "已停止"
+    return 0
+}
+
+case "$1" in
+    start)
+        start_process
+        exit $?
+        ;;
+    stop)
+        stop_process
+        exit $?
+        ;;
+    status)
+        if status; then
+            exit 0
+        else
+            exit 3
+        fi
+        ;;
+    *)
+        echo "用法: $0 {start|stop|status}"
+        exit 1
+        ;;
+esac

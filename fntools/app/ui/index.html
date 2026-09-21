@@ -1,0 +1,1696 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>飞牛工具箱</title>
+<style>
+  :root {
+    --bg: #121316;
+    --bg2: #1b1d23;
+    --bg3: #262832;
+    --bg-card-hover: #22242c;
+    --line: #323542;
+    --line-light: #3e4252;
+    --fg: #f1f2f6;
+    --fg2: #a5a9b8;
+    --fg3: #717586;
+    --acc: #3b82f6;
+    --acc-hover: #2563eb;
+    --acc-subtle: rgba(59, 130, 246, 0.12);
+    --ok: #10b981;
+    --ok-subtle: rgba(16, 185, 129, 0.12);
+    --warn: #f59e0b;
+    --warn-subtle: rgba(245, 158, 11, 0.12);
+    --err: #ef4444;
+    --err-subtle: rgba(239, 68, 68, 0.12);
+    --radius: 12px;
+    --radius-sm: 8px;
+    --shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.18);
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f5f6fa;
+      --bg2: #ffffff;
+      --bg3: #edf0f6;
+      --bg-card-hover: #fafbfe;
+      --line: #e2e5ee;
+      --line-light: #cbcfdd;
+      --fg: #18191f;
+      --fg2: #585c6d;
+      --fg3: #8a8e9f;
+      --acc: #2563eb;
+      --acc-hover: #1d4ed8;
+      --acc-subtle: rgba(37, 99, 235, 0.08);
+      --ok: #059669;
+      --ok-subtle: rgba(5, 150, 105, 0.08);
+      --warn: #d97706;
+      --warn-subtle: rgba(217, 119, 6, 0.08);
+      --err: #dc2626;
+      --err-subtle: rgba(220, 38, 38, 0.08);
+      --shadow: 0 4px 14px rgba(0, 0, 0, 0.06);
+      --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.04);
+    }
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--acc); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 24px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    box-shadow: var(--shadow-sm);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-icon {
+    font-size: 20px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--acc-subtle);
+    color: var(--acc);
+  }
+  .brand h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+  }
+  .brand .ver {
+    color: var(--fg3);
+    font-size: 12px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--bg3);
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  .spacer { flex: 1; }
+
+  /* Navigation Tabs */
+  nav {
+    display: flex;
+    gap: 6px;
+    background: var(--bg3);
+    padding: 3px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+  }
+  nav button {
+    background: transparent;
+    border: none;
+    color: var(--fg2);
+    padding: 6px 14px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    transition: all .15s ease;
+  }
+  nav button:hover {
+    color: var(--fg);
+  }
+  nav button.active {
+    background: var(--bg2);
+    color: var(--acc);
+    font-weight: 600;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+  }
+
+  /* Layout */
+  main {
+    padding: 24px;
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+  .grid {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  }
+
+  /* Cards */
+  .card {
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color .2s, box-shadow .2s, transform .2s;
+  }
+  .card h2 {
+    font-size: 15px;
+    margin: 0 0 12px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .card h2 .icon {
+    font-size: 18px;
+  }
+  .card.highlight {
+    animation: flashHighlight 1.6s ease;
+  }
+  @keyframes flashHighlight {
+    0%, 100% { border-color: var(--line); }
+    30%, 70% { border-color: var(--acc); box-shadow: 0 0 14px var(--acc-subtle); }
+  }
+
+  /* Feature Patch Card (Clean Minimalist Showcase) */
+  .patch-card {
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: border-color .2s, box-shadow .2s;
+  }
+  .patch-card:hover {
+    border-color: color-mix(in srgb, var(--acc) 35%, var(--line));
+    box-shadow: var(--shadow-sm);
+  }
+  .patch-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+  }
+  .patch-title-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .patch-icon {
+    font-size: 22px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .patch-title {
+    font-size: 16px;
+    font-weight: 600;
+    margin: 0;
+  }
+  .patch-control {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    transition: background-color .2s, box-shadow .2s;
+  }
+  .status-dot.on {
+    background: var(--ok);
+    box-shadow: 0 0 6px rgba(16, 185, 129, 0.4);
+  }
+  .status-dot.off {
+    background: var(--fg3);
+  }
+  .status-dot.err {
+    background: var(--err);
+    box-shadow: 0 0 6px rgba(239, 68, 68, 0.4);
+  }
+  .patch-desc {
+    color: var(--fg2);
+    font-size: 13px;
+    line-height: 1.5;
+    margin-bottom: 4px;
+    flex-grow: 1;
+  }
+  .patch-actions {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  /* Compact Summary Bar */
+  .summary-bar {
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 12px 18px;
+    margin-bottom: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    box-shadow: var(--shadow-sm);
+  }
+  .summary-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 15px;
+  }
+  .summary-badge {
+    background: var(--bg3);
+    border: 1px solid var(--line);
+    color: var(--acc);
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+
+  /* Toggle Switch */
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 44px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+    position: absolute;
+  }
+  .slider {
+    position: absolute;
+    cursor: pointer;
+    inset: 0;
+    background-color: var(--bg3);
+    border: 1px solid var(--line-light);
+    transition: all .25s ease;
+    border-radius: 24px;
+  }
+  .slider:before {
+    position: absolute;
+    content: "";
+    height: 18px;
+    width: 18px;
+    left: 2px;
+    bottom: 2px;
+    background-color: var(--fg2);
+    transition: all .25s cubic-bezier(0.4, 0, 0.2, 1);
+    border-radius: 50%;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  }
+  .switch input:checked + .slider {
+    background-color: var(--ok);
+    border-color: var(--ok);
+  }
+  .switch input:checked + .slider:before {
+    transform: translateX(20px);
+    background-color: #ffffff;
+  }
+  .switch input:focus-visible + .slider {
+    outline: 2px solid var(--acc);
+    outline-offset: 2px;
+  }
+  .switch input:disabled + .slider {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  /* Badges & Pills */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid var(--line);
+    color: var(--fg2);
+  }
+  .badge.ok {
+    color: var(--ok);
+    border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+    background: var(--ok-subtle);
+  }
+  .badge.warn {
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+    background: var(--warn-subtle);
+  }
+  .badge.err {
+    color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    background: var(--err-subtle);
+  }
+  .badge.off {
+    color: var(--fg3);
+    background: var(--bg3);
+  }
+  .badge.recommend {
+    color: #eab308;
+    border-color: rgba(234, 179, 8, 0.4);
+    background: rgba(234, 179, 8, 0.12);
+    font-weight: 600;
+  }
+  .pill {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--bg3);
+    color: var(--fg3);
+    border: 1px solid var(--line);
+  }
+
+  /* Buttons */
+  button.btn {
+    background: var(--bg3);
+    border: 1px solid var(--line);
+    color: var(--fg);
+    padding: 6px 13px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all .15s ease;
+    white-space: nowrap;
+  }
+  button.btn:hover {
+    border-color: var(--acc);
+    background: color-mix(in srgb, var(--acc) 8%, var(--bg3));
+  }
+  button.btn.primary {
+    background: var(--acc);
+    border-color: var(--acc);
+    color: #fff;
+    font-weight: 600;
+  }
+  button.btn.primary:hover {
+    background: var(--acc-hover);
+    border-color: var(--acc-hover);
+  }
+  button.btn.btn-sm {
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+  button.btn.danger {
+    color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 40%, transparent);
+  }
+  button.btn.danger:hover {
+    background: var(--err-subtle);
+    border-color: var(--err);
+  }
+  button.btn.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--fg2);
+  }
+  button.btn.ghost:hover {
+    background: var(--bg3);
+    color: var(--fg);
+    border-color: var(--line);
+  }
+  button.btn:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+  }
+
+  /* Forms & Inputs */
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 14px;
+  }
+  label.f {
+    display: block;
+    margin-bottom: 12px;
+  }
+  label.f span {
+    display: block;
+    color: var(--fg2);
+    font-size: 12px;
+    font-weight: 500;
+    margin-bottom: 5px;
+  }
+  input, select, textarea {
+    background: var(--bg3);
+    border: 1px solid var(--line);
+    color: var(--fg);
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    width: 100%;
+    font-family: inherit;
+    transition: border-color .15s;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--acc);
+    box-shadow: 0 0 0 2px var(--acc-subtle);
+  }
+  .input-desc {
+    color: var(--fg3);
+    font-size: 12px;
+    margin-top: 4px;
+    line-height: 1.45;
+  }
+  .input-desc code {
+    font-family: ui-monospace, Menlo, monospace;
+    background: var(--bg);
+    padding: 1px 4px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+  }
+
+  /* Details / Collapsible */
+  details {
+    background: var(--bg3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 10px 14px;
+    margin-top: 14px;
+  }
+  details summary {
+    cursor: pointer;
+    font-weight: 500;
+    font-size: 13px;
+    color: var(--fg2);
+    user-select: none;
+  }
+  details summary:hover {
+    color: var(--fg);
+  }
+  details[open] summary {
+    margin-bottom: 12px;
+    color: var(--acc);
+  }
+
+  /* Bottom Floating / Sticky Save Bar */
+  .settings-save-bar {
+    position: sticky;
+    bottom: 20px;
+    z-index: 40;
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 14px 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 24px;
+  }
+
+  /* Logs, Tables, Toast */
+  pre.log {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 14px;
+    max-height: 480px;
+    overflow: auto;
+    font-size: 12px;
+    margin: 0;
+    font-family: ui-monospace, Menlo, monospace;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  th {
+    color: var(--fg3);
+    font-weight: 500;
+    background: var(--bg3);
+  }
+  .kv {
+    display: grid;
+    grid-template-columns: 140px 1fr;
+    gap: 8px 14px;
+    font-size: 13px;
+  }
+  .kv dt { color: var(--fg3); font-weight: 500; }
+  .kv dd { margin: 0; word-break: break-all; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .toast div {
+    pointer-events: auto;
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--acc);
+    padding: 12px 16px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    max-width: 440px;
+    box-shadow: var(--shadow);
+    animation: toastIn .22s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .toast div.ok { border-left-color: var(--ok); }
+  .toast div.err { border-left-color: var(--err); }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  .hidden { display: none !important; }
+
+  /* ---------- 启动遮罩：服务未就绪时的可见状态，避免 iframe 白屏 ---------- */
+  #boot-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 99999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+    transition: opacity 0.22s ease;
+  }
+  #boot-mask.is-hiding { opacity: 0; pointer-events: none; }
+  #boot-mask.is-hidden { display: none; }
+  .boot-card { text-align: center; padding: 24px; max-width: 320px; }
+  .boot-icon {
+    width: 34px; height: 34px; margin: 0 auto 14px;
+    border: 3px solid var(--line-light);
+    border-top-color: var(--acc);
+    border-radius: 50%;
+    animation: boot-spin 0.85s linear infinite;
+  }
+  #boot-mask.is-error .boot-icon {
+    animation: none;
+    border-color: var(--warn);
+    border-top-color: var(--warn);
+  }
+  #boot-mask.is-ready .boot-icon {
+    animation: none;
+    border-color: var(--ok);
+    border-top-color: var(--ok);
+  }
+  @keyframes boot-spin { to { transform: rotate(360deg); } }
+  .boot-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+  .boot-desc { font-size: 13px; color: var(--fg2); line-height: 1.6; margin-bottom: 14px; }
+
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .muted { color: var(--fg3); font-size: 12px; }
+  .desc { color: var(--fg2); font-size: 13px; margin: 4px 0 12px; line-height: 1.5; }
+</style>
+</head>
+<body>
+
+<div id="boot-mask" class="is-loading">
+  <div class="boot-card">
+    <div class="boot-icon"></div>
+    <div class="boot-title" id="boot-title">飞牛工具箱正在启动…</div>
+    <div class="boot-desc" id="boot-desc">正在连接本地服务，通常只需要一两秒。</div>
+    <button class="btn ghost hidden" id="boot-retry" style="margin:0 auto">↻ 立即重试</button>
+  </div>
+</div>
+
+<header>
+  <div class="brand">
+    <div class="brand-icon">⚡</div>
+    <h1>飞牛工具箱</h1>
+    <span class="ver" id="ver">加载中...</span>
+  </div>
+  <div class="spacer"></div>
+  <nav>
+    <button data-tab="patches" class="active">⚡ 功能</button>
+    <button data-tab="config">⚙️ 后台设置</button>
+    <button data-tab="backups">🛡️ 备份</button>
+    <button data-tab="logs">📋 日志</button>
+    <button data-tab="env">💻 环境</button>
+  </nav>
+  <button class="btn ghost" id="refresh" title="重新获取状态">
+    <span>↻ 刷新</span>
+  </button>
+</header>
+
+<main>
+  <!-- TAB 1: 功能列表 (清爽看板) -->
+  <section id="tab-patches">
+    <div class="summary-bar">
+      <div class="summary-title">
+        <span style="font-size:18px">⚡</span>
+        <span>系统功能扩展</span>
+        <span class="summary-badge" id="stat-enabled">已开启 0 / 0</span>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="btn-enable-recommended">
+          <span>🌟 一键开启推荐</span>
+        </button>
+        <button class="btn danger" id="rollback-all">
+          <span>全部还原</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 补丁卡片网格 -->
+    <div class="grid" id="patch-list"></div>
+  </section>
+
+  <!-- TAB 2: 后台设置 (统一配置中心) -->
+  <section id="tab-config" class="hidden">
+    <!-- 1. Emby 媒体服务连接 -->
+    <div class="card" id="setting-connection">
+      <h2><span class="icon">🔄</span> Emby 媒体服务连接</h2>
+      <div class="desc">填入 Emby 服务器地址与 API Key 后，开启「Emby 海报同步」功能即可在后台全自动双向对齐海报，无需手动配置 Webhook。</div>
+      <div class="form-grid">
+        <label class="f">
+          <span>Emby 服务器地址</span>
+          <input data-k="emby_url" placeholder="如 http://192.168.31.100:8096">
+          <div class="input-desc">局域网 Emby 服务器完整访问地址</div>
+        </label>
+        <label class="f">
+          <span>Emby API Key</span>
+          <input data-k="emby_token" type="password" placeholder="Emby 后台 → 高级 → API 密钥">
+          <div class="input-desc">具有媒体库读取权限的 API Key</div>
+        </label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" id="test-emby">测试 Emby 连接</button>
+      </div>
+    </div>
+
+    <!-- 2. 高级与扩展设置 (折叠收纳) -->
+    <details id="setting-advanced">
+      <summary>⚙️ 高级与扩展配置（按需修改）</summary>
+      <div class="form-grid" style="margin-top:14px">
+        <label class="f">
+          <span>隐藏无头像演员：同时隐藏幕后人员</span>
+          <select data-k="filter_crew" data-bool="1">
+            <option value="false">否（默认关闭：仅隐藏无头像演员，保留主创）</option>
+            <option value="true">是（彻底隐藏所有无头像演职及幕后人员）</option>
+          </select>
+        </label>
+        <label class="f">
+          <span>海报同步：同步的图片类型</span>
+          <input data-k="image_types" data-array="1" placeholder="Primary,Backdrop,Logo">
+          <div class="input-desc">逗号分隔，支持 Primary（海报）、Backdrop（背景）、Logo</div>
+        </label>
+        <label class="f">
+          <span>海报同步：轮询间隔秒数</span>
+          <input type="number" data-k="poll_interval" placeholder="60">
+          <div class="input-desc">定时检查变更（默认 60 秒，0 为关闭轮询）</div>
+        </label>
+        <label class="f">
+          <span>TMDB 出站 HTTP 代理（可选）</span>
+          <input data-k="tmdb_proxy_url" placeholder="如 http://192.168.31.100:1080">
+          <div class="input-desc">NAS 无法直连 TMDB 时使用，留空表示直连</div>
+        </label>
+        <label class="f">
+          <span>TMDB API Key（可选）</span>
+          <input data-k="tmdb_token" type="password" placeholder="海报搜索切换到 TMDB 来源时使用">
+          <div class="input-desc">留空时海报搜索默认使用飞牛原生多语言</div>
+        </label>
+        <label class="f">
+          <span>Fanart API Key（可选）</span>
+          <input data-k="fanart_token" type="password" placeholder="海报搜索切换到 Fanart 来源时使用">
+          <div class="input-desc">可前往 fanart.tv 免费申请 Project API Key</div>
+        </label>
+        <label class="f">
+          <span>Fanart 出站 HTTP 代理（可选）</span>
+          <input data-k="fanart_proxy_url" placeholder="留空时默认使用 TMDB 出站代理">
+          <div class="input-desc">NAS 无法直连 Fanart 时使用，留空跟随 TMDB 代理或直连</div>
+        </label>
+        <label class="f">
+          <span>飞牛影视服务地址</span>
+          <input data-k="media_base" placeholder="http://127.0.0.1:5666">
+          <div class="input-desc">同机运行建议保持默认 <code>http://127.0.0.1:5666</code></div>
+        </label>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <button class="btn" id="test-media">测试飞牛影视连接</button>
+      </div>
+    </details>
+
+    <!-- 音乐设置 -->
+    <details class="card setting-card" open>
+      <summary><span class="icon">🎵</span> 飞牛音乐歌手封面增强设置</summary>
+      <div class="desc">配置飞牛音乐歌手封面同步、本地 artist.jpg 写入与前端挂载按钮。</div>
+      <div class="form-grid" style="margin-top:14px">
+        <label class="f">
+          <span>在线选图时写回本地</span>
+          <select data-k="save_local_artist_jpg" data-bool="1">
+            <option value="true">开启（在歌手目录写入 artist.jpg，永久归档媒体库）</option>
+            <option value="false">关闭（仅写入飞牛官方封面库，不修改本地媒体目录）</option>
+          </select>
+          <div class="input-desc">在线更换歌手封面时，是否自动在歌手媒体文件夹保存 artist.jpg</div>
+        </label>
+        <label class="f">
+          <span>飞牛音乐网页端就地换图按钮</span>
+          <select data-k="inject_web_button" data-bool="1">
+            <option value="true">开启（在飞牛音乐 Web 端歌手详情页直接注入换图按钮）</option>
+            <option value="false">关闭（仅在工具箱后台管理，不修改飞牛音乐前端网页）</option>
+          </select>
+          <div class="input-desc">在飞牛官方音乐网页端歌手页面的【播放全部】旁添加【📷 更换歌手封面】</div>
+        </label>
+      </div>
+    </details>
+
+    <!-- 底部固定保存栏 -->
+    <div class="settings-save-bar">
+      <div class="desc" style="margin:0">所有设置保存后，已启用的功能将自动热更新同步。</div>
+      <button class="btn primary" id="save-config" style="padding:8px 24px;font-size:14px">
+        <span>💾 保存全部设置</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- TAB 3: 备份记录 -->
+  <section id="tab-backups" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <h2 style="margin:0"><span class="icon">🛡️</span> 备份与回滚记录</h2>
+        <button class="btn btn-sm ghost" id="btn-prune-reverted" title="一键清理所有状态为「已回滚」的历史备份记录">
+          <span>🗑️ 清理已回滚记录</span>
+        </button>
+      </div>
+      <div class="desc">每次修改系统文件或前端资源前都会自动留下精确快照。可按需单独还原或删除无用记录。</div>
+      <table>
+        <thead>
+          <tr>
+            <th>备份 ID</th>
+            <th>补丁名称</th>
+            <th>创建时间</th>
+            <th>条目数</th>
+            <th>状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="backup-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: 日志 -->
+  <section id="tab-logs" class="hidden">
+    <div class="card">
+      <h2><span class="icon">📋</span> 运行日志</h2>
+      <div class="row" style="margin-bottom:12px;justify-content:space-between">
+        <div class="row">
+          <select id="log-type" style="width:auto">
+            <option value="app">应用服务日志</option>
+            <option value="audit">安全审计日志</option>
+          </select>
+          <button class="btn" id="load-logs">刷新日志</button>
+        </div>
+        <span class="muted">仅显示最近 300 行</span>
+      </div>
+      <pre class="log" id="log-view">加载中...</pre>
+    </div>
+  </section>
+
+  <!-- TAB 5: 环境 -->
+  <section id="tab-env" class="hidden">
+    <div class="card">
+      <h2><span class="icon">💻</span> 运行环境诊断</h2>
+      <div class="desc">检查宿主机版本、权限身份及依赖就绪情况。</div>
+      <dl class="kv" id="env-view"></dl>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const api = async (path, opts = {}) => {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  // 统一在此抛出：让调用方（尤其页面初始化）能区分「服务未就绪」与「数据为空」。
+  // 否则 /api/config 返回 5xx 时初始化会静默中止，页面停在空壳状态（历史白屏的直接成因）。
+  if (!res.ok) {
+    const detail = (data && (data.error || data.message)) || `HTTP ${res.status}`;
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+};
+const toast = (msg, kind = '') => {
+  const el = document.createElement('div');
+  el.className = kind; el.textContent = msg;
+  $('#toast').appendChild(el);
+  setTimeout(() => el.remove(), 4600);
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+let PATCHES = [], CONFIG = {};
+
+/* ---------- 补丁分类与图标 ---------- */
+const PATCH_ICONS = {
+  'hide-no-avatar-actors': '🎭',
+  'poster-search-all-langs': '🖼️',
+  'emby-poster-sync': '🔄',
+  'music-artist-enhancer': '🎵',
+};
+
+const PATCH_DESCS = {
+  'hide-no-avatar-actors': '详情页自动过滤无头像占位图的演职人员，排版更整洁美观。',
+  'poster-search-all-langs': '海报换图支持选择外语及原版高清封面，告别单一中文刮削。',
+  'emby-poster-sync': '自动将 Emby 的精选海报与背景图写回飞牛影视，无缝对齐双端封面。',
+  'music-artist-enhancer': '自动探测音乐目录下的 artist.jpg 批量导入官方封面库；支持网易云/QQ/酷狗多源在线搜图与全端同步。',
+};
+
+/* ---------- 补丁卡片 (极简设计) ---------- */
+function patchCard(p) {
+  const m = p.meta, st = p.status;
+  const icon = PATCH_ICONS[m.id] || '🧩';
+  const isEnabled = Boolean(st.enabled);
+  const isAvailable = Boolean(st.available);
+  const isHealthy = st.healthy !== false;
+  const isRecommended = Boolean(m.default_enabled);
+
+  const dotCls = !isAvailable ? (isEnabled ? 'err' : 'off') : (isEnabled ? (isHealthy ? 'on' : 'err') : 'off');
+  const dotTitle = st.message || (!isAvailable ? (isEnabled ? '服务异常且不可用' : '环境不支持') : (isEnabled ? (isHealthy ? '运行正常' : '运行异常') : '未开启'));
+  const desc = PATCH_DESCS[m.id] || m.desc;
+  const canToggle = isAvailable || isEnabled;
+
+  // 动作按钮（仅在特定功能启用时展示关键操作）
+  let actionsHtml = '';
+  if (m.id === 'emby-poster-sync' && isEnabled) {
+    actionsHtml = `
+    <div class="patch-actions">
+      <button class="btn btn-sm" data-act="poll" data-id="${m.id}">立即扫描一次</button>
+      <button class="btn btn-sm ghost" data-act="diagnose" data-id="${m.id}">匹配诊断</button>
+    </div>`;
+  }
+  if (m.id === 'music-artist-enhancer') {
+    const stats = st.details?.stats || {};
+    const total = stats.total || 0;
+    const hasCover = stats.has_cover || 0;
+    const hasLocal = stats.has_local || 0;
+    actionsHtml = `
+    <div class="patch-actions" style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
+      <div style="font-size: 12px; color: var(--text-dim);">
+        📊 全库 <b>${total}</b> 歌手 · <b>${hasCover}</b> 已有封面 · 可导入本地 <b>${hasLocal}</b>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 自动导入官方封面库">
+          ⚡ 一键导入本地封面 (${hasLocal})
+        </button>
+        <button class="btn btn-sm" data-act="music-align-artists" data-id="${m.id}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手，使歌手列表与专辑保持整洁">
+          🧹 仅保留专辑艺术家
+        </button>
+        <button class="btn btn-sm ghost" data-act="music-open-web" data-id="${m.id}" title="前往飞牛音乐 Web 端使用原生暗黑管理中心">
+          🚀 飞牛音乐 Web 管理
+        </button>
+      </div>
+    </div>`;
+  }
+  if (isEnabled && st.details?.version === 'legacy') {
+    actionsHtml += `
+    <div class="patch-actions">
+      <button class="btn btn-sm" data-act="upgrade-patch" data-id="${m.id}">⚡ 立即平滑升级到新版</button>
+    </div>`;
+  }
+
+  return `
+  <div class="card patch-card" data-patch="${m.id}">
+    <div>
+      <div class="patch-header">
+        <div class="patch-title-group">
+          <span class="patch-icon">${icon}</span>
+          <h3 class="patch-title">${esc(m.name)}</h3>
+          ${isRecommended ? '<span class="badge recommend">🌟 推荐</span>' : ''}
+        </div>
+        <div class="patch-control">
+          <span class="status-dot ${dotCls}" title="${dotTitle}"></span>
+          <label class="switch" title="${isEnabled ? '点击关闭此功能' : (canToggle ? '点击开启此功能' : '环境不支持此功能')}">
+            <input type="checkbox" data-act="toggle" data-id="${m.id}" ${isEnabled ? 'checked' : ''} ${!canToggle ? 'disabled' : ''}>
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="patch-desc">${esc(desc)}</div>
+    </div>
+    ${actionsHtml}
+  </div>`;
+}
+
+async function loadPatches() {
+  const res = await api('/api/patches');
+  PATCHES = res.patches || [];
+  $('#patch-list').innerHTML = PATCHES.map(patchCard).join('') || '<div class="card">无补丁</div>';
+  const enabledCount = PATCHES.filter(p => p.status?.enabled).length;
+  $('#stat-enabled').textContent = `${enabledCount} / ${PATCHES.length} 项已开启`;
+}
+
+/* ---------- 后台设置表单绑定 ---------- */
+function renderConfigForm() {
+  document.querySelectorAll('#tab-config [data-k]').forEach(el => {
+    const k = el.dataset.k;
+    const v = CONFIG[k] ?? '';
+    if (el.dataset.bool) {
+      el.value = (v === true || v === 'true') ? 'true' : 'false';
+    } else if (el.dataset.array) {
+      el.value = Array.isArray(v) ? v.join(',') : v;
+    } else {
+      el.value = v;
+    }
+  });
+}
+
+function collectConfigFromTabs() {
+  const out = {};
+  document.querySelectorAll('#tab-config [data-k]').forEach(el => {
+    const k = el.dataset.k;
+    let v = el.value.trim();
+    if (el.dataset.bool) {
+      v = (v === 'true' || v === true);
+    } else if (el.dataset.array) {
+      v = v ? v.split(',').map(s => s.trim()).filter(Boolean) : [];
+    } else if (el.type === 'number') {
+      v = v === '' ? 0 : Number(v);
+    }
+    out[k] = v;
+  });
+  return out;
+}
+
+/* ---------- 备份列表 ---------- */
+async function loadBackups() {
+  const res = await api('/api/backups');
+  const rows = (res.backups || []).map(b => `<tr>
+    <td class="muted" style="font-family:ui-monospace,Menlo,monospace">${esc(b.backup_id)}</td>
+    <td><b>${esc(b.patch_id)}</b></td>
+    <td class="muted">${esc(b.created_at)}</td>
+    <td>${b.items} 项</td>
+    <td>${b.reverted ? '<span class="badge off">已回滚</span>'
+         : b.applied ? '<span class="badge ok">已应用</span>' : '<span class="badge warn">未完成</span>'}</td>
+    <td>
+      <div class="row" style="gap:6px">
+        ${b.reverted ? '' : `<button class="btn btn-sm danger" data-rb="${esc(b.backup_id)}">回滚</button>`}
+        <button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(b.applied && !b.reverted)}" title="删除此备份记录">删除</button>
+      </div>
+    </td>
+  </tr>`).join('');
+  $('#backup-body').innerHTML = rows || '<tr><td colspan="6" class="muted">暂无备份记录</td></tr>';
+}
+
+/* ---------- 日志 / 环境 ---------- */
+async function loadLogs() {
+  const type = $('#log-type').value;
+  const res = await api(`/api/logs?type=${type}&lines=300`);
+  $('#log-view').textContent = (res.lines || []).join('\n') || '（暂无日志）';
+}
+
+async function loadEnv() {
+  const env = await api('/api/env');
+  $('#env-view').innerHTML = Object.entries(env)
+    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+  $('#ver').textContent = 'v' + env.app_version + (env.is_root ? ' · root' : '');
+}
+
+/* ---------- Tab 切换辅助 ---------- */
+function switchTab(tabName) {
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+  ['patches', 'config', 'backups', 'logs', 'env'].forEach(t =>
+    $('#tab-' + t).classList.toggle('hidden', t !== tabName));
+  if (tabName === 'backups') loadBackups();
+  if (tabName === 'logs') loadLogs();
+  if (tabName === 'env') loadEnv();
+}
+
+/* ---------- 统一事件处理 ---------- */
+document.addEventListener('click', async (e) => {
+  // Tab 点击
+  const tab = e.target.closest('nav button');
+  if (tab) {
+    switchTab(tab.dataset.tab);
+    return;
+  }
+
+  // 一键清理已回滚记录
+  const pruneBtn = e.target.closest('#btn-prune-reverted');
+  if (pruneBtn) {
+    if (!confirm('确认清理所有状态为「已回滚」的历史备份记录？')) return;
+    pruneBtn.disabled = true;
+    try {
+      const r = await api('/api/backups/prune-reverted', { method: 'POST', body: {} });
+      toast(r.message || `已清理 ${r.count || 0} 条记录`, r.ok ? 'ok' : 'err');
+      loadBackups();
+    } finally {
+      pruneBtn.disabled = false;
+    }
+    return;
+  }
+
+  // 删除指定备份
+  const delBtn = e.target.closest('[data-del-backup]');
+  if (delBtn) {
+    const bid = delBtn.dataset.delBackup;
+    const isApplied = delBtn.dataset.applied === 'true';
+    const msg = isApplied
+      ? '该备份尚未回滚，删除后将无法通过此快照还原。确认删除该备份记录？'
+      : '确认删除该备份记录？';
+    if (!confirm(msg)) return;
+    delBtn.disabled = true;
+    try {
+      const r = await api(`/api/backups/${bid}`, { method: 'DELETE' });
+      toast(r.ok ? '备份记录已删除' : ('删除失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
+      loadBackups();
+    } finally {
+      delBtn.disabled = false;
+    }
+    return;
+  }
+
+  // 回滚指定备份
+  const rbBtn = e.target.closest('[data-rb]');
+  if (rbBtn) {
+    if (!confirm('确认回滚该备份？将还原被修改的文件。')) return;
+    rbBtn.disabled = true;
+    try {
+      const r = await api(`/api/backups/${rbBtn.dataset.rb}/rollback`, { method: 'POST', body: {} });
+      toast(`回滚完成：还原 ${r.restored?.length || 0}，删除 ${r.removed?.length || 0}`,
+            r.errors?.length ? 'err' : 'ok');
+      loadBackups(); loadPatches();
+    } finally {
+      rbBtn.disabled = false;
+    }
+    return;
+  }
+
+  // 补丁动作按钮
+  const actBtn = e.target.closest('[data-act]');
+  if (!actBtn) return;
+  const act = actBtn.dataset.act;
+  const pid = actBtn.dataset.id;
+
+  if (act === 'dry-run') {
+    actBtn.disabled = true;
+    try {
+      const r = await api(`/api/patches/${pid}/enable`, { method: 'POST', body: { dry_run: true } });
+      toast(`预演完成：${r.message || '就绪'}`, r.ok ? 'ok' : 'err');
+      (r.actions || []).forEach(a => toast('· ' + a));
+      (r.warnings || []).forEach(a => toast('! ' + a, 'err'));
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'reapply') {
+    actBtn.disabled = true;
+    try {
+      const r = await api(`/api/patches/${pid}/enable`, { method: 'POST', body: {} });
+      toast(r.ok ? `重新应用成功：${r.message || ''}` : `重新应用失败：${r.message || ''}`, r.ok ? 'ok' : 'err');
+      loadPatches();
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'diagnose') {
+    actBtn.disabled = true;
+    try {
+      const r = await api('/api/patch-custom/emby-poster-sync/diagnose', { method: 'POST', body: { limit: 30 } });
+      if (!r.ok) { toast('诊断失败：' + (r.error || '未知原因'), 'err'); return; }
+      showDiagnose(r);
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'poll' || act === 'poll-force') {
+    const force = act === 'poll-force';
+    if (force && !confirm('强制全量对齐会重新识别并同步所有条目，可能处理较多图片。继续？')) return;
+    actBtn.disabled = true;
+    try {
+      const r = await api('/api/patch-custom/emby-poster-sync/poll', { method: 'POST', body: { dry_run: false, force } });
+      const extra = r.message ? `　${r.message}` : '';
+      toast(`扫描完成：检查 ${r.checked}，变化 ${r.changed}，同步 ${r.synced?.length || 0}${extra}`,
+            r.errors?.length ? 'err' : 'ok');
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'upgrade-patch') {
+    actBtn.disabled = true;
+    try {
+      const r = await api(`/api/patches/${actBtn.dataset.id}/enable`, { method: 'POST', body: {} });
+      toast(r.ok ? `已平滑升级：${r.message || '生效'}` : `升级失败：${r.message || ''}`, r.ok ? 'ok' : 'err');
+      await loadPatches();
+    } catch (err) {
+      toast('升级失败：' + err, 'err');
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'music-import-local') {
+    actBtn.disabled = true;
+    toast('正在扫描本地 artist.jpg 并导入官方封面库...', '');
+    try {
+      const r = await api('/api/patch-custom/music-artist-enhancer/scan-import-local', { method: 'POST', body: {} });
+      if (r.ok && r.data) {
+        toast(`成功导入 ${r.data.imported_count || 0} 位歌手封面！官方全端即时生效。`, 'ok');
+      } else {
+        toast('导入未完成：' + (r.error || '未知原因'), 'err');
+      }
+      await loadPatches();
+    } catch (err) {
+      toast('导入失败：' + err, 'err');
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'music-align-artists') {
+    if (!confirm('确认将全库曲目歌手对齐为专辑艺术家？\n\n1. 合唱/客串歌手将统一归入对应专辑的主艺术家；\n2. 无独立专辑的客串歌手将从歌手列表中移除；\n3. 系统已自动备份原始数据，可随时一键还原。')) return;
+    actBtn.disabled = true;
+    toast('正在执行曲目歌手对齐与客串艺人净化...', '');
+    try {
+      const r = await api('/api/patch-custom/music-artist-enhancer/align-album-artists', { method: 'POST', body: {} });
+      if (r.ok && r.data) {
+        toast(`🎉 净化完成！已对齐 ${r.data.aligned_tracks_count || 0} 首合唱曲目，清理 ${r.data.removed_artists_count || 0} 位冗余客串歌手，当前歌手列表收敛至 ${r.data.total_artists_now || 0} 位专辑艺术家！`, 'ok');
+      } else {
+        toast('对齐未完成：' + (r.error || '未知原因'), 'err');
+      }
+      await loadPatches();
+    } catch (err) {
+      toast('执行失败：' + err, 'err');
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'music-open-web') {
+    const port = location.port === '18080' ? ':5666' : (location.port ? ':' + location.port : '');
+    const webUrl = `${location.protocol}//${location.hostname}${port}/music/artists`;
+    window.open(webUrl, '_blank');
+  } else if (act === 'music-manage') {
+    showMusicManageModal();
+  }
+});
+
+/* ---------- Switch Toggle 事件 ---------- */
+document.addEventListener('change', async (e) => {
+  const toggle = e.target.closest('[data-act="toggle"]');
+  if (!toggle) return;
+  const pid = toggle.dataset.id;
+  const wantEnable = toggle.checked;
+
+  toggle.disabled = true;
+  try {
+    if (wantEnable) {
+      const r = await api(`/api/patches/${pid}/enable`, { method: 'POST', body: {} });
+      toast(r.ok ? `已启用：${r.message || '生效'}` : `启用失败：${r.message || ''}`, r.ok ? 'ok' : 'err');
+      if (!r.ok) toggle.checked = false;
+    } else {
+      const r = await api(`/api/patches/${pid}/disable`, { method: 'POST', body: {} });
+      toast(r.ok ? `已停用：${r.message || '完成'}` : `停用失败：${r.message || ''}`, r.ok ? 'ok' : 'err');
+      if (!r.ok) toggle.checked = true;
+    }
+    await loadPatches();
+  } catch (err) {
+    toast('操作失败：' + err, 'err');
+    toggle.checked = !wantEnable;
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
+/* ---------- 一键开启推荐 (含 UI 优化) ---------- */
+$('#btn-enable-recommended').onclick = async () => {
+  const btn = $('#btn-enable-recommended');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/patches/enable-recommended', { method: 'POST', body: {} });
+    if (res.ok && res.results) {
+      let count = 0;
+      for (const item of res.results) {
+        if (item.ok) {
+          count++;
+          toast(`[推荐] ${item.name}：${item.message}`, 'ok');
+        } else {
+          toast(`[推荐] ${item.name} 失败：${item.message}`, 'err');
+        }
+      }
+      toast(`推荐功能处理完毕，已生效 ${count} 项`, 'ok');
+    } else {
+      toast('一键开启推荐功能未成功：' + (res.error || '未知错误'), 'err');
+    }
+    await loadPatches();
+  } catch (e) {
+    toast('请求失败：' + e, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+/* ---------- 刷新 / 保存 / 回滚全部 ---------- */
+$('#refresh').onclick = async () => {
+  await loadPatches();
+  await loadBackups();
+  await loadEnv();
+  toast('已刷新最新状态', 'ok');
+};
+
+$('#save-config').onclick = async () => {
+  const btn = $('#save-config');
+  btn.disabled = true;
+  try {
+    const data = collectConfigFromTabs();
+    const r = await api('/api/config', { method: 'POST', body: data });
+    if (r.ok) {
+      CONFIG = r.config || CONFIG;
+      toast('设置已保存', 'ok');
+      renderConfigForm();
+
+      // 自动检查是否有启用的补丁需要热重载（例如 hide-no-avatar-actors 的 filter_crew 改变）
+      const activeInjects = PATCHES.filter(p => p.status?.enabled);
+      if (activeInjects.length > 0) {
+        toast('正在为已启用功能同步最新设置...', 'ok');
+        for (const p of activeInjects) {
+          await api(`/api/patches/${p.meta.id}/enable`, { method: 'POST', body: {} });
+        }
+        await loadPatches();
+        toast('相关功能已自动重新应用', 'ok');
+      }
+    } else {
+      toast('保存失败：' + (r.error || '未知错误'), 'err');
+    }
+  } catch (err) {
+    toast('保存发生异常：' + err, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('#rollback-all').onclick = async () => {
+  if (!confirm('确认回滚全部已启用补丁？所有被修改的文件都会精确还原。')) return;
+  const btn = $('#rollback-all');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/rollback-all', { method: 'POST', body: {} });
+    toast(`已回滚 ${r.results?.length || 0} 个补丁`, 'ok');
+    loadPatches(); loadBackups();
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('#test-emby').onclick = async () => {
+  const data = collectConfigFromTabs();
+  const r = await api('/api/test/emby', { method: 'POST', body: data });
+  toast('Emby：' + (r.message || ''), r.ok ? 'ok' : 'err');
+};
+
+$('#test-media').onclick = async () => {
+  const data = collectConfigFromTabs();
+  const r = await api('/api/test/media', { method: 'POST', body: data });
+  toast('飞牛影视：' + (r.message || ''), r.ok ? 'ok' : 'err');
+};
+
+$('#load-logs').onclick = loadLogs;
+
+/* ---------- 匹配诊断弹窗 ---------- */
+function showDiagnose(r) {
+  const cls = r.match_rate >= 80 ? 'ok' : 'warn';
+  const rows = (list) => (list || []).map(x =>
+    `<div class="muted">· ${esc(x.name)}${x.target ? ' → ' + esc(x.target) : ''}</div>`).join('');
+  const html = `<div style="max-height:60vh;overflow:auto">
+    <p><span class="badge ${cls}">匹配率 ${r.match_rate}%</span>
+       取样 ${r.emby.sampled} / Emby 共 ${r.emby.items_total} 条 ·
+       影视 ${r.media.entries} 条</p>
+    <p>匹配 <b>${r.matched}</b> 条（其中 ${r.matched_with_poster} 条有海报），
+       未匹配 <b>${r.unmatched}</b> 条</p>
+    ${r.samples && r.samples.matched.length ? '<p><b>匹配示例</b></p>' + rows(r.samples.matched) : ''}
+    ${r.samples && r.samples.unmatched.length ? '<p><b>未匹配示例</b></p>' + rows(r.samples.unmatched) : ''}
+    <p class="muted">${esc(r.hint || '')}</p>
+  </div>`;
+  const el = document.createElement('div');
+  el.innerHTML = `<div style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:999;
+      display:flex;align-items:center;justify-content:center" onclick="this.parentNode.remove()">
+    <div class="card" style="max-width:640px;width:90%;margin:0;box-shadow:var(--shadow)" onclick="event.stopPropagation()">
+      <h2>匹配诊断结果</h2>${html}
+      <div class="row" style="margin-top:14px"><button class="btn primary" onclick="this.closest('div[style]').parentNode.remove()">关闭</button></div>
+    </div></div>`;
+  document.body.appendChild(el);
+}
+
+/* ---------- 飞牛音乐歌手封面管理弹窗 ---------- */
+async function showMusicManageModal() {
+  const overlay = document.createElement('div');
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:999;display:flex;align-items:center;justify-content:center;';
+  overlay.onclick = () => overlay.remove();
+
+  overlay.innerHTML = `
+    <div class="card" style="max-width:860px;width:92%;height:85vh;margin:0;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;padding:0;" onclick="event.stopPropagation()">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:16px 20px;border-bottom:1px solid var(--border);background:var(--bg-card)">
+        <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px">
+          <span>🎵</span> 飞牛音乐歌手封面管理
+        </h2>
+        <button class="btn btn-sm ghost" style="padding:4px 8px;font-size:18px" onclick="this.closest('div[style*=\\'position:fixed\\']').remove()">✕</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:300px 1fr;flex:1;overflow:hidden">
+        <!-- 左侧：歌手列表与快速过滤 -->
+        <div style="border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--bg)">
+          <div style="padding:12px;border-bottom:1px solid var(--border)">
+            <input type="text" id="music-modal-search" placeholder="🔍 搜索歌手..." style="width:100%;box-sizing:border-box;padding:7px 10px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+          </div>
+          <div id="music-modal-artist-list" style="flex:1;overflow-y:auto;padding:6px">
+            <div style="text-align:center;padding:20px;color:var(--text-dim)">加载歌手中...</div>
+          </div>
+        </div>
+
+        <!-- 右侧：详情与在线/本地选图 -->
+        <div id="music-modal-detail" style="display:flex;flex-direction:column;overflow-y:auto;padding:20px;gap:16px;background:var(--bg-card)">
+          <div style="text-align:center;padding:60px 20px;color:var(--text-dim)">请在左侧点击选择一位歌手</div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  const res = await api('/api/patch-custom/music-artist-enhancer/artists');
+  if (!res.ok) {
+    toast('加载歌手失败：' + (res.error || '无法连接'), 'err');
+    return;
+  }
+  const allArtists = res.artists || [];
+  let currentArtist = null;
+
+  const renderList = (filterText = '') => {
+    const kw = filterText.trim().toLowerCase();
+    const list = kw ? allArtists.filter(a => a.name.toLowerCase().includes(kw)) : allArtists;
+    const listEl = overlay.querySelector('#music-modal-artist-list');
+    if (!list.length) {
+      listEl.innerHTML = '<div style="text-align:center;padding:20px;color:var(--text-dim)">无匹配歌手</div>';
+      return;
+    }
+    listEl.innerHTML = list.map(a => {
+      const hasCover = Boolean(a.cover_guid);
+      const hasLocal = Boolean(a.local_cover);
+      const badge = hasCover
+        ? '<span class="badge ok" style="font-size:11px">官方封面</span>'
+        : (hasLocal ? '<span class="badge warn" style="font-size:11px">本地可用</span>' : '<span class="badge" style="font-size:11px">无封面</span>');
+      const isSel = currentArtist && currentArtist.id === a.id;
+      return `
+        <div class="music-artist-item" data-id="${a.id}" style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:6px;cursor:pointer;margin-bottom:2px;background:${isSel ? 'var(--primary-light, rgba(0,100,255,0.15))' : 'transparent'};border:${isSel ? '1px solid var(--primary, #0064ff)' : '1px solid transparent'}">
+          <div style="display:flex;align-items:center;gap:8px;overflow:hidden">
+            <div style="width:28px;height:28px;border-radius:50%;background:#333;display:flex;align-items:center;justify-content:center;font-size:12px;overflow:hidden;flex-shrink:0">
+              ${hasCover ? `<img src="/music/api/v1/static/cover?coverId=artist_${a.cover_guid}" style="width:100%;height:100%;object-fit:cover" onerror="this.parentNode.innerHTML=\\'🎤\\'">` : '🎤'}
+            </div>
+            <span style="font-size:13px;font-weight:${isSel ? '600' : 'normal'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</span>
+          </div>
+          ${badge}
+        </div>
+      `;
+    }).join('');
+
+    listEl.querySelectorAll('.music-artist-item').forEach(el => {
+      el.onclick = () => {
+        const id = parseInt(el.dataset.id, 10);
+        currentArtist = allArtists.find(a => a.id === id);
+        renderList(overlay.querySelector('#music-modal-search').value);
+        renderDetail(currentArtist);
+      };
+    });
+  };
+
+  const renderDetail = (art) => {
+    const detailEl = overlay.querySelector('#music-modal-detail');
+    if (!art) {
+      detailEl.innerHTML = '<div style="text-align:center;padding:60px 20px;color:var(--text-dim)">请在左侧点击选择一位歌手</div>';
+      return;
+    }
+
+    const hasCover = Boolean(art.cover_guid);
+    const hasLocal = Boolean(art.local_cover);
+
+    detailEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:12px">
+        <div style="display:flex;align-items:center;gap:12px">
+          <div style="width:56px;height:56px;border-radius:50%;background:#222;overflow:hidden;display:flex;align-items:center;justify-content:center;border:2px solid var(--border)">
+            ${hasCover ? `<img id="detail-current-avatar" src="/music/api/v1/static/cover?coverId=artist_${art.cover_guid}" style="width:100%;height:100%;object-fit:cover">` : '<span style="font-size:24px">🎤</span>'}
+          </div>
+          <div>
+            <h3 style="margin:0;font-size:16px">${esc(art.name)}</h3>
+            <div style="font-size:12px;color:var(--text-dim);margin-top:2px">
+              ${hasCover ? '已配置官方封面' : '暂无官方封面'} · 目录：${esc(art.artist_dir || '未定位')}
+            </div>
+          </div>
+        </div>
+        ${hasLocal ? `
+          <button class="btn btn-sm" id="btn-import-single-local" style="padding:6px 14px">
+            ⚡ 导入本地 artist.jpg
+          </button>
+        ` : ''}
+      </div>
+
+      <!-- 在线搜图与设为封面 -->
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;gap:8px;align-items:center">
+          <input type="text" id="detail-search-kw" value="${esc(art.name)}" placeholder="搜索歌手图片..." style="flex:1;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+          <select id="detail-search-platform" style="padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+            <option value="all">全平台 (网易/QQ/酷狗)</option>
+            <option value="kugou">酷狗音乐</option>
+            <option value="netease">网易云音乐</option>
+            <option value="qq">QQ 音乐</option>
+          </select>
+          <button class="btn primary" id="btn-detail-search" style="padding:7px 16px">搜图</button>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-dim)">
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+            <input type="checkbox" id="detail-save-local-check" checked>
+            <span>选图保存时同步写入本地 ${esc(art.artist_dir ? art.artist_dir + '/artist.jpg' : 'artist.jpg')}</span>
+          </label>
+        </div>
+
+        <div id="detail-search-results" style="display:grid;grid-template-columns:repeat(auto-fill, minmax(130px, 1fr));gap:10px;max-height:360px;overflow-y:auto;padding-right:4px;margin-top:6px">
+          <div style="grid-column:1/-1;text-align:center;padding:40px;color:var(--text-dim)">点击「搜图」获取高清歌手封面</div>
+        </div>
+      </div>
+    `;
+
+    const importSingleBtn = detailEl.querySelector('#btn-import-single-local');
+    if (importSingleBtn) {
+      importSingleBtn.onclick = async () => {
+        importSingleBtn.disabled = true;
+        try {
+          await api('/api/patch-custom/music-artist-enhancer/scan-import-local', { method: 'POST', body: {} });
+          toast(`已导入【${art.name}】的本地 artist.jpg！`, 'ok');
+          loadPatches();
+          const fresh = await api('/api/patch-custom/music-artist-enhancer/artists?keyword=' + encodeURIComponent(art.name));
+          if (fresh.artists && fresh.artists[0]) {
+            Object.assign(art, fresh.artists[0]);
+            renderDetail(art);
+            renderList(overlay.querySelector('#music-modal-search').value);
+          }
+        } catch (e) {
+          toast('导入失败：' + e.message, 'err');
+        } finally {
+          importSingleBtn.disabled = false;
+        }
+      };
+    }
+
+    const searchBtn = detailEl.querySelector('#btn-detail-search');
+    const kwInput = detailEl.querySelector('#detail-search-kw');
+    const platformSelect = detailEl.querySelector('#detail-search-platform');
+    const resultsBox = detailEl.querySelector('#detail-search-results');
+
+    const executeSearch = async () => {
+      const kw = kwInput.value.trim();
+      if (!kw) return;
+      resultsBox.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:30px;color:var(--text-dim)">跨源搜图中...</div>';
+      try {
+        const sr = await api(`/api/patch-custom/music-artist-enhancer/search-online?keyword=${encodeURIComponent(kw)}&platform=${platformSelect.value}`);
+        const list = sr.results || [];
+        if (!list.length) {
+          resultsBox.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:30px;color:var(--text-dim)">未找到封面结果</div>';
+          return;
+        }
+        resultsBox.innerHTML = list.map(item => `
+          <div class="card" style="padding:6px;display:flex;flex-direction:column;gap:6px;align-items:center;cursor:pointer;transition:transform .15s;border:1px solid var(--border)" onmouseover="this.style.borderColor=\\'var(--primary)\\'" onmouseout="this.style.borderColor=\\'var(--border)\\'">
+            <img src="${esc(item.avatar_url)}" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px" loading="lazy">
+            <div style="font-size:11px;color:var(--text-dim);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%">
+              ${esc(item.platform_name || item.platform)}
+            </div>
+            <button class="btn btn-sm primary" style="width:100%;padding:3px 0;font-size:11px" data-pick-url="${esc(item.avatar_url)}">
+              应用此图
+            </button>
+          </div>
+        `).join('');
+
+        resultsBox.querySelectorAll('[data-pick-url]').forEach(btn => {
+          btn.onclick = async (ev) => {
+            ev.stopPropagation();
+            const pickUrl = btn.dataset.pickUrl;
+            const saveLocal = detailEl.querySelector('#detail-save-local-check').checked;
+            btn.disabled = true;
+            btn.textContent = '保存中...';
+            try {
+              const saveRes = await api('/api/patch-custom/music-artist-enhancer/save-cover', {
+                method: 'POST',
+                body: {
+                  artist_id: art.id,
+                  artist_name: art.name,
+                  image_url: pickUrl,
+                  save_local: saveLocal,
+                }
+              });
+              if (!saveRes.ok) throw new Error(saveRes.error || '保存失败');
+              toast(`已为【${art.name}】应用新封面！全端生效。`, 'ok');
+              loadPatches();
+              art.cover_guid = saveRes.data.cover_guid;
+              renderDetail(art);
+              renderList(overlay.querySelector('#music-modal-search').value);
+            } catch (err) {
+              toast('应用封面失败：' + err.message, 'err');
+              btn.disabled = false;
+              btn.textContent = '应用此图';
+            }
+          };
+        });
+      } catch (err) {
+        resultsBox.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:30px;color:var(--err)">搜索异常：${esc(err.message)}</div>`;
+      }
+    };
+
+    searchBtn.onclick = executeSearch;
+    kwInput.onkeydown = (e) => { if (e.key === 'Enter') executeSearch(); };
+
+    executeSearch();
+  };
+
+  overlay.querySelector('#music-modal-search').oninput = (e) => {
+    renderList(e.target.value);
+  };
+
+  renderList();
+}
+
+/* ---------- 启动流程：服务未就绪时保持可见状态并自动重试 ----------
+   场景：应用安装/升级（或服务重启）期间，桌面 iframe 已经打开了本页面，
+   此时本地服务尚未监听，/api/* 会连接失败或返回 5xx。
+   旧实现是裸的 await，首调失败即静默中止 —— 页面停在只有外壳的「白屏」。
+   现在改为：可见的启动态 → 失败提示 + 自动重试 → 成功后淡出。 */
+let bootTimer = null;
+let bootAttempts = 0;
+let bootRunning = false;
+const BOOT_MAX_ATTEMPTS = 6;
+
+function showBootError(msg) {
+  const mask = $('#boot-mask');
+  if (!mask || mask.classList.contains('is-hidden')) return;
+  mask.classList.remove('is-loading');
+  mask.classList.add('is-error');
+  $('#boot-title').textContent = '本地服务尚未就绪';
+  $('#boot-desc').textContent = msg;
+  $('#boot-retry').classList.remove('hidden');
+}
+
+function hideBootMask() {
+  const mask = $('#boot-mask');
+  if (!mask || mask.classList.contains('is-hidden')) return;
+  clearTimeout(bootTimer);
+  mask.classList.remove('is-loading', 'is-error');
+  mask.classList.add('is-ready');
+  $('#boot-title').textContent = '已就绪';
+  $('#boot-desc').textContent = '';
+  $('#boot-retry').classList.add('hidden');
+  setTimeout(() => {
+    mask.classList.add('is-hiding');
+    setTimeout(() => mask.classList.add('is-hidden'), 260);
+  }, 160);
+}
+
+async function boot() {
+  if (bootRunning) return;
+  bootRunning = true;
+  let ok = false;
+  let reason = '';
+  try {
+    CONFIG = await api('/api/config');
+    renderConfigForm();
+    await loadPatches();
+    await loadEnv();
+    ok = true;
+  } catch (err) {
+    reason = (err && err.message) || '无法连接本地服务';
+  }
+  bootRunning = false;
+
+  if (ok) {
+    bootAttempts = 0;
+    hideBootMask();
+    return;
+  }
+  if ($('#boot-mask').classList.contains('is-hidden')) return;  // 已进入主界面，不打扰
+  bootAttempts += 1;
+  const retrying = bootAttempts < BOOT_MAX_ATTEMPTS;
+  const prefix = (reason ? reason + ' ' : '') + '通常出现在应用安装或升级过程中。';
+  showBootError(retrying
+    ? `${prefix} 正在自动重试（${bootAttempts}/${BOOT_MAX_ATTEMPTS}），或点击下方按钮立即重试。`
+    : `${prefix} 可点击下方按钮重试，或稍后刷新页面。`);
+  if (retrying) bootTimer = setTimeout(boot, 2500);
+}
+
+$('#boot-retry').onclick = () => {
+  clearTimeout(bootTimer);
+  bootAttempts = 0;
+  const mask = $('#boot-mask');
+  mask.classList.remove('is-error');
+  mask.classList.add('is-loading');
+  $('#boot-title').textContent = '飞牛工具箱正在启动…';
+  $('#boot-desc').textContent = '正在重新连接本地服务…';
+  $('#boot-retry').classList.add('hidden');
+  boot();
+};
+
+boot();
+</script>
+</body>
+</html>

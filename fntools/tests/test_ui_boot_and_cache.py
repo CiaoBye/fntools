@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""前端脚本契约 + Web 面板启动兜底 + 静态缓存策略测试套件。
+
+覆盖两类改动：
+1. `app/ui/music_enhancer.js`（v1.3.0）：歌手详情页换封面按钮改为 icon-only，
+   且仅在歌手详情页路由注入 —— 这两点是「专辑页误注入」「按钮样式错乱」的修复。
+2. `app/ui/index.html` + `app/server/server.py`：服务未就绪时的可见启动态与自动重试，
+   以及静态资源 no-cache + ETag（API 必须继续 no-store）。
+
+这些断言是文本/HTTP 级契约检查：不做 JS 语义求值，
+但能锁死「有人改回去」或「升级后旧脚本被复用」这两类回归。
+"""
+
+import re
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app" / "server"))
+sys.path.insert(0, str(ROOT / "app" / "server" / "patches"))
+
+UI_DIR = ROOT / "app" / "ui"
+SCRIPT_PATH = UI_DIR / "music_enhancer.js"
+HTML_PATH = UI_DIR / "index.html"
+
+
+class TestMusicEnhancerScript(unittest.TestCase):
+    """注入脚本 `music_enhancer.js` 的静态契约。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = SCRIPT_PATH.read_text(encoding="utf-8")
+        cls.html = HTML_PATH.read_text(encoding="utf-8")
+
+    def test_script_exists_and_is_non_trivial(self):
+        self.assertTrue(SCRIPT_PATH.is_file())
+        self.assertGreater(len(self.script), 20000, "注入脚本内容异常偏小，可能被截断")
+
+    def test_version_is_declared_and_matches_log_banner(self):
+        """@version 必须存在，且与激活横幅一致（避免升级后日志仍报旧版本）。"""
+        match = re.search(r"^// @version\s+([\d.]+)", self.script, re.MULTILINE)
+        self.assertIsNotNone(match, "缺少 @version 声明")
+        version = match.group(1)
+        self.assertGreaterEqual(
+            tuple(int(x) for x in version.split(".")), (1, 3, 0),
+            "icon-only 按钮与路由闸门属 v1.3.0 能力，@version 不应低于该版本",
+        )
+        self.assertIn(f"脚本已激活 (v{version})", self.script,
+                      "激活横幅的版本号与 @version 不一致")
+
+    def test_artist_detail_route_gate(self):
+        """必须存在歌手详情页路由闸门：/artists + artistId 查询参数。"""
+        self.assertIn("isArtistDetail", self.script)
+        self.assertRegex(
+            self.script, r"location\.pathname\s*===?\s*'/artists'",
+            "缺少 /artists 路径判断",
+        )
+        self.assertRegex(
+            self.script, r"pathname\.endsWith\('/artists'\)",
+            "缺少 /artists 结尾路径判断（兼容子路径部署）",
+        )
+        self.assertRegex(
+            self.script, r"URLSearchParams\(location\.search\)\.has\('artistId'\)",
+            "缺少 artistId 查询参数判断 —— 这会导致专辑页（同样有「播放全部」）被误注入",
+        )
+
+    def test_play_all_lookup_is_guarded_by_route_gate(self):
+        """「播放全部」检索必须包在路由闸门内，不能无条件执行。"""
+        gate = self.script.find("isArtistDetail")
+        self.assertGreater(gate, -1)
+        guarded = self.script.find("if (isArtistDetail)", gate)
+        self.assertGreater(guarded, -1, "isArtistDetail 未被用作注入条件")
+        play_all = self.script.find("播放全部", guarded)
+        self.assertGreater(play_all, -1, "路由闸门之后未见「播放全部」检索")
+
+    def test_detail_button_is_icon_only(self):
+        """详情页按钮必须是 icon-only 圆形按钮，不能退回带文字的胶囊按钮。"""
+        self.assertIn("fn-enh-detail-icon-btn", self.script)
+        self.assertNotIn(
+            "fn-enh-detail-btn'", self.script,
+            "仍在使用旧胶囊按钮类，样式会与官方图标按钮不一致",
+        )
+        # icon-only 规格：正方形 + 圆形 + 无内边距
+        icon_rule = re.search(
+            r"\.fn-enh-detail-icon-btn\s*\{(.*?)\}", self.script, re.DOTALL
+        )
+        self.assertIsNotNone(icon_rule, "缺少 .fn-enh-detail-icon-btn 样式定义")
+        rule = icon_rule.group(1)
+        self.assertRegex(rule, r"width:\s*32px")
+        self.assertRegex(rule, r"height:\s*32px")
+        self.assertRegex(rule, r"border-radius:\s*50%")
+        self.assertRegex(rule, r"padding:\s*0")
+
+    def test_detail_button_has_no_visible_text_label(self):
+        """按钮不应再渲染「更换歌手封面」文字，只保留 tooltip / aria-label。"""
+        self.assertNotIn("<span>更换歌手封面</span>", self.script,
+                         "按钮仍带可见文字，会破坏行内图标栏布局")
+        self.assertRegex(
+            self.script, r"setAttribute\('title',\s*'更换歌手封面'\)",
+            "缺少 title tooltip",
+        )
+        self.assertRegex(
+            self.script, r"setAttribute\('aria-label',\s*'更换歌手封面'\)",
+            "缺少 aria-label，icon-only 按钮将无可访问名称",
+        )
+
+    def test_artist_list_manage_button_is_preserved(self):
+        """歌手列表页的管理按钮不受本次改动影响。"""
+        self.assertIn("fn-mm-artists-icon-btn", self.script)
+        self.assertIn("fn-artist-manage-icon-btn", self.script)
+
+
+class TestPanelBootGuard(unittest.TestCase):
+    """Web 面板（index.html）的启动兜底契约。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = HTML_PATH.read_text(encoding="utf-8")
+
+    def test_boot_mask_markup_exists(self):
+        self.assertIn('id="boot-mask"', self.html, "缺少启动遮罩：服务未就绪时会退回白屏")
+        self.assertIn('id="boot-retry"', self.html, "缺少手动重试按钮")
+
+    def test_boot_mask_is_visible_before_script_runs(self):
+        """遮罩必须是静态标记（而非 JS 生成），否则脚本失败时仍然是白屏。"""
+        mask_pos = self.html.find('id="boot-mask"')
+        script_pos = self.html.find("<script>")
+        self.assertLess(mask_pos, script_pos, "遮罩出现在脚本之后，无法兜住脚本失败")
+        self.assertIn("boot-spin", self.html, "缺少加载动画")
+
+    def test_api_helper_throws_on_http_error(self):
+        """api() 必须在非 2xx 时抛错，否则初始化会静默中止（历史白屏的直接成因）。"""
+        self.assertRegex(self.html, r"if\s*\(!res\.ok\)", "api() 未检查 res.ok")
+        self.assertRegex(self.html, r"err\.status\s*=\s*res\.status")
+        self.assertRegex(self.html, r"throw\s+err")
+
+    def test_boot_wraps_init_in_try_catch(self):
+        self.assertIn("async function boot()", self.html)
+        boot_body = self.html[self.html.find("async function boot()"):]
+        self.assertRegex(boot_body, r"try\s*\{", "init 缺少 try 保护")
+        self.assertRegex(boot_body, r"catch\s*\(err\)", "init 缺少 catch 兜底")
+        self.assertIn("loadPatches()", boot_body, "启动流程未加载补丁列表")
+        self.assertIn("loadEnv()", boot_body, "启动流程未加载环境信息")
+
+    def test_auto_retry_is_bounded_and_triggered(self):
+        self.assertIn("BOOT_MAX_ATTEMPTS", self.html)
+        self.assertRegex(
+            self.html, r"bootTimer\s*=\s*setTimeout\(boot,",
+            "缺少自动重试定时器",
+        )
+        self.assertRegex(
+            self.html, r"if\s*\(retrying\)\s*bootTimer\s*=\s*setTimeout",
+            "重试次数耗尽后仍在重试，会无限打服务",
+        )
+
+    def test_boot_is_actually_invoked(self):
+        """定义 boot() 却不调用，遮罩会永久挡住界面。"""
+        # 注意：assertRegex 的第三个位置参数是 msg 而非 flags，
+        # 直接用 re.search 传 MULTILINE，避免标志被当作失败消息。
+        self.assertIsNotNone(
+            re.search(r"^\s*boot\(\);\s*$", self.html, re.MULTILINE),
+            "脚本末尾未调用 boot()，启动遮罩将无法被收起",
+        )
+
+    def test_mask_is_dismissed_on_success(self):
+        self.assertIn("hideBootMask()", self.html)
+        self.assertIn("is-hidden", self.html)
+
+
+class TestStaticCachePolicy(unittest.TestCase):
+    """静态资源与 API 的缓存策略必须是分开的。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import server as server_module
+        cls.httpd = server_module.make_server(0)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _request(self, path, headers=None):
+        request = urllib.request.Request(self.base + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, dict(response.headers), response.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def test_index_html_is_revalidated_not_stored(self):
+        status, headers, body = self._request("/")
+        self.assertEqual(status, 200)
+        cache = headers.get("Cache-Control", "")
+        self.assertIn("no-cache", cache, "HTML 必须回源校验，否则升级后 iframe 停在旧页面")
+        self.assertIn("ETag", headers, "缺少 ETag，无法用条件请求省流量")
+        self.assertIn(b"boot-mask", body)
+
+    def test_conditional_request_returns_304_with_empty_body(self):
+        _, headers, _ = self._request("/")
+        etag = headers["ETag"]
+        status, headers2, body = self._request("/", {"If-None-Match": etag})
+        self.assertEqual(status, 304, "相同 ETag 应返回 304")
+        self.assertEqual(body, b"", "304 不得携带响应体")
+        self.assertEqual(headers2.get("ETag"), etag)
+
+    def test_changed_content_invalidates_etag(self):
+        """ETag 必须随文件内容变化，否则升级后浏览器永远拿不到新脚本。"""
+        stats_a = SCRIPT_PATH.stat() if SCRIPT_PATH.exists() else None
+        self.assertIsNotNone(stats_a)
+        etag_a = f'"{int(stats_a.st_mtime)}-{stats_a.st_size}"'
+        _, headers, _ = self._request("/music_enhancer.js")
+        self.assertEqual(headers.get("ETag"), etag_a)
+
+    def test_static_script_is_served_with_etag(self):
+        status, headers, body = self._request("/music_enhancer.js")
+        self.assertEqual(status, 200)
+        self.assertIn("ETag", headers)
+        self.assertIn("no-cache", headers.get("Cache-Control", ""))
+        self.assertIn(b"@version", body)
+
+    def test_api_keeps_no_store(self):
+        """API 状态必须实时：不能被缓存，否则开关状态显示过期。"""
+        status, headers, _ = self._request("/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+    def test_api_sends_single_cache_control_header(self):
+        """重复的 Cache-Control 头会让客户端取值不确定。"""
+        request = urllib.request.Request(self.base + "/api/patches")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            raw = response.headers.get_all("Cache-Control") or []
+        self.assertEqual(len(raw), 1, f"Cache-Control 头重复：{raw}")
+
+    def test_static_sends_single_cache_control_header(self):
+        request = urllib.request.Request(self.base + "/")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            raw = response.headers.get_all("Cache-Control") or []
+        self.assertEqual(len(raw), 1, f"Cache-Control 头重复：{raw}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

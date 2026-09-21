@@ -1,0 +1,32 @@
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# 测试与类型检查缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# macOS / Windows / 编辑器
+.DS_Store
+._*
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# 本地工作目录与临时产物
+tmp/
+*.log
+*.tmp
+
+# 注意：fntools.fpk 是发布产物，体积约 370KB。
+# 为了让用户能直接下载安装包，此处**刻意不忽略**；
+# 若将来仓库变大或改用 Release 分发，可取消下一行注释。
+# fntools.fpk

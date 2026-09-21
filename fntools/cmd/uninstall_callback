@@ -1,0 +1,36 @@
+#!/bin/bash
+# 卸载回调：先尝试回滚所有已应用的补丁，避免系统停留在"打过补丁"的状态
+
+DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
+LOG="${DATA_DIR}/logs/uninstall.log"
+mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+
+{
+    echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 卸载 ====="
+
+    SERVER_DIR="${TRIM_APPDEST}/server"
+    if [ -d "${SERVER_DIR}" ]; then
+        PY="$(command -v python3 || echo /usr/bin/python3)"
+        if [ -x "${PY}" ]; then
+            echo "--- 回滚所有已应用补丁 ---"
+            (cd "${SERVER_DIR}" && "${PY}" bin/fntools rollback-all) 2>&1
+            echo "--- 回滚结束 ---"
+        fi
+    else
+        echo "程序目录已不存在，跳过自动回滚"
+    fi
+
+    # 清理外部残留的 systemd 服务
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop fntools.service 2>/dev/null || true
+        systemctl disable fntools.service 2>/dev/null || true
+        rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
+    echo "备份记录保留在：${DATA_DIR}/backups"
+    echo "如需手动还原，可查看其中的 JSON 记录"
+    echo "===== 卸载完成 ====="
+} >> "${LOG}" 2>&1
+
+exit 0

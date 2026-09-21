@@ -1,0 +1,197 @@
+"""FnTools 运行环境与路径解析。
+
+本模块集中处理 fnOS 应用环境变量，保证在两种运行方式下都能正常工作：
+  1. 作为 fnOS 应用运行（由 cmd/main 启动，环境变量由系统注入）
+  2. 在开发机 / NAS 上直接以 CLI 方式运行（环境变量缺失，使用回退路径）
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+APP_NAME = "fntools"
+APP_VERSION = "0.3.19"
+SERVER_PORT_DEFAULT = 18080
+
+
+def _env_path(name: str) -> Path | None:
+    value = os.environ.get(name)
+    if not value:
+        return None
+    return Path(value)
+
+
+def _first_writable(candidates: list[Path], fallback: Path) -> Path:
+    """返回第一个可写候选目录；都不行则返回 fallback（延迟到实际写入时报错）。"""
+    for cand in candidates:
+        if cand is None:
+            continue
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            continue
+    return fallback
+
+
+# ---- fnOS 注入的标准路径 ----------------------------------------------------
+# TRIM_APPDEST : target/     可执行文件（本应用为 app/server 的内容）
+# TRIM_PKGVAR  : var/        运行时动态数据（升级时保留）
+# TRIM_PKGETC  : etc/        静态配置
+# TRIM_PKGTMP  : tmp/        临时文件
+# TRIM_PKGHOME : home/       用户数据
+APP_DEST = _env_path("TRIM_APPDEST") or Path(__file__).resolve().parent.parent
+PKG_VAR = _env_path("TRIM_PKGVAR")
+PKG_ETC = _env_path("TRIM_PKGETC")
+PKG_TMP = _env_path("TRIM_PKGTMP")
+
+# 运行方式判定：由 fnOS 启动时会注入 TRIM_PKGVAR
+IS_PACKAGE = PKG_VAR is not None
+RUN_USER = os.environ.get("TRIM_RUN_USERNAME") or "unknown"
+
+# ---- 应用根与 UI 目录 --------------------------------------------------------
+# 打包后的布局（fnOS 通过软链组织）：
+#     target/server/   ← 本代码所在（APP_DEST）
+#     target/ui/       ← 前端面板
+# 即 UI 与 server **平级**，不是 server/ui。
+APP_ROOT = APP_DEST.parent
+
+
+def _resolve_ui_dir() -> Path:
+    for cand in (APP_ROOT / "ui", APP_DEST / "ui"):
+        if cand.is_dir():
+            return cand
+    return APP_ROOT / "ui"
+
+
+UI_DIR = _resolve_ui_dir()
+
+# ---- 可写数据根（备份 / 配置 / 日志 / 状态） --------------------------------
+_DATA_FALLBACK = Path("/tmp/fntools-dev")
+
+
+def _installed_pkg_var() -> Path | None:
+    """从已安装的应用目录反推数据目录。
+
+    背景：install_type=root 的应用装在系统分区，数据目录位于
+    /usr/local/apps/@appdata/<app>；而普通应用在 /vol<x>/@appdata/<app>。
+    直接运行 CLI（fntools doctor）时没有 TRIM_PKGVAR 环境变量，
+    必须自己找到与已安装应用**同一个**数据目录，否则会出现
+    "CLI 读不到面板配置、看不到备份"的诡异现象。
+
+    判定优先级：
+      1) 应用 target 目录（即本文件的上上级）的真实路径所属分区
+      2) 已存在的数据目录
+      3) /var/apps/<app> 是不是指向系统分区的软链
+    """
+    app_root = Path(__file__).resolve().parent.parent.parent   # .../fntools (target)
+    root_str = str(app_root)
+
+    candidates: list[Path] = []
+    if root_str.startswith("/usr/local/apps"):
+        candidates.append(Path("/usr/local/apps/@appdata") / APP_NAME)
+    elif root_str.startswith("/vol"):
+        # /vol1/@appcenter/fntools → /vol1/@appdata/fntools
+        part = root_str.split("/")
+        if len(part) > 1 and part[1].startswith("vol"):
+            candidates.append(Path("/") / part[1] / "@appdata" / APP_NAME)
+
+    # 已存在的数据目录优先（避免在错误位置新建）
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+
+    # 再看 /var/apps 软链
+    link = Path("/var/apps") / APP_NAME
+    if link.is_symlink():
+        try:
+            real = str(link.resolve())
+            if real.startswith("/usr/local/apps"):
+                candidates.append(Path("/usr/local/apps/@appdata") / APP_NAME)
+            elif real.startswith("/vol"):
+                part = real.split("/")
+                if len(part) > 1:
+                    candidates.append(Path("/") / part[1] / "@appdata" / APP_NAME)
+        except OSError:
+            pass
+
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0] if candidates else None
+
+
+# 应用期望使用的数据目录（不论当前进程能否访问）
+EXPECTED_DATA_ROOT = (PKG_VAR or _installed_pkg_var()
+                      or (Path("/vol1/@appdata") / APP_NAME))
+
+DATA_ROOT = _first_writable(
+    [
+        PKG_VAR,                              # 应用标准数据目录（升级保留）
+        _installed_pkg_var(),                 # 已安装应用的真实数据目录
+    ],
+    _first_writable(
+        [
+            Path("/vol1/@appdata") / APP_NAME,   # 回退：卷上的应用数据目录
+            Path("/usr/local/apps/@appdata") / APP_NAME,
+            Path("/tmp") / APP_NAME,             # 最后回退：临时目录
+        ],
+        _DATA_FALLBACK,
+    ),
+)
+
+# 应用是否已安装到系统（用于 CLI 提示，不只是看环境变量）
+INSTALLED = PKG_VAR is not None or _installed_pkg_var() is not None
+
+# 当前进程是否真的能读写 DATA_ROOT。
+# 典型场景：普通用户在命令行执行 fntools doctor，而 root 应用的数据目录
+# 权限为 700 —— CLI 会静默落到另一个目录，看起来像"配置丢了"。
+try:
+    DATA_READABLE = DATA_ROOT.is_dir() and os.access(DATA_ROOT, os.R_OK | os.W_OK)
+except OSError:
+    DATA_READABLE = False
+
+# 数据目录"跑偏"：期望位置与实际使用位置不一致
+try:
+    DATA_DRIFT = (EXPECTED_DATA_ROOT is not None
+                  and Path(str(EXPECTED_DATA_ROOT)) != Path(str(DATA_ROOT)))
+except (TypeError, ValueError):
+    DATA_DRIFT = False
+
+BACKUP_DIR = DATA_ROOT / "backups"
+LOG_DIR = DATA_ROOT / "logs"
+CONFIG_FILE = DATA_ROOT / "config.json"
+STATE_FILE = DATA_ROOT / "state.json"
+PID_FILE = DATA_ROOT / "app.pid"
+AUDIT_LOG = LOG_DIR / "audit.log"
+APP_LOG = LOG_DIR / "app.log"
+
+PORT = int(os.environ.get("TRIM_SERVICE_PORT") or SERVER_PORT_DEFAULT)
+
+
+def ensure_dirs() -> None:
+    """创建运行所需目录（幂等）。"""
+    for d in (DATA_ROOT, BACKUP_DIR, LOG_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def describe() -> dict:
+    """返回环境摘要，供面板与排查使用。"""
+    return {
+        "app_name": APP_NAME,
+        "app_version": APP_VERSION,
+        "is_package": IS_PACKAGE,
+        "installed": INSTALLED,
+        "run_user": RUN_USER,
+        "is_root": os.geteuid() == 0,
+        "data_root": str(DATA_ROOT),
+        "expected_data_root": str(EXPECTED_DATA_ROOT) if EXPECTED_DATA_ROOT else "",
+        "data_readable": DATA_READABLE,
+        "data_drift": DATA_DRIFT,
+        "backup_dir": str(BACKUP_DIR),
+        "log_dir": str(LOG_DIR),
+        "app_dest": str(APP_DEST),
+        "port": PORT,
+    }

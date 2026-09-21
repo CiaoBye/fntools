@@ -1,0 +1,40 @@
+#!/bin/bash
+# 安装后回调：初始化数据目录与环境自检
+
+DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
+LOG="${DATA_DIR}/logs/install.log"
+mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" 2>/dev/null
+
+{
+    echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 安装 ====="
+    echo "版本       : ${TRIM_APPVER}"
+    echo "运行身份   : ${TRIM_RUN_USERNAME}"
+    echo "程序目录   : ${TRIM_APPDEST}"
+    echo "数据目录   : ${DATA_DIR}"
+    echo "服务端口   : ${TRIM_SERVICE_PORT}"
+
+    PY="$(command -v python3 || echo /usr/bin/python3)"
+    if [ -x "${PY}" ]; then
+        echo "python3    : ${PY} ($(${PY} --version 2>&1))"
+    else
+        echo "python3    : 未找到（应用将无法启动）"
+    fi
+
+    if ${PY} -c "import requests" 2>/dev/null; then
+        echo "requests   : 可用"
+    else
+        echo "requests   : 缺失（海报同步补丁需要，可 python3 -m pip install requests）"
+    fi
+
+    if [ -S /var/run/trim_media.sock ]; then
+        echo "飞牛影视   : 已安装（trim_media.sock 存在）"
+    else
+        echo "飞牛影视   : 未检测到"
+    fi
+
+    chmod +x "${TRIM_APPDEST}/server/bin/fntools" 2>/dev/null
+    chmod +x "${TRIM_APPDEST}/server/server.py" 2>/dev/null
+    echo "===== 初始化完成 ====="
+} >> "${LOG}" 2>&1
+
+exit 0

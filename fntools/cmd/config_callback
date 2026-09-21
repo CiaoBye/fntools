@@ -1,0 +1,11 @@
+#!/bin/bash
+# 应用设置变更后回调：重启服务让新配置生效
+
+DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
+LOG="${DATA_DIR}/logs/lifecycle.log"
+echo "$(date '+%Y-%m-%d %H:%M:%S') - 配置已变更，重启服务" >> "${LOG}" 2>/dev/null
+
+"$(dirname "$0")/main" stop >/dev/null 2>&1
+"$(dirname "$0")/main" start >/dev/null 2>&1
+
+exit 0

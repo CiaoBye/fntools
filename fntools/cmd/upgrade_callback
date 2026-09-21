@@ -1,0 +1,36 @@
+#!/bin/bash
+# 升级后回调：保留数据目录，仅记录版本变化并自检
+
+SERVER_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}/server"
+DATA_DIR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/fntools}"
+export TRIM_PKGVAR="${DATA_DIR}"
+export TRIM_APPDEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
+LOG="${DATA_DIR}/logs/upgrade.log"
+mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+
+{
+    echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 升级 ====="
+    echo "旧版本: ${TRIM_OLD_APPVER}  →  新版本: ${TRIM_APPVER}"
+    echo "数据与备份目录保持原样：${DATA_DIR}"
+
+    # 清理遗留或外部冲突的 systemd 服务
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop fntools.service 2>/dev/null || true
+        systemctl disable fntools.service 2>/dev/null || true
+        rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
+    # 升级后自动对所有已启用的补丁执行重新应用（以注入最新版补丁代码并清理历史旧版）
+    chmod +x "${SERVER_DIR}/bin/fntools" "${SERVER_DIR}/server.py" 2>/dev/null
+    PY="$(command -v python3 || echo /usr/bin/python3)"
+    if [ -d "${SERVER_DIR}" ] && [ -x "${PY}" ]; then
+        echo "── 重新应用已启用的补丁 ──"
+        (cd "${SERVER_DIR}" && "${PY}" bin/fntools reapply-all) 2>&1
+        echo "── 升级后状态检查 ──"
+        (cd "${SERVER_DIR}" && "${PY}" bin/fntools status) 2>&1
+    fi
+    echo "===== 升级完成 ====="
+} >> "${LOG}" 2>&1
+
+exit 0

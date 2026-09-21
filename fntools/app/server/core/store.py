@@ -1,0 +1,106 @@
+"""配置与状态持久化（JSON 文件，原子写入）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+from . import env
+
+_LOCK = threading.RLock()
+
+
+def _load(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+class Store:
+    """带默认值合并的配置存储。"""
+
+    def __init__(self, path: Path, defaults: dict | None = None):
+        self.path = path
+        self.defaults = defaults or {}
+
+    def all(self) -> dict:
+        with _LOCK:
+            data = _load(self.path)
+        merged = json.loads(json.dumps(self.defaults))
+        merged.update(data)
+        return merged
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.all().get(key, default)
+
+    def set(self, key: str, value: Any) -> dict:
+        with _LOCK:
+            data = _load(self.path)
+            data[key] = value
+            _save(self.path, data)
+        return self.all()
+
+    def update(self, values: dict) -> dict:
+        with _LOCK:
+            data = _load(self.path)
+            data.update(values)
+            _save(self.path, data)
+        return self.all()
+
+    def delete(self, key: str) -> dict:
+        with _LOCK:
+            data = _load(self.path)
+            data.pop(key, None)
+            _save(self.path, data)
+        return self.all()
+
+
+# 全局配置：面板与 CLI 的设置
+CONFIG = Store(env.CONFIG_FILE, defaults={
+    "emby_url": "http://192.168.31.100:8096",
+    "emby_token": "",
+    # 工具与影视同机运行，优先走回环地址（更快、不依赖局域网）
+    "media_base": "http://127.0.0.1:5666",
+    "media_host": "192.168.31.100",
+    "webhook_token": "",
+    "sync_enabled": True,
+    "sync_images": ["Primary", "Backdrop", "Logo"],
+    # 轮询是同步的「主力」：不配 Webhook 也能自动同步。
+    # 默认 60 秒；设为 0 可关闭（仅靠 Webhook 触发）。
+    "poll_interval": 60,
+    "image_types": ["Primary", "Backdrop", "Logo"],
+    "sync_mode": "upload",
+    "max_width": 2000,
+    "first_run_mode": "baseline",
+    "log_level": "info",
+})
+
+# 运行状态：补丁启用情况等
+STATE = Store(env.STATE_FILE, defaults={"patches": {}})
+
+
+def patch_state(patch_id: str) -> dict:
+    return STATE.get("patches", {}).get(patch_id, {})
+
+
+def set_patch_state(patch_id: str, **kw) -> None:
+    patches = STATE.get("patches", {})
+    cur = patches.get(patch_id, {})
+    cur.update(kw)
+    patches[patch_id] = cur
+    STATE.set("patches", patches)

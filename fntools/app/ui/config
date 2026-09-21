@@ -1,0 +1,31 @@
+{
+    ".url": {
+        "fntools.Application": {
+            "title": "飞牛工具箱",
+            "desc": "飞牛系统补丁框架与工具箱",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "port": "18080",
+            "url": "/",
+            "allUsers": false,
+            "control": {
+                "accessPerm": "editable"
+            }
+        },
+        "fntools.Application.NewTab": {
+            "title": "飞牛工具箱（新窗口）",
+            "desc": "在新标签页打开工具箱面板",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "18080",
+            "url": "/",
+            "allUsers": false,
+            "noDisplay": true,
+            "control": {
+                "accessPerm": "editable"
+            }
+        }
+    }
+}
