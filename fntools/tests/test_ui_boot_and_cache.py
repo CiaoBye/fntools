@@ -402,6 +402,49 @@ class TestVersionDriftDetection(unittest.TestCase):
         # 必须有降级路径：restart 不生效时退出进程让平台重拉
         self.assertIn("os._exit(0)", server_src)
 
+    def test_restart_script_prefers_own_install_dir(self):
+        """必须优先用「与本进程代码同目录」的 cmd/main。
+
+        曾把写死的 /var/apps/<name>/cmd/main 放首位，导致在别的实例里自愈会去
+        重启**生产环境**服务、自己毫无变化 —— 现象正是「检测到更新也重启了，
+        但版本始终不更新」，极难排查。这里锁死优先级。
+        """
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="fntools-restart-"))
+        try:
+            app = tmp / "fntools"
+            (app / "cmd").mkdir(parents=True)
+            # 必须复制整个 server 目录：路径起点来自 __file__ 的真实位置，
+            # 只复制 core/ 的话 __file__ 仍指向源码仓库，测不到目标逻辑。
+            shutil.copytree(ROOT / "app" / "server", app / "server",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            own = app / "cmd" / "main"
+            own.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            own.chmod(0o755)
+
+            script = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(app / 'server')!r})\n"
+                "from core import env\n"
+                "print(env.find_restart_script())\n"
+            )
+            out = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                 text=True, env=dict(os.environ, TRIM_APPDEST=str(app)))
+            picked = out.stdout.strip()
+            self.assertTrue(picked, f"未定位到 restart 脚本：{out.stderr[-300:]}")
+            # 用 resolve() 比较：macOS 上 /var 是 /private/var 的软链，
+            # 同一文件的字符串形式可能不同。
+            self.assertEqual(Path(picked).resolve(), own.resolve(),
+                             f"应优先用本实例的 cmd/main，实际选了 {picked}")
+            self.assertNotIn("/var/apps", picked,
+                             "选了写死的 /var/apps 路径，会去重启别的实例")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_watch_covers_core_files(self):
         """被监视的文件必须包含补丁与本文件，否则改了它们不会触发自愈。"""
         src = (ROOT / "app" / "server" / "core" / "env.py").read_text(encoding="utf-8")

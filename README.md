@@ -364,7 +364,7 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-当前本地测试共 **453 项**，分布在 18 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
+当前本地测试共 **454 项**，分布在 18 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
 
 ```bash
 # 内核与框架
@@ -390,7 +390,7 @@ python3 tests/test_poster_cors.py             #  11 项：跨源限制与凭据�
 python3 tests/test_hide_no_avatar_actors.py   #  10 项：无头像演员过滤
 python3 tests/test_music_artist_enhancer.py   #  15 项：音乐封面增强（多源/去重/强制刷新/体检）
 python3 tests/test_ui_and_silent_auth.py      #   4 项：面板与静默认证
-python3 tests/test_ui_boot_and_cache.py       #  32 项：前端契约 + 启动兜底 + 缓存 + 自愈 + UI 契约
+python3 tests/test_ui_boot_and_cache.py       #  33 项：前端契约 + 启动兜底 + 缓存 + 自愈 + UI 契约
 python3 tests/test_wizard_and_restart.py      #  11 项：向导文案一致性 + 升级自动重启
 ```
 
