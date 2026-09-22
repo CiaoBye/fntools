@@ -154,7 +154,7 @@
   .grid {
     display: grid;
     gap: 16px;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
   }
 
   /* Cards */
@@ -186,50 +186,65 @@
     30%, 70% { border-color: var(--acc); box-shadow: 0 0 14px var(--acc-subtle); }
   }
 
-  /* Feature Patch Card (Clean Minimalist Showcase) */
+  /* ---------- 功能卡片 ----------
+     布局：左侧语义色条 + 主体 + 右侧开关。
+     色条把「启用/停用/异常」编码成可整列扫读的颜色，比单点小圆点更醒目；
+     开关固定在最右列，多张卡片并排时垂直对齐。 */
   .patch-card {
+    position: relative;
     background: var(--bg2);
     border: 1px solid var(--line);
     border-radius: var(--radius);
-    padding: 18px 20px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    transition: border-color .2s, box-shadow .2s;
+    padding: 16px 18px 16px 22px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 16px;
+    align-items: start;
+    transition: border-color .2s ease, box-shadow .2s ease;
   }
   .patch-card:hover {
-    border-color: color-mix(in srgb, var(--acc) 35%, var(--line));
+    border-color: color-mix(in srgb, var(--acc) 30%, var(--line));
     box-shadow: var(--shadow-sm);
   }
-  .patch-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 8px;
+  .state-bar {
+    position: absolute;
+    left: 8px;
+    top: 18px;
+    bottom: 18px;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--line-light);
   }
-  .patch-title-group {
+  .patch-card[data-state="on"] .state-bar { background: var(--ok); }
+  .patch-card[data-state="off"] .state-bar { background: var(--line-light); }
+  .patch-card[data-state="error"] .state-bar { background: var(--err); }
+  .patch-card[data-state="unsupported"] .state-bar {
+    background: repeating-linear-gradient(180deg, var(--warn) 0 4px, transparent 4px 8px);
+  }
+  .patch-body { min-width: 0; }
+  .patch-head {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
+    margin-bottom: 7px;
+    min-width: 0;
   }
+  .patch-head .badge { flex-shrink: 0; }
   .patch-icon {
-    font-size: 22px;
+    font-size: 19px;
     line-height: 1;
     display: flex;
     align-items: center;
-    justify-content: center;
   }
   .patch-title {
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     margin: 0;
-  }
-  .patch-control {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    letter-spacing: -0.1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
   .status-dot {
     width: 8px;
@@ -256,15 +271,43 @@
     margin-bottom: 4px;
     flex-grow: 1;
   }
-  .patch-actions {
-    margin-top: 12px;
-    padding-top: 10px;
-    border-top: 1px solid var(--line);
+  /* 关键数据一行摘要：数字加重，避免整行同色看不出重点 */
+  .patch-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--fg3);
+  }
+  .patch-meta b { color: var(--fg); font-weight: 600; }
+  .patch-meta .accent { color: var(--acc); }
+  .patch-meta .sep {
+    width: 1px;
+    height: 10px;
+    background: var(--line-light);
+  }
+  .patch-ops {
     display: flex;
     gap: 8px;
     align-items: center;
     flex-wrap: wrap;
+    margin-top: 12px;
   }
+  button.btn.primary-ghost {
+    color: var(--acc);
+    border-color: color-mix(in srgb, var(--acc) 42%, transparent);
+    background: var(--acc-subtle);
+    font-weight: 500;
+  }
+  button.btn.primary-ghost:hover {
+    background: color-mix(in srgb, var(--acc) 18%, transparent);
+    border-color: var(--acc);
+  }
+  /* 网格行等高，卡片不再参差 */
+  .grid { align-items: stretch; }
+  .patch-card { height: 100%; }
 
   /* Compact Summary Bar */
   .summary-bar {
@@ -541,19 +584,102 @@
   }
 
   /* Logs, Tables, Toast */
-  pre.log {
+  .env-fold {
+    margin-top: 20px;
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 0 18px;
+  }
+  .env-fold > summary {
+    cursor: pointer;
+    padding: 14px 0;
+    font-size: 13px;
+    color: var(--fg2);
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .env-fold > summary::-webkit-details-marker { display: none; }
+  .env-fold > summary::before {
+    content: "▸";
+    color: var(--fg3);
+    transition: transform 0.18s ease;
+  }
+  .env-fold[open] > summary::before { transform: rotate(90deg); }
+  .env-fold > summary:hover { color: var(--fg); }
+  .env-fold .kv { padding-bottom: 16px; }
+
+  .log {
     background: var(--bg);
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
-    padding: 14px;
-    max-height: 480px;
+    max-height: 520px;
     overflow: auto;
-    font-size: 12px;
     margin: 0;
     font-family: ui-monospace, Menlo, monospace;
-    white-space: pre-wrap;
-    word-break: break-all;
+    font-size: 12px;
   }
+  .log-empty { padding: 28px; text-align: center; color: var(--fg3); font-size: 13px; }
+  /* 三栏：时间弱化、级别色码、内容突显 —— 扫读时先看颜色再读文字 */
+  .log-row {
+    display: grid;
+    grid-template-columns: 62px 52px 1fr;
+    gap: 10px;
+    padding: 6px 14px;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+    align-items: baseline;
+    line-height: 1.55;
+  }
+  .log-row:last-child { border-bottom: none; }
+  .log-row:hover { background: color-mix(in srgb, var(--acc) 6%, transparent); }
+  .log-row.err { background: color-mix(in srgb, var(--err) 7%, transparent); }
+  .log-time { color: var(--fg3); font-size: 11.5px; }
+  .log-lv {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.3px;
+    text-align: center;
+    padding: 1px 0;
+    border-radius: 4px;
+    background: var(--bg3);
+    color: var(--fg3);
+  }
+  .log-row.err .log-lv { background: var(--err-subtle); color: var(--err); }
+  .log-row.warn .log-lv { background: var(--warn-subtle); color: var(--warn); }
+  .log-row.info .log-lv { background: var(--acc-subtle); color: var(--acc); }
+  .log-msg { color: var(--fg2); word-break: break-word; }
+  .log-tag {
+    display: inline-block;
+    margin-right: 7px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg3);
+    color: var(--fg3);
+    font-size: 11px;
+  }
+  .log-hl { font-weight: 600; }
+  .log-hl.ok { color: var(--ok); }
+  .log-hl.warn { color: var(--warn); }
+  .log-hl.err { color: var(--err); }
+  .log-filters { display: flex; gap: 4px; }
+  .log-chip {
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--fg3);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .log-chip:hover { color: var(--fg); border-color: var(--line-light); }
+  .log-chip.active { background: var(--bg3); color: var(--fg); border-color: var(--line-light); }
+  .log-chip.err.active { background: var(--err-subtle); color: var(--err); border-color: var(--err); }
+  .log-chip.warn.active { background: var(--warn-subtle); color: var(--warn); border-color: var(--warn); }
+  .log-chip.info.active { background: var(--acc-subtle); color: var(--acc); border-color: var(--acc); }
   table {
     width: 100%;
     border-collapse: collapse;
@@ -605,6 +731,100 @@
   @keyframes toastIn {
     from { opacity: 0; transform: translateY(10px); }
     to { opacity: 1; transform: none; }
+  }
+
+  /* ---------- 确认弹窗：深色磨砂玻璃，打开时背景降噪聚焦 ---------- */
+  .confirm-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 9000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(8, 9, 12, 0.58);
+    backdrop-filter: blur(9px) saturate(120%);
+    -webkit-backdrop-filter: blur(9px) saturate(120%);
+    animation: maskIn 0.18s ease;
+  }
+  @keyframes maskIn { from { opacity: 0 } to { opacity: 1 } }
+  .confirm-panel {
+    width: min(440px, 100%);
+    background: linear-gradient(180deg, var(--bg2) 0%, var(--bg) 100%);
+    border: 1px solid var(--line-light);
+    border-radius: 14px;
+    padding: 22px 24px 18px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    animation: panelIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes panelIn {
+    from { opacity: 0; transform: translateY(10px) scale(0.985) }
+    to { opacity: 1; transform: none }
+  }
+  .confirm-panel h3 {
+    margin: 0 0 12px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--fg);
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .confirm-panel h3::before {
+    content: "";
+    width: 3px;
+    height: 15px;
+    border-radius: 2px;
+    background: var(--acc);
+    flex-shrink: 0;
+  }
+  .confirm-panel.danger h3::before { background: var(--err); }
+  .confirm-panel .cf-desc {
+    color: var(--fg2);
+    font-size: 13.5px;
+    line-height: 1.65;
+    margin: 0 0 14px;
+  }
+  .confirm-panel ul.cf-list {
+    margin: 0 0 14px;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .confirm-panel ul.cf-list li {
+    position: relative;
+    padding-left: 18px;
+    color: var(--fg2);
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .confirm-panel ul.cf-list li::before {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 8px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--line-light);
+  }
+  .confirm-panel .cf-note {
+    margin: 0 0 16px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--ok-subtle);
+    border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+    color: var(--fg2);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .confirm-panel .cf-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 9px;
+    margin-top: 4px;
   }
 
   .hidden { display: none !important; }
@@ -672,7 +892,6 @@
     <button data-tab="config">⚙️ 后台设置</button>
     <button data-tab="backups">🛡️ 备份</button>
     <button data-tab="logs">📋 日志</button>
-    <button data-tab="env">💻 环境</button>
   </nav>
   <button class="btn ghost" id="refresh" title="重新获取状态">
     <span>↻ 刷新</span>
@@ -700,6 +919,12 @@
 
     <!-- 补丁卡片网格 -->
     <div class="grid" id="patch-list"></div>
+
+    <!-- 运行环境：排障信息，默认收起，不占用日常视线 -->
+    <details class="env-fold">
+      <summary>运行环境与版本信息</summary>
+      <dl class="kv" id="env-view"></dl>
+    </details>
   </section>
 
   <!-- TAB 2: 后台设置 (统一配置中心) -->
@@ -846,22 +1071,21 @@
             <option value="app">应用服务日志</option>
             <option value="audit">安全审计日志</option>
           </select>
+          <div class="log-filters" id="log-filters">
+            <button class="log-chip active" data-level="">全部</button>
+            <button class="log-chip err" data-level="ERROR">错误</button>
+            <button class="log-chip warn" data-level="WARNING">警告</button>
+            <button class="log-chip info" data-level="INFO">信息</button>
+          </div>
           <button class="btn" id="load-logs">刷新日志</button>
         </div>
-        <span class="muted">仅显示最近 300 行</span>
+        <span class="muted">最近 300 行</span>
       </div>
-      <pre class="log" id="log-view">加载中...</pre>
+      <div class="log" id="log-view">加载中...</div>
     </div>
   </section>
 
-  <!-- TAB 5: 环境 -->
-  <section id="tab-env" class="hidden">
-    <div class="card">
-      <h2><span class="icon">💻</span> 运行环境诊断</h2>
-      <div class="desc">检查宿主机版本、权限身份及依赖就绪情况。</div>
-      <dl class="kv" id="env-view"></dl>
-    </div>
-  </section>
+
 </main>
 <div class="toast" id="toast"></div>
 
@@ -892,6 +1116,90 @@ const toast = (msg, kind = '') => {
   $('#toast').appendChild(el);
   setTimeout(() => el.remove(), 4600);
 };
+
+/* ---------- 自定义确认弹窗 ----------
+   替换原生 confirm()：原生弹窗是浏览器样式，与深色界面割裂，
+   且打开时背景不做处理，注意力容易散。这里改为应用内弹窗：
+   深色磨砂玻璃 + 背景模糊降噪，并支持 Esc 取消 / Enter 确认与键盘焦点。 */
+function askConfirm(opts = {}) {
+  const {
+    title = '请确认',
+    desc = '',
+    list = [],
+    note = '',
+    danger = false,
+    confirmText = '确定',
+    cancelText = '取消',
+  } = typeof opts === 'string' ? { title: opts } : opts;
+
+  return new Promise((resolve) => {
+    const mask = document.createElement('div');
+    mask.className = 'confirm-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+
+    const panel = document.createElement('div');
+    panel.className = 'confirm-panel' + (danger ? ' danger' : '');
+    const titleEl = document.createElement('h3');
+    titleEl.textContent = title;
+    panel.appendChild(titleEl);
+
+    if (desc) {
+      const p = document.createElement('p');
+      p.className = 'cf-desc';
+      p.textContent = desc;
+      panel.appendChild(p);
+    }
+    if (list.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'cf-list';
+      for (const item of list) {
+        const li = document.createElement('li');
+        li.textContent = item;
+        ul.appendChild(li);
+      }
+      panel.appendChild(ul);
+    }
+    if (note) {
+      const div = document.createElement('div');
+      div.className = 'cf-note';
+      div.textContent = note;
+      panel.appendChild(div);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'cf-actions';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'btn';
+    cancelBtn.textContent = cancelText;
+    const okBtn = document.createElement('button');
+    okBtn.className = 'btn ' + (danger ? 'danger' : 'primary');
+    okBtn.textContent = confirmText;
+    actions.append(cancelBtn, okBtn);
+    panel.appendChild(actions);
+    mask.appendChild(panel);
+    document.body.appendChild(mask);
+
+    const previouslyFocused = document.activeElement;
+    const close = (result) => {
+      document.removeEventListener('keydown', onKey, true);
+      mask.remove();
+      if (previouslyFocused && previouslyFocused.focus) {
+        try { previouslyFocused.focus(); } catch (e) { /* 元素可能已卸载 */ }
+      }
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); close(false); }
+      else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); close(true); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    mask.addEventListener('click', (e) => { if (e.target === mask) close(false); });
+    cancelBtn.onclick = () => close(false);
+    okBtn.onclick = () => close(true);
+    okBtn.focus();
+  });
+}
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -930,8 +1238,8 @@ function patchCard(p) {
   let actionsHtml = '';
   if (m.id === 'emby-poster-sync' && isEnabled) {
     actionsHtml = `
-    <div class="patch-actions">
-      <button class="btn btn-sm" data-act="poll" data-id="${m.id}">立即扫描一次</button>
+    <div class="patch-ops">
+      <button class="btn btn-sm" data-act="poll" data-id="${m.id}">立即扫描</button>
       <button class="btn btn-sm ghost" data-act="diagnose" data-id="${m.id}">匹配诊断</button>
     </div>`;
   }
@@ -941,24 +1249,25 @@ function patchCard(p) {
     const hasCover = stats.has_cover || 0;
     const hasLocal = stats.has_local || 0;
     actionsHtml = `
-    <div class="patch-actions" style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
-      <div style="font-size: 12px; color: var(--text-dim);">
-        📊 全库 <b>${total}</b> 歌手 · <b>${hasCover}</b> 已有封面 · 可导入本地 <b>${hasLocal}</b>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-sm" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 自动导入官方封面库（已是最新的会自动跳过）">
-          ⚡ 一键导入本地封面 (${hasLocal})
-        </button>
-        <button class="btn btn-sm" data-act="music-force-refresh" data-id="${m.id}" title="用其他软件改过歌手图片或歌词后，用这个忽略时间戳全量重导一次">
-          🔄 强制刷新
-        </button>
-        <button class="btn btn-sm" data-act="music-align-artists" data-id="${m.id}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手，使歌手列表与专辑保持整洁">
-          🧹 仅保留专辑艺术家
-        </button>
-        <button class="btn btn-sm ghost" data-act="music-open-web" data-id="${m.id}" title="前往飞牛音乐 Web 端使用原生暗黑管理中心">
-          🚀 飞牛音乐 Web 管理
-        </button>
-      </div>
+    <div class="patch-meta">
+      <span><b>${total}</b> 位歌手</span>
+      <span class="sep"></span>
+      <span><b>${hasCover}</b> 位已有封面</span>
+      ${hasLocal ? `<span class="sep"></span><span class="accent">${hasLocal} 位可导入</span>` : ''}
+    </div>
+    <div class="patch-ops">
+      <button class="btn btn-sm primary-ghost" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 导入封面库，已是最新的会自动跳过">
+        导入本地封面${hasLocal ? ` (${hasLocal})` : ''}
+      </button>
+      <button class="btn btn-sm" data-act="music-force-refresh" data-id="${m.id}" title="用其他软件改过歌手图片后，忽略时间戳全量重导一次">
+        强制刷新
+      </button>
+      <button class="btn btn-sm ghost" data-act="music-open-web" data-id="${m.id}" title="前往飞牛音乐 Web 端使用原生管理中心">
+        打开音乐管理
+      </button>
+      <button class="btn btn-sm ghost" data-act="music-align-artists" data-id="${m.id}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手">
+        净化歌手列表
+      </button>
     </div>`;
   }
   if (isEnabled && st.details?.version === 'legacy') {
@@ -968,26 +1277,26 @@ function patchCard(p) {
     </div>`;
   }
 
+  // 状态语义化：用左侧色条表达，比单个小圆点更醒目，也便于整列扫读
+  const state = !isAvailable ? (isEnabled ? 'error' : 'unsupported')
+    : isEnabled ? (isHealthy ? 'on' : 'error') : 'off';
+
   return `
-  <div class="card patch-card" data-patch="${m.id}">
-    <div>
-      <div class="patch-header">
-        <div class="patch-title-group">
-          <span class="patch-icon">${icon}</span>
-          <h3 class="patch-title">${esc(m.name)}</h3>
-          ${isRecommended ? '<span class="badge recommend">🌟 推荐</span>' : ''}
-        </div>
-        <div class="patch-control">
-          <span class="status-dot ${dotCls}" title="${dotTitle}"></span>
-          <label class="switch" title="${isEnabled ? '点击关闭此功能' : (canToggle ? '点击开启此功能' : '环境不支持此功能')}">
-            <input type="checkbox" data-act="toggle" data-id="${m.id}" ${isEnabled ? 'checked' : ''} ${!canToggle ? 'disabled' : ''}>
-            <span class="slider"></span>
-          </label>
-        </div>
+  <div class="card patch-card" data-patch="${m.id}" data-state="${state}">
+    <span class="state-bar" title="${esc(dotTitle)}"></span>
+    <div class="patch-body">
+      <div class="patch-head">
+        <span class="patch-icon">${icon}</span>
+        <h3 class="patch-title">${esc(m.name)}</h3>
+        ${isRecommended ? '<span class="badge recommend">推荐</span>' : ''}
       </div>
       <div class="patch-desc">${esc(desc)}</div>
+      ${actionsHtml}
     </div>
-    ${actionsHtml}
+    <label class="switch" title="${isEnabled ? '点击关闭此功能' : (canToggle ? '点击开启此功能' : '环境不支持此功能')}">
+      <input type="checkbox" data-act="toggle" data-id="${m.id}" ${isEnabled ? 'checked' : ''} ${!canToggle ? 'disabled' : ''}>
+      <span class="slider"></span>
+    </label>
   </div>`;
 }
 
@@ -1055,7 +1364,52 @@ async function loadBackups() {
 async function loadLogs() {
   const type = $('#log-type').value;
   const res = await api(`/api/logs?type=${type}&lines=300`);
-  $('#log-view').textContent = (res.lines || []).join('\n') || '（暂无日志）';
+  renderLogs(res.lines || []);
+}
+
+/* ---------- 日志解析与渲染 ----------
+   原始格式：[2026-09-22 09:45:18] [INFO] [http] 127.0.0.1 "GET / HTTP/1.1" 200 -
+   之前整段塞进 <pre>，一屏同色小字找不到重点。现拆成三栏并按级别着色：
+   时间（弱化、常显）· 级别（色码徽标）· 内容（标签突显 + 关键词高亮）。 */
+const LOG_RE = /^\[([\d\-: ]+)\]\s*\[(\w+)\]\s*(?:\[([^\]]+)\])?\s*([\s\S]*)$/;
+
+function renderLogs(lines) {
+  const view = $('#log-view');
+  if (!lines.length) {
+    view.innerHTML = '<div class="log-empty">暂无日志</div>';
+    return;
+  }
+  const filter = (view.dataset.filter || '').toUpperCase();
+  const rows = [];
+  for (const raw of lines) {
+    const m = LOG_RE.exec(String(raw).trim());
+    let time = '', level = 'INFO', tag = '', msg = String(raw);
+    if (m) { time = m[1]; level = (m[2] || 'INFO').toUpperCase(); tag = m[3] || ''; msg = m[4] || ''; }
+    const kind = level === 'WARN' ? 'WARNING' : level;
+    if (filter && kind !== filter) continue;
+    const cls = ({ ERROR: 'err', WARNING: 'warn', INFO: 'info', DEBUG: 'dbg' })[kind] || 'dbg';
+    rows.push(
+      '<div class="log-row ' + cls + '">' +
+        '<span class="log-time" title="' + esc(time) + '">' + esc(time.slice(11) || time) + '</span>' +
+        '<span class="log-lv">' + esc(kind === 'WARNING' ? 'WARN' : kind) + '</span>' +
+        '<span class="log-msg">' +
+          (tag ? '<span class="log-tag">' + esc(tag) + '</span>' : '') +
+          highlightLog(esc(msg)) +
+        '</span>' +
+      '</div>');
+  }
+  view.innerHTML = rows.join('') || '<div class="log-empty">当前筛选下没有日志</div>';
+  view.scrollTop = 0;
+}
+
+/** 高亮日志里的关键信息：HTTP 状态码、失败字样、成功字样。 */
+function highlightLog(text) {
+  return text
+    .replace(/\b(5\d\d)\b/g, '<b class="log-hl err">$1</b>')
+    .replace(/\b(4\d\d)\b/g, '<b class="log-hl warn">$1</b>')
+    .replace(/\b(200|204|304)\b/g, '<b class="log-hl ok">$1</b>')
+    .replace(/(失败|错误|异常|未找到|不支持)/g, '<b class="log-hl err">$1</b>')
+    .replace(/(已启用|已生效|已启动|已停止|成功|就绪)/g, '<b class="log-hl ok">$1</b>');
 }
 
 async function loadEnv() {
@@ -1068,7 +1422,7 @@ async function loadEnv() {
 /* ---------- Tab 切换辅助 ---------- */
 function switchTab(tabName) {
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
-  ['patches', 'config', 'backups', 'logs', 'env'].forEach(t =>
+  ['patches', 'config', 'backups', 'logs'].forEach(t =>
     $('#tab-' + t).classList.toggle('hidden', t !== tabName));
   if (tabName === 'backups') loadBackups();
   if (tabName === 'logs') loadLogs();
@@ -1087,7 +1441,12 @@ document.addEventListener('click', async (e) => {
   // 一键清理已回滚记录
   const pruneBtn = e.target.closest('#btn-prune-reverted');
   if (pruneBtn) {
-    if (!confirm('确认清理所有状态为「已回滚」的历史备份记录？')) return;
+    if (!await askConfirm({
+    title: '清理已回滚记录',
+    desc: '将删除所有状态为「已回滚」的历史备份记录及其磁盘快照。',
+    note: '这些快照已经回滚过，删除后不再需要；不影响当前生效的补丁。',
+    confirmText: '清理',
+  })) return;
     pruneBtn.disabled = true;
     try {
       const r = await api('/api/backups/prune-reverted', { method: 'POST', body: {} });
@@ -1107,7 +1466,12 @@ document.addEventListener('click', async (e) => {
     const msg = isApplied
       ? '该备份尚未回滚，删除后将无法通过此快照还原。确认删除该备份记录？'
       : '确认删除该备份记录？';
-    if (!confirm(msg)) return;
+    if (!await askConfirm({
+    title: '删除这条备份',
+    desc: msg,
+    danger: true,
+    confirmText: '删除',
+  })) return;
     delBtn.disabled = true;
     try {
       const r = await api(`/api/backups/${bid}`, { method: 'DELETE' });
@@ -1122,7 +1486,13 @@ document.addEventListener('click', async (e) => {
   // 回滚指定备份
   const rbBtn = e.target.closest('[data-rb]');
   if (rbBtn) {
-    if (!confirm('确认回滚该备份？将还原被修改的文件。')) return;
+    if (!await askConfirm({
+    title: '回滚该备份',
+    desc: '将按这条快照还原当时被修改的文件。',
+    list: ['补丁修改或删除的文件 → 还原为快照内容', '补丁新增的文件 → 删除'],
+    note: '若文件在备份之后又被外部改动过，内核会跳过它并提示，不会静默覆盖。',
+    confirmText: '回滚',
+  })) return;
     rbBtn.disabled = true;
     try {
       const r = await api(`/api/backups/${rbBtn.dataset.rb}/rollback`, { method: 'POST', body: {} });
@@ -1171,7 +1541,11 @@ document.addEventListener('click', async (e) => {
     }
   } else if (act === 'poll' || act === 'poll-force') {
     const force = act === 'poll-force';
-    if (force && !confirm('强制全量对齐会重新识别并同步所有条目，可能处理较多图片。继续？')) return;
+    if (force && !await askConfirm({
+    title: '强制全量对齐',
+    desc: '将重新识别并同步所有条目，可能处理较多图片，耗时较长。',
+    confirmText: '开始对齐',
+  })) return;
     actBtn.disabled = true;
     try {
       const r = await api('/api/patch-custom/emby-poster-sync/poll', { method: 'POST', body: { dry_run: false, force } });
@@ -1194,7 +1568,12 @@ document.addEventListener('click', async (e) => {
     }
   } else if (act === 'music-import-local' || act === 'music-force-refresh') {
     const force = act === 'music-force-refresh';
-    if (force && !confirm('强制刷新会忽略时间戳，把本地 artist.jpg 全部重新导入一遍。\n\n适用于用其他软件改过歌手图片或歌词、但这里仍显示旧封面的情况。\n\n是否继续？')) {
+    if (force && !await askConfirm({
+    title: '强制刷新本地封面',
+    desc: '忽略时间戳，把本地 artist.jpg 全部重新导入一遍。',
+    list: ['适用于用其他软件改过歌手图片，但这里仍显示旧封面', '已是最新的歌手会一并重导，耗时略长'],
+    confirmText: '强制刷新',
+  })) {
       return;
     }
     actBtn.disabled = true;
@@ -1219,7 +1598,17 @@ document.addEventListener('click', async (e) => {
       actBtn.disabled = false;
     }
   } else if (act === 'music-align-artists') {
-    if (!confirm('确认将全库曲目歌手对齐为专辑艺术家？\n\n1. 合唱/客串歌手将统一归入对应专辑的主艺术家；\n2. 无独立专辑的客串歌手将从歌手列表中移除；\n3. 系统已自动备份原始数据，可随时一键还原。')) return;
+    if (!await askConfirm({
+    title: '仅保留专辑艺术家',
+    desc: '将全库曲目歌手对齐为专辑艺术家，重写歌手关联。',
+    list: [
+      '合唱 / 客串歌手 → 统一归入对应专辑的主艺术家',
+      '无独立专辑的客串歌手 → 从歌手列表移除',
+    ],
+    note: '执行前会自动备份原始歌手关联，随时可用「还原原始歌手」恢复。',
+    danger: true,
+    confirmText: '执行对齐',
+  })) return;
     actBtn.disabled = true;
     toast('正在执行曲目歌手对齐与客串艺人净化...', '');
     try {
@@ -1339,7 +1728,14 @@ $('#save-config').onclick = async () => {
 };
 
 $('#rollback-all').onclick = async () => {
-  if (!confirm('确认回滚全部已启用补丁？所有被修改的文件都会精确还原。')) return;
+  if (!await askConfirm({
+    title: '回滚全部补丁',
+    desc: '所有被补丁修改过的文件都会精确还原到修改前的状态。',
+    list: ['页面增强与系统文件改动 → 还原到修改前', '影视、音乐页面里新增的按钮会消失'],
+    note: '已同步到影视或音乐里的图片不会因此恢复，需要在那里手动改回。',
+    danger: true,
+    confirmText: '全部还原',
+  })) return;
   const btn = $('#rollback-all');
   btn.disabled = true;
   try {
@@ -1364,6 +1760,15 @@ $('#test-media').onclick = async () => {
 };
 
 $('#load-logs').onclick = loadLogs;
+
+// 级别筛选：只影响展示，不重新请求
+$('#log-filters').onclick = (e) => {
+  const chip = e.target.closest('.log-chip');
+  if (!chip) return;
+  document.querySelectorAll('#log-filters .log-chip').forEach(c => c.classList.toggle('active', c === chip));
+  $('#log-view').dataset.filter = chip.dataset.level || '';
+  loadLogs();
+};
 
 /* ---------- 匹配诊断弹窗 ---------- */
 function showDiagnose(r) {

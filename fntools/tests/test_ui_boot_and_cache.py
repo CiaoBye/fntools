@@ -170,6 +170,56 @@ class TestPanelBootGuard(unittest.TestCase):
         self.assertIn("hideBootMask()", self.html)
         self.assertIn("is-hidden", self.html)
 
+    def test_confirm_dialog_replaces_native_confirm(self):
+        """面板内不应再用原生 confirm：样式割裂，且打开时背景不做处理。"""
+        self.assertIn("function askConfirm", self.html, "缺少应用内确认弹窗")
+        # 先剥掉注释再检查：注释里也会出现 confirm() 字样，直接正则匹配会误报
+        # （实测被自己的中文注释绊到过）。只关心真正的调用。
+        import re as _re
+        code = _re.sub(r"/\*[\s\S]*?\*/", "", self.html)     # 块注释
+        code = _re.sub(r"(?m)^\s*//.*$", "", code)              # 整行行注释
+        calls = _re.findall(r"(?<![\w$.])confirm\s*\(", code)
+        self.assertEqual(calls, [], f"仍有原生 confirm 调用：{len(calls)} 处")
+        self.assertIn("backdrop-filter", self.html, "确认弹窗缺少背景模糊降噪")
+        for cls in ("confirm-mask", "confirm-panel", "cf-desc", "cf-actions"):
+            with self.subTest(cls=cls):
+                self.assertIn(cls, self.html, f"弹窗结构缺少 {cls}")
+
+    def test_log_view_is_structured_not_plain_text(self):
+        """日志必须结构化渲染：级别色码 + 可筛选，否则一屏同色小字看不出重点。"""
+        self.assertIn("function renderLogs", self.html, "缺少日志渲染函数")
+        self.assertIn("function highlightLog", self.html, "缺少日志关键词高亮")
+        for cls in ("log-row", "log-time", "log-lv", "log-msg", "log-chip"):
+            with self.subTest(cls=cls):
+                self.assertIn(cls, self.html, f"日志视图缺少 {cls}")
+        # 级别筛选交互
+        self.assertIn("dataset.filter", self.html, "日志级别筛选未生效")
+        # 不应再直接以纯文本填充
+        self.assertNotIn("$('#log-view').textContent", self.html,
+                         "日志仍在用纯文本填充，结构化渲染未启用")
+
+    def test_heartbeat_requests_not_logged(self):
+        """面板心跳（health 等）成功时不应写日志，否则有效信息被淹没。"""
+        server_src = (ROOT / "app" / "server" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("QUIET_PATHS", server_src, "未过滤高频轮询日志")
+        for path in ("/api/health", "/api/logs", "/api/env", "/api/version"):
+            with self.subTest(path=path):
+                self.assertIn(path, server_src)
+
+    def test_env_moved_out_of_main_nav(self):
+        """运行环境是排障信息，不应与日常功能平级占用主导航。"""
+        self.assertNotIn('data-tab="env"', self.html, "导航里仍有「环境」入口")
+        self.assertNotIn('id="tab-env"', self.html, "独立环境页仍存在")
+        self.assertIn("env-fold", self.html, "环境信息未降级为折叠区")
+
+    def test_patch_card_has_semantic_state_bar(self):
+        """卡片状态用语义色条表达，比单个小圆点更易整列扫读。"""
+        self.assertIn("state-bar", self.html, "卡片缺少状态色条")
+        self.assertIn("data-state=", self.html, "卡片未输出状态语义")
+        for state in ("on", "off", "error", "unsupported"):
+            with self.subTest(state=state):
+                self.assertIn(f'data-state="{state}"', self.html)
+
     def test_version_drift_banner_and_restart(self):
         """装好新版本但服务仍是旧代码时，面板必须能提示并提供重启入口。
 

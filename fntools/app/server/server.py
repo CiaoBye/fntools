@@ -206,8 +206,18 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return {}
 
+    #: 面板自身的高频轮询端点：成功时不写日志。
+    #: 之前每个 /api/health 都记一行，300 行日志里 95% 是心跳，
+    #: 真正有价值的补丁/升级事件被淹没 —— 用户反馈「日志看不出有效信息」。
+    QUIET_PATHS = ("/api/health", "/api/logs", "/api/env", "/api/version")
+
     def log_message(self, fmt: str, *args) -> None:  # 收敛默认 stderr 噪音
-        _log.info(f"{self.address_string()} {fmt % args}", tag="http")
+        text = fmt % args
+        # 形如 `"GET /api/health HTTP/1.1" 200 -`
+        if any(f'"{m} {p}' in text for p in self.QUIET_PATHS for m in ("GET", "POST")):
+            if " 200 " in text or " 304 " in text:
+                return                      # 成功的心跳不记；失败仍要留下
+        _log.info(f"{self.address_string()} {text}", tag="http")
 
     # ---- 路由 ---------------------------------------------------------------
     def do_GET(self) -> None:

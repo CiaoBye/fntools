@@ -62,6 +62,124 @@
         }
 
         /* 详情页圆形 icon-only 按钮（对齐官方 排序/筛选 图标样式） */
+        /* ---------- 应用内确认弹窗：深色磨砂玻璃，打开时背景降噪 ---------- */
+        #fn-enh-confirm {
+            position: fixed !important;
+            inset: 0 !important;
+            z-index: 2147483000 !important;
+            display: flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            padding: 24px !important;
+            background: rgba(8, 9, 12, 0.6) !important;
+            backdrop-filter: blur(10px) saturate(120%) !important;
+            -webkit-backdrop-filter: blur(10px) saturate(120%) !important;
+            animation: fn-enh-mask-in 0.18s ease !important;
+        }
+        @keyframes fn-enh-mask-in { from { opacity: 0 } to { opacity: 1 } }
+        .fn-enh-confirm-panel {
+            width: min(440px, 100%) !important;
+            padding: 22px 24px 18px !important;
+            border-radius: 14px !important;
+            background: linear-gradient(180deg, #26262b 0%, #1c1c20 100%) !important;
+            border: 1px solid rgba(255, 255, 255, 0.1) !important;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6) !important;
+            color: #f1f2f6 !important;
+            text-align: left !important;
+            animation: fn-enh-panel-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) !important;
+        }
+        @keyframes fn-enh-panel-in {
+            from { opacity: 0; transform: translateY(10px) scale(0.985) }
+            to { opacity: 1; transform: none }
+        }
+        .fn-enh-confirm-panel h3 {
+            margin: 0 0 12px !important;
+            font-size: 16px !important;
+            font-weight: 600 !important;
+            line-height: 1.4 !important;
+            display: flex !important;
+            align-items: center !important;
+            gap: 9px !important;
+        }
+        .fn-enh-confirm-panel h3::before {
+            content: "" !important;
+            width: 3px !important;
+            height: 15px !important;
+            border-radius: 2px !important;
+            background: #3b82f6 !important;
+            flex-shrink: 0 !important;
+        }
+        .fn-enh-confirm-panel.danger h3::before { background: #ef4444 !important; }
+        .fn-enh-confirm-desc {
+            margin: 0 0 14px !important;
+            font-size: 13.5px !important;
+            line-height: 1.65 !important;
+            color: rgba(255, 255, 255, 0.72) !important;
+        }
+        .fn-enh-confirm-list {
+            margin: 0 0 14px !important;
+            padding: 0 !important;
+            list-style: none !important;
+            display: flex !important;
+            flex-direction: column !important;
+            gap: 7px !important;
+        }
+        .fn-enh-confirm-list li {
+            position: relative !important;
+            padding-left: 18px !important;
+            font-size: 13px !important;
+            line-height: 1.55 !important;
+            color: rgba(255, 255, 255, 0.72) !important;
+        }
+        .fn-enh-confirm-list li::before {
+            content: "" !important;
+            position: absolute !important;
+            left: 4px !important;
+            top: 8px !important;
+            width: 5px !important;
+            height: 5px !important;
+            border-radius: 50% !important;
+            background: rgba(255, 255, 255, 0.28) !important;
+        }
+        .fn-enh-confirm-note {
+            margin: 0 0 16px !important;
+            padding: 9px 12px !important;
+            border-radius: 8px !important;
+            background: rgba(16, 185, 129, 0.1) !important;
+            border: 1px solid rgba(16, 185, 129, 0.3) !important;
+            font-size: 12.5px !important;
+            line-height: 1.5 !important;
+            color: rgba(255, 255, 255, 0.72) !important;
+        }
+        .fn-enh-confirm-actions {
+            display: flex !important;
+            justify-content: flex-end !important;
+            gap: 9px !important;
+        }
+        .fn-enh-confirm-btn {
+            padding: 8px 18px !important;
+            border-radius: 8px !important;
+            border: 1px solid rgba(255, 255, 255, 0.14) !important;
+            background: rgba(255, 255, 255, 0.06) !important;
+            color: rgba(255, 255, 255, 0.86) !important;
+            font-size: 13px !important;
+            cursor: pointer !important;
+            transition: background 0.15s ease, border-color 0.15s ease !important;
+        }
+        .fn-enh-confirm-btn:hover { background: rgba(255, 255, 255, 0.12) !important; }
+        .fn-enh-confirm-btn.primary {
+            background: #3b82f6 !important;
+            border-color: #3b82f6 !important;
+            color: #fff !important;
+            font-weight: 500 !important;
+        }
+        .fn-enh-confirm-btn.primary:hover { background: #2563eb !important; }
+        .fn-enh-confirm-btn.primary.danger {
+            background: #dc2626 !important;
+            border-color: #dc2626 !important;
+        }
+        .fn-enh-confirm-btn.primary.danger:hover { background: #b91c1c !important; }
+
         /* 详情页圆形 icon 按钮：尺寸与配色严格对齐官方（实测值）
            官方排序/筛选按钮：44×44、透明底、16×16 图标、悬停才出现淡底色。
            此前做成 32×32 + 常驻灰色圆底，比官方图标更显眼，视觉上突兀。 */
@@ -583,6 +701,87 @@
         }, duration);
     }
 
+    /* ---------- 应用内确认弹窗 ----------
+       本脚本注入在飞牛音乐页面里，拿不到工具箱面板的样式，
+       因此自带一套：深色磨砂玻璃 + 背景模糊降噪，与飞牛音乐同色系。
+       替代原生 confirm()：原生弹窗样式割裂，且打开时背景不做处理。 */
+    function askConfirm(opts = {}) {
+        const {
+            title = '请确认',
+            desc = '',
+            list = [],
+            note = '',
+            danger = false,
+            confirmText = '确定',
+            cancelText = '取消',
+        } = typeof opts === 'string' ? { title: opts } : opts;
+
+        return new Promise((resolve) => {
+            const mask = document.createElement('div');
+            mask.id = 'fn-enh-confirm';
+            mask.setAttribute('role', 'dialog');
+            mask.setAttribute('aria-modal', 'true');
+
+            const panel = document.createElement('div');
+            panel.className = 'fn-enh-confirm-panel' + (danger ? ' danger' : '');
+
+            const h = document.createElement('h3');
+            h.textContent = title;
+            panel.appendChild(h);
+
+            if (desc) {
+                const p = document.createElement('p');
+                p.className = 'fn-enh-confirm-desc';
+                p.textContent = desc;
+                panel.appendChild(p);
+            }
+            if (list.length) {
+                const ul = document.createElement('ul');
+                ul.className = 'fn-enh-confirm-list';
+                for (const item of list) {
+                    const li = document.createElement('li');
+                    li.textContent = item;
+                    ul.appendChild(li);
+                }
+                panel.appendChild(ul);
+            }
+            if (note) {
+                const div = document.createElement('div');
+                div.className = 'fn-enh-confirm-note';
+                div.textContent = note;
+                panel.appendChild(div);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'fn-enh-confirm-actions';
+            const cancelBtn = document.createElement('button');
+            cancelBtn.className = 'fn-enh-confirm-btn';
+            cancelBtn.textContent = cancelText;
+            const okBtn = document.createElement('button');
+            okBtn.className = 'fn-enh-confirm-btn primary' + (danger ? ' danger' : '');
+            okBtn.textContent = confirmText;
+            actions.append(cancelBtn, okBtn);
+            panel.appendChild(actions);
+            mask.appendChild(panel);
+            document.body.appendChild(mask);
+
+            const close = (result) => {
+                document.removeEventListener('keydown', onKey, true);
+                mask.remove();
+                resolve(result);
+            };
+            const onKey = (e) => {
+                if (e.key === 'Escape') { e.preventDefault(); close(false); }
+                else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); close(true); }
+            };
+            document.addEventListener('keydown', onKey, true);
+            mask.addEventListener('click', (e) => { if (e.target === mask) close(false); });
+            cancelBtn.onclick = () => close(false);
+            okBtn.onclick = () => close(true);
+            okBtn.focus();
+        });
+    }
+
     // =========================================================================
     // 管理弹窗主 DOM 与交互
     // =========================================================================
@@ -1025,11 +1224,15 @@
 
     async function doImportAllLocal(force = false) {
         if (state.isBatchOperating) return;
-        if (force && !confirm(
-            '强制刷新会忽略时间戳，把本地 artist.jpg 全部重新导入一遍。\n\n' +
-            '适用于：用其他软件（如 Mp3tag、foobar2000、群晖/威联通工具）改过歌手图片或歌词，' +
-            '但这里仍显示旧封面的情况。\n\n是否继续？'
-        )) return;
+        if (force && !await askConfirm({
+            title: '强制刷新本地封面',
+            desc: '忽略时间戳，把本地 artist.jpg 全部重新导入一遍。',
+            list: [
+                '适用于用其他软件（Mp3tag、foobar2000 等）改过歌手图片的情况',
+                '已是最新的歌手会一并重导，耗时略长',
+            ],
+            confirmText: '强制刷新',
+        })) return;
         state.isBatchOperating = true;
         showToast(force
             ? '正在强制刷新：全量重新导入本地 artist.jpg...'
@@ -1066,7 +1269,11 @@
             `3. 系统已自动生成备份表，可随时一键【还原】。\n\n` +
             `是否立即执行？`;
 
-        if (!confirm(confirmMsg)) return;
+        if (!await askConfirm({
+            title: '应用此封面',
+            desc: confirmMsg,
+            confirmText: '应用',
+        })) return;
 
         state.isBatchOperating = true;
         showToast('正在执行曲目歌手对齐与客串艺人净化...');
@@ -1091,7 +1298,12 @@
 
     async function doRevertAlbumArtists() {
         if (state.isBatchOperating) return;
-        if (!confirm('确认从备份表还原原始曲目歌手关联与全部歌手列表？')) return;
+        if (!await askConfirm({
+            title: '还原原始歌手',
+            desc: '从备份表还原原始曲目歌手关联与全部歌手列表。',
+            note: '还原后可再次执行「仅保留专辑艺术家」。',
+            confirmText: '还原',
+        })) return;
 
         state.isBatchOperating = true;
         showToast('正在从备份表还原原始歌手关联...');
