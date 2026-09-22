@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -29,6 +30,8 @@ _RESTART_STATE: dict[str, Any] = {"required": False, "disk_version": ""}
 # 上一次自动重启前记录的 PID：用于判断「平台是否真的把我们重新拉起过」，
 # 避免服务起不来时陷入无限自动重启。
 _AUTO_RESTART_PID = 0
+# 最近一次发出 restart 的时间：用于判断它是否真的把服务停掉了
+_RESTART_ATTEMPT_TS = 0.0
 
 # 允许从面板直接修改的配置项（白名单，避免任意写入）
 CONFIG_WHITELIST = {
@@ -633,49 +636,85 @@ def make_server(port: int | None = None) -> ThreadingHTTPServer:
 
 
 def version_watch_loop(interval: int = 30) -> None:
-    """监视「装好了新版本、但服务还在跑旧代码」的漂移状态，并尝试自愈。
+    """监视「装好了新版本、但服务还在跑旧代码」，并主动自愈。
 
-    场景：飞牛装完新包会自行拉起服务，这可能与升级回调里的重启互相覆盖，
-    结果进程仍加载旧代码 —— 表现为「装完新版本，面板还是旧版本号，
-    必须手动停用再启用」。这里不依赖任何平台时序：
+    场景：飞牛装完新包不一定重启服务，于是进程继续加载旧代码 ——
+    表现为「装完新版本，面板还是旧版本号，必须手动停用再启用」。
 
-      1. 发现漂移 → 标记状态，面板显示「立即重启」入口；
-      2. 宽限期后仍漂移 → 自动退出一次，交给平台重新拉起（真正加载新代码）。
+    判据用**代码内容指纹**而不是版本号：
+    版本号依赖「找到安装清单」，而清单位置不固定（实测 @appcenter/fntools 下没有
+    manifest），读不到就永不触发，现象却和「重启失败」一样，极难排查。
+    指纹直接取自服务自己加载的那些文件，磁盘一变即知。
 
-    防循环：同一进程只自动退出一次，并记下退出前的 PID；
-    若平台没把我们拉起来，下次进来对不上 PID 就不再自动退出，只保留提示。
+    自愈动作优先调 `cmd/main restart`（先停后起，会加载新代码）；
+    找不到脚本时才退化为进程退出，交给平台重新拉起。
+    防循环：同一 PID 只尝试一次，且跳过刚启动 20 秒内的进程。
     """
-    global _AUTO_RESTART_PID
+    global _AUTO_RESTART_PID, _RESTART_ATTEMPT_TS
+
+    def _exit_soon() -> None:
+        """退出当前进程：交给飞牛平台重新拉起，从而加载磁盘上的新代码。"""
+        time.sleep(0.5)
+        os._exit(0)
+
+    baseline = env.code_fingerprint()
     while True:
         time.sleep(interval)
         try:
-            need_restart, disk_version = env.version_drift()
-            if not need_restart:
+            current = env.code_fingerprint()
+
+            # 代码未变：清理状态
+            if not baseline or current == baseline:
                 if _RESTART_STATE["required"]:
                     _RESTART_STATE.update(required=False, disk_version="")
                 _AUTO_RESTART_PID = 0
                 continue
+
+            need_restart, disk_version = env.version_drift()
+            disk_version = disk_version or env.code_version() or "(未知版本)"
             if not _RESTART_STATE["required"]:
                 _RESTART_STATE.update(required=True, disk_version=disk_version)
                 _log.warn(
-                    f"检测到新版本 {disk_version} 已安装，但服务仍运行 {env.APP_VERSION}；"
-                    f"需要重启以加载新代码", tag="version")
+                    f"检测到磁盘代码已更新（{baseline} → {current}），"
+                    f"但本进程仍运行 {env.APP_VERSION}；需要重启以加载新代码",
+                    tag="version")
 
             # 跳过刚启动的进程（避免与平台启动流程抢时序），
-            # 且同一 PID 只尝试一次（服务起不来时不至于无限重启）。
+            # 且同一 PID 只走一轮自愈（服务起不来时不至于无限重启）。
             if time.time() - START_TS < 20:
                 continue
             if _AUTO_RESTART_PID == os.getpid():
+                # 已尝试过一轮：若刚发出 restart，给它时间（生效的话本进程会被停掉）；
+                # 迟迟没停掉我们 → 降级为直接退出，交给平台重新拉起。
+                if _RESTART_ATTEMPT_TS and time.time() - _RESTART_ATTEMPT_TS < 45:
+                    continue
+                _log.warn("restart 未使服务停止，改为本进程退出以待平台重新拉起", tag="version")
+                threading.Thread(target=_exit_soon, daemon=True,
+                                 name="fntools-auto-exit").start()
+                _RESTART_ATTEMPT_TS = 0.0
                 continue
+
             _AUTO_RESTART_PID = os.getpid()
-            _log.warn(f"自动重启以应用新版本 {disk_version}（本进程退出，由平台重新拉起）",
-                      tag="version")
+            script = env.find_restart_script()
+            if script is not None:
+                _log.warn(f"主动重启服务以应用新代码：{script} restart", tag="version")
+                try:
+                    subprocess.Popen(
+                        ["/bin/bash", str(script), "restart"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        env={**os.environ,
+                             "TRIM_APPDEST": str(script.parent.parent),
+                             "TRIM_PKGVAR": str(env.PKG_VAR or env.DATA_ROOT)},
+                    )
+                    _RESTART_ATTEMPT_TS = time.time()
+                    continue
+                except Exception as exc:
+                    _log.error(f"调用 {script} 失败：{exc}", tag="version")
 
-            def _exit_soon() -> None:
-                time.sleep(0.5)
-                os._exit(0)
-
-            threading.Thread(target=_exit_soon, daemon=True, name="fntools-auto-restart").start()
+            _log.warn(f"本进程退出以应用新代码 {disk_version}（由平台重新拉起）", tag="version")
+            threading.Thread(target=_exit_soon, daemon=True,
+                             name="fntools-auto-exit").start()
         except Exception as exc:
             _log.error(f"版本监视异常：{exc}")
 

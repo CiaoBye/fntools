@@ -78,7 +78,7 @@ class TestMusicEnhancerScript(unittest.TestCase):
         self.assertGreater(play_all, -1, "路由闸门之后未见「播放全部」检索")
 
     def test_detail_button_is_icon_only(self):
-        """详情页按钮必须是 icon-only 圆形按钮，不能退回带文字的胶囊按钮。"""
+        """详情页按钮必须是 icon-only 圆形按钮，且尺寸/配色对齐官方图标。"""
         self.assertIn("fn-enh-detail-icon-btn", self.script)
         self.assertNotIn(
             "fn-enh-detail-btn'", self.script,
@@ -90,8 +90,8 @@ class TestMusicEnhancerScript(unittest.TestCase):
         )
         self.assertIsNotNone(icon_rule, "缺少 .fn-enh-detail-icon-btn 样式定义")
         rule = icon_rule.group(1)
-        self.assertRegex(rule, r"width:\s*32px")
-        self.assertRegex(rule, r"height:\s*32px")
+        self.assertRegex(rule, r"width:\s*44px")
+        self.assertRegex(rule, r"height:\s*44px")
         self.assertRegex(rule, r"border-radius:\s*50%")
         self.assertRegex(rule, r"padding:\s*0")
 
@@ -266,90 +266,98 @@ class TestStaticCachePolicy(unittest.TestCase):
 
 
 class TestVersionDriftDetection(unittest.TestCase):
-    """服务端版本漂移检测：磁盘已装新版但进程仍是旧代码。
+    """升级自愈：磁盘代码已换、进程仍跑旧代码时，服务必须能自己发现。
 
-    这是「升级后必须停用再启用」的根因 —— 读不到安装清单，自愈就永远不触发。
-    真实布局下 `@appcenter/fntools/` 里**没有** manifest，清单在 `/var/apps/fntools/`，
-    所以两种情形都要覆盖。
+    判据用**代码内容指纹**而不是版本号 —— 版本号依赖「找到安装清单」，
+    而清单位置不固定（实测 @appcenter/fntools 下没有 manifest），
+    读不到就永不触发，现象却与「重启失败」完全一样。
     """
 
-    @classmethod
-    def setUpClass(cls):
+    def test_fingerprint_detects_code_change(self):
+        """改动被监视的代码文件后，指纹必须变化。"""
+        import importlib
+        import shutil
         import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="fntools-fp-"))
+        try:
+            server_dir = tmp / "server"
+            server_dir.mkdir(parents=True)
+            shutil.copytree(ROOT / "app" / "server" / "core", server_dir / "core")
+            shutil.copytree(ROOT / "app" / "server" / "patches", server_dir / "patches")
+            (server_dir / "server.py").write_text("# original\n", encoding="utf-8")
+
+            script = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(server_dir)!r})\n"
+                "from core import env\n"
+                "print(env.code_fingerprint())\n"
+            )
+            import os
+            import subprocess
+            env_vars = dict(os.environ, TRIM_APPDEST=str(server_dir))
+
+            def fingerprint() -> str:
+                out = subprocess.run([sys.executable, "-c", script],
+                                     capture_output=True, text=True, env=env_vars)
+                return out.stdout.strip()
+
+            before = fingerprint()
+            self.assertTrue(before, "指纹不应为空（至少要能读到被监视文件）")
+
+            # 模拟新版本：改动其中一个被监视文件
+            (server_dir / "core" / "patch.py").write_text(
+                (server_dir / "core" / "patch.py").read_text(encoding="utf-8") + "\n# v2\n",
+                encoding="utf-8")
+            after = fingerprint()
+            self.assertNotEqual(before, after, "代码变了指纹却没变，自愈将无法触发")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_fingerprint_stable_without_change(self):
+        """代码未变时指纹必须稳定，否则会反复误触发重启。"""
+        import os
         import shutil
         import subprocess
-        cls.tmp = Path(tempfile.mkdtemp(prefix="fntools-drift-"))
-        target = cls.tmp / "target"
-        (target / "server").mkdir(parents=True)
-        shutil.copytree(ROOT / "app" / "server" / "core", target / "server" / "core")
-        # 场景 A：manifest 就在应用根（与 server 平级）
-        (target / "manifest").write_text(
-            "appname = fntools\nversion = 9.9.9\n", encoding="utf-8")
+        import tempfile
 
-        import os
-        cls.env_vars = dict(os.environ, TRIM_APPDEST=str(target))
-        cls.target = target
+        tmp = Path(tempfile.mkdtemp(prefix="fntools-fp2-"))
+        try:
+            server_dir = tmp / "server"
+            server_dir.mkdir(parents=True)
+            shutil.copytree(ROOT / "app" / "server" / "core", server_dir / "core")
+            (server_dir / "server.py").write_text("# x\n", encoding="utf-8")
+            script = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(server_dir)!r})\n"
+                "from core import env\n"
+                "print(env.code_fingerprint())\n"
+            )
+            env_vars = dict(os.environ, TRIM_APPDEST=str(server_dir))
+            a = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                               text=True, env=env_vars).stdout.strip()
+            b = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                               text=True, env=env_vars).stdout.strip()
+            self.assertEqual(a, b, "代码未变时指纹必须一致")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
-        script_a = (
-            "import sys\n"
-            f"sys.path.insert(0, {str(target / 'server')!r})\n"
-            "from core import env\n"
-            "print(env.code_version())\n"
-            "print(env.version_drift()[0])\n"
-        )
-        cls.result = subprocess.run(
-            [sys.executable, "-c", script_a], capture_output=True, text=True,
-            env=cls.env_vars)
+    def test_restart_prefers_cmd_main(self):
+        """自愈优先调用 cmd/main restart；环境里应有该脚本可供定位。"""
+        src = (ROOT / "app" / "server" / "core" / "env.py").read_text(encoding="utf-8")
+        self.assertIn("def find_restart_script", src)
+        server_src = (ROOT / "app" / "server" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("find_restart_script", server_src, "自愈未尝试调用 restart 脚本")
+        self.assertIn("restart", server_src)
+        # 必须有降级路径：restart 不生效时退出进程让平台重拉
+        self.assertIn("os._exit(0)", server_src)
 
-        # 场景 B：应用根没有 manifest，只有 /var/apps/<name>/manifest 那一份
-        elsewhere = cls.tmp / "var/apps/fntools"
-        elsewhere.mkdir(parents=True)
-        (elsewhere / "manifest").write_text(
-            "appname = fntools\nversion = 8.8.8\n", encoding="utf-8")
-        (target / "manifest").unlink()
-
-        script_b = (
-            "import sys, pathlib\n"
-            f"sys.path.insert(0, {str(target / 'server')!r})\n"
-            "from core import env\n"
-            f"real = pathlib.Path({str(elsewhere / 'manifest')!r})\n"
-            "orig = env._probe_manifests\n"
-            "def patched():\n"
-            "    out = []\n"
-            "    for p, miss in orig():\n"
-            "        if str(p) == '/var/apps/fntools/manifest':\n"
-            "            p, miss = real, ''\n"
-            "        out.append((p, miss))\n"
-            "    return out\n"
-            "env._probe_manifests = patched\n"
-            "print(env.code_version())\n"
-            "print(env.version_drift()[0])\n"
-        )
-        cls.result_b = subprocess.run(
-            [sys.executable, "-c", script_b], capture_output=True, text=True,
-            env=cls.env_vars)
-
-    @classmethod
-    def tearDownClass(cls):
-        import shutil
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def test_reads_version_from_other_install_location(self):
-        """应用根没有 manifest 时，仍要从 /var/apps/<name>/manifest 读到版本。
-
-        这正是真实机器的布局：读不到 → 自愈不触发 → 升级后版本号不更新。
-        """
-        lines = self.result_b.stdout.strip().splitlines()
-        self.assertEqual(len(lines), 2, self.result_b.stderr[-400:])
-        self.assertEqual(lines[0], "8.8.8", "未能从 /var/apps 位置读到 manifest 版本")
-        self.assertEqual(lines[1], "True", "应判定为需要重启")
-
-    def test_reads_version_from_install_root(self):
-        """TRIM_APPDEST 指向应用根时也要能找到 manifest（层级不能写死）。"""
-        lines = self.result.stdout.strip().splitlines()
-        self.assertEqual(len(lines), 2, self.result.stderr[-400:])
-        self.assertEqual(lines[0], "9.9.9", "未能从安装根目录读到 manifest 版本")
-        self.assertEqual(lines[1], "True", "应判定为需要重启")
+    def test_watch_covers_core_files(self):
+        """被监视的文件必须包含补丁与本文件，否则改了它们不会触发自愈。"""
+        src = (ROOT / "app" / "server" / "core" / "env.py").read_text(encoding="utf-8")
+        for name in ("server.py", "core/env.py", "patches/music_artist_enhancer.py"):
+            with self.subTest(file=name):
+                self.assertIn(name, src, f"{name} 未被纳入代码指纹")
 
 
 if __name__ == "__main__":

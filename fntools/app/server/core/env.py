@@ -7,11 +7,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.3.23"
+APP_VERSION = "0.3.24"
 SERVER_PORT_DEFAULT = 18080
 
 
@@ -147,6 +148,68 @@ def version_drift() -> tuple[bool, str]:
     if not found or found == APP_VERSION:
         return False, found
     return True, found
+
+
+#: 参与「代码是否已更新」判定的文件（相对 server 目录）
+CODE_WATCH_FILES = (
+    "server.py",
+    "core/env.py",
+    "core/patch.py",
+    "patches/music_artist_enhancer.py",
+    "patches/poster_search_all_langs.py",
+    "patches/emby_poster_sync.py",
+    "patches/hide_no_avatar_actors.py",
+)
+
+
+def code_fingerprint() -> str:
+    """当前**磁盘上**代码内容的指纹。
+
+    为什么不只用版本号：真实安装布局里清单（manifest）的位置不固定 ——
+    实测 `@appcenter/fntools/` 下没有 manifest，基于它的版本比对可能读到空值，
+    自愈就永远不触发，而现象与「重启失败」一模一样，极难分辨。
+
+    直接对**服务自己正在加载的那些文件**做内容指纹则没有这个歧义：
+    进程启动时记一次，之后指纹变了，就说明磁盘代码已被新版本替换，
+    而本进程加载的仍是旧代码 —— 该重启了。
+    """
+    here = Path(__file__).resolve()
+    server_dir = here.parent.parent          # .../server
+    digest = hashlib.sha256()
+    found_any = False
+    for rel in CODE_WATCH_FILES:
+        path = server_dir / rel
+        try:
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            digest.update(f"{rel}:{stat.st_size}:{int(stat.st_mtime)}".encode())
+            digest.update(path.read_bytes())
+            found_any = True
+        except OSError:
+            continue
+    return digest.hexdigest()[:16] if found_any else ""
+
+
+def find_restart_script() -> Path | None:
+    """定位生命周期脚本 cmd/main —— 用它主动重启，比让进程直接退出更可靠。"""
+    here = Path(__file__).resolve()
+    app_root = here.parent.parent.parent     # .../fntools
+    candidates = [
+        Path("/var/apps") / APP_NAME / "cmd" / "main",
+        app_root / "cmd" / "main",
+        APP_DEST.parent / "cmd" / "main",
+        APP_DEST / "cmd" / "main",
+    ]
+    if PKG_VAR:
+        candidates.append(PKG_VAR.parent / "cmd" / "main")
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
 
 
 def version_check_detail() -> dict:

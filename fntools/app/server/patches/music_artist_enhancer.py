@@ -210,9 +210,17 @@ def search_qq_artists(keyword: str, limit: int = 8) -> list[dict]:
 
 
 def _normalize_artist_name(name: str) -> str:
-    """归一化歌手名用于对比：去空白、去括号补充、统一大小写。"""
+    """归一化歌手名用于去重与匹配。
+
+    实测各平台对同一位歌手的写法差异很大：
+      「周杰伦」「周杰伦.」「周杰伦♚」「周杰伦jay」「G.E.M. 邓紫棋」
+    只去空白与括号远远不够 —— 这些会各占一条结果，用户看到的就是满屏重复卡片。
+    这里统一为：去括号补充 → 删掉非字母数字汉字字符（含装饰符号）→ 转小写。
+    """
     text = re.sub(r"[（(【\[].*?[)）】\]]", "", (name or "").strip())
-    return re.sub(r"\s+", "", text).lower()
+    # 保留中日韩汉字、拉丁字母、数字与下划线；其余（空格、点号、♚ 等）一律去掉
+    text = re.sub(r"[^\w\u4e00-\u9fff]", "", text, flags=re.UNICODE)
+    return text.lower()
 
 
 def _relevance(item: dict, keyword: str) -> tuple:
@@ -272,7 +280,8 @@ def _filter_derived(items: list[dict], keyword: str, min_core: int = 1) -> list[
     return core + derived     # 派生项挪到尾部，既清爽又不丢数据
 
 
-def search_all_sources(keyword: str, platform: str = "all", limit: int = 12) -> list[dict]:
+def search_all_sources(keyword: str, platform: str = "all", limit: int = 12,
+                       max_results: int = 0) -> list[dict]:
     """聚合多平台搜图结果。
 
     做三件此前缺失的事：
@@ -320,7 +329,15 @@ def search_all_sources(keyword: str, platform: str = "all", limit: int = 12) -> 
     # 顺序很重要：先排序、再剪派生账号。
     # 反过来会被排序把派生项拉回前排 —— 「周杰伦战队」的前缀匹配得分比「张悬」高。
     ordered = sorted(ordered, key=lambda it: _relevance(it, kw))
-    return _filter_derived(ordered, kw)
+    ordered = _filter_derived(ordered, kw)
+
+    # 精选数量：聚合多平台时结果会膨胀（实测「周杰伦」27 条、「Camel」34 条），
+    # 用户真正需要的只是几张高质量候选。超出的部分截断，但不删除数据来源
+    # —— 只影响展示，避免调用方拿到一屏无用的周边账号。
+    # 仅当跨平台聚合时才截断；指定单平台时保留该平台的全部结果（用户主动筛选了来源）。
+    if max_results and platform == "all" and len(ordered) > max_results:
+        ordered = ordered[:max_results]
+    return ordered
 
 
 def download_image(image_url: str, max_size_mb: int = 15) -> tuple[bytes, str]:
@@ -1198,6 +1215,23 @@ class MusicArtistEnhancer(Patch):
                     add("数据库表结构完整", not missing,
                         f"缺失：{missing}" if missing else f"含 {len(tables)} 张表，关键表齐备",
                         "虚拟飞牛若版本不同，表名可能变化；请提供上面列出的实际表名")
+
+                    # 完整表清单与关键表字段：用于判断「歌词存哪张表」，
+                    # 是设计增量同步（歌词/内嵌元数据）的前置信息。
+                    report["fingerprint"]["all_tables"] = sorted(tables)
+                    report["fingerprint"]["table_columns"] = {}
+                    for tname in sorted(tables):
+                        if any(k in tname.lower() for k in
+                               ("lyric", "track", "album", "artist", "audio", "tag", "meta")):
+                            try:
+                                cols = sorted(r[1] for r in
+                                              conn.execute(f"PRAGMA table_info({tname})"))
+                                report["fingerprint"]["table_columns"][tname] = cols
+                            except Exception:
+                                continue
+                    add("已列出全部表与关键字段", None,
+                        f"表：{', '.join(sorted(tables))}",
+                        "其中歌词相关表见 fingerprint.table_columns")
                     for table, col in (("artist", "cover_guid"), ("artist", "name")):
                         if table in tables:
                             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -1372,7 +1406,10 @@ class MusicArtistEnhancer(Patch):
             platform = str(body.get("platform") or "all").strip()
             if not kw:
                 return 400, {"error": "缺少歌手关键词"}
-            results = search_all_sources(kw, platform=platform, limit=12)
+            # 聚合多平台时精选 8 条：实测「周杰伦」聚合出 27 条、「Camel」34 条，
+            # 一屏塞满周边账号反而找不到正主。指定单平台时不截断（用户已主动筛选来源）。
+            results = search_all_sources(kw, platform=platform, limit=12,
+                                         max_results=8 if platform == "all" else 0)
             return 200, {
                 "ok": True,
                 "keyword": kw,

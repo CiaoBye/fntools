@@ -100,7 +100,7 @@ function check(name, ok, detail = '') {
     check('未溢出按钮行', songs.withinRow);
     check('纯图标无文字', songs.iconOnly);
     check('带悬停提示', songs.title === '更换歌手封面', String(songs.title));
-    check('尺寸 32×32', songs.size[0] === 32 && songs.size[1] === 32, songs.size.join('×'));
+    check('尺寸对齐官方 44×44', songs.size[0] === 44 && songs.size[1] === 44, songs.size.join('×'));
   }
 
   // ---- 专辑 tab ----

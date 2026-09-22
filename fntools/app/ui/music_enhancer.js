@@ -62,27 +62,33 @@
         }
 
         /* 详情页圆形 icon-only 按钮（对齐官方 排序/筛选 图标样式） */
+        /* 详情页圆形 icon 按钮：尺寸与配色严格对齐官方（实测值）
+           官方排序/筛选按钮：44×44、透明底、16×16 图标、悬停才出现淡底色。
+           此前做成 32×32 + 常驻灰色圆底，比官方图标更显眼，视觉上突兀。 */
         .fn-enh-detail-icon-btn {
-            width: 32px !important;
-            height: 32px !important;
-            min-width: 32px !important;
+            width: 44px !important;
+            height: 44px !important;
+            min-width: 44px !important;
             padding: 0 !important;
             display: inline-flex !important;
             align-items: center !important;
             justify-content: center !important;
             border-radius: 50% !important;
             border: none !important;
-            background: rgba(255, 255, 255, 0.08) !important;
-            color: rgba(255, 255, 255, 0.65) !important;
+            background: transparent !important;
+            color: rgba(255, 255, 255, 0.75) !important;
             cursor: pointer !important;
-            transition: all 0.15s ease !important;
+            transition: background 0.15s ease, color 0.15s ease !important;
             vertical-align: middle !important;
             user-select: none !important;
             flex-shrink: 0 !important;
         }
         .fn-enh-detail-icon-btn:hover {
-            background: rgba(255, 255, 255, 0.15) !important;
+            background: rgba(255, 255, 255, 0.08) !important;
             color: #ffffff !important;
+        }
+        .fn-enh-detail-icon-btn:active {
+            background: rgba(255, 255, 255, 0.14) !important;
         }
 
         /* 注入弹窗基础操作按钮 */
@@ -1346,7 +1352,7 @@
                     btn.setAttribute('title', '更换歌手封面');
                     btn.setAttribute('aria-label', '更换歌手封面');
                     btn.innerHTML = `
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
                             <circle cx="12" cy="13" r="4"/>
                         </svg>

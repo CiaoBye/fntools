@@ -324,10 +324,19 @@ class TestMusicArtistEnhancer(unittest.TestCase):
 
     def test_derived_account_detection(self):
         """派生账号识别：后缀型干扰项要被认出，正常名字不能被误伤。"""
-        from patches.music_artist_enhancer import _is_derived_account
-        for name in ["周杰伦战队", "周杰伦个人主播", "周杰伦微博台", "周杰伦."]:
+        from patches.music_artist_enhancer import _is_derived_account, _normalize_artist_name
+        # 中文运营词后缀 → 派生账号
+        for name in ["周杰伦战队", "周杰伦个人主播", "周杰伦微博台"]:
             with self.subTest(name=name):
                 self.assertTrue(_is_derived_account(name, "周杰伦"))
+        # 纯装饰符号后缀（如「周杰伦.」）在归一化后与关键词同名，
+        # 由同名去重处理即可，不需要（也不应该）再判定为派生账号。
+        for name in ["周杰伦.", "周杰伦♚"]:
+            with self.subTest(name=name):
+                self.assertFalse(_is_derived_account(name, "周杰伦"))
+                self.assertEqual(_normalize_artist_name(name),
+                                 _normalize_artist_name("周杰伦"),
+                                 "装饰符号应被归一化去掉，以便同名去重合并")
         for name, kw in [("周杰伦", "周杰伦"), ("安溥 anpu", "安溥"),
                          ("6501乐队", "6501"), ("张悬", "安溥")]:
             with self.subTest(name=name):
