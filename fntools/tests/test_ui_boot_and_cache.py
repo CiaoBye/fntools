@@ -78,7 +78,13 @@ class TestMusicEnhancerScript(unittest.TestCase):
         self.assertGreater(play_all, -1, "路由闸门之后未见「播放全部」检索")
 
     def test_detail_button_is_icon_only(self):
-        """详情页按钮必须是 icon-only 圆形按钮，且尺寸/配色对齐官方图标。"""
+        """详情页按钮必须是 icon-only 圆形按钮，且尺寸/底色/配色对齐官方图标。
+
+        官方值取自真实页面 computed style（Playwright 实测）：
+        44×44、border-radius 44px、background rgba(255,255,255,.08) 常驻圆底、
+        color #fff。此前做成「透明底 + 75% 白、悬停才出底色」，
+        与并排的官方排序/筛选按钮相比明显"飘"在外面，用户反馈为"不融合"。
+        """
         self.assertIn("fn-enh-detail-icon-btn", self.script)
         self.assertNotIn(
             "fn-enh-detail-btn'", self.script,
@@ -92,8 +98,11 @@ class TestMusicEnhancerScript(unittest.TestCase):
         rule = icon_rule.group(1)
         self.assertRegex(rule, r"width:\s*44px")
         self.assertRegex(rule, r"height:\s*44px")
-        self.assertRegex(rule, r"border-radius:\s*50%")
+        self.assertRegex(rule, r"border-radius:\s*44px")
         self.assertRegex(rule, r"padding:\s*0")
+        self.assertRegex(rule, r"background:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)",
+                         "缺少与官方一致的常驻圆底")
+        self.assertRegex(rule, r"color:\s*#ffffff", "图标颜色未对齐官方的纯白")
 
     def test_detail_button_has_no_visible_text_label(self):
         """按钮不应再渲染「更换歌手封面」文字，只保留 tooltip / aria-label。"""
@@ -207,10 +216,18 @@ class TestPanelBootGuard(unittest.TestCase):
                 self.assertIn(path, server_src)
 
     def test_env_moved_out_of_main_nav(self):
-        """运行环境是排障信息，不应与日常功能平级占用主导航。"""
+        """运行环境是排障信息，不该出现在面板里 —— 明细交给 `fntools doctor`。
+
+        演进：0.3.25 把它从主导航降级为首页折叠区；0.3.27 按用户反馈彻底移除，
+        面板只取 `/api/env` 的版本号渲染左上角徽标，且不再显示运行身份（root）。
+        """
         self.assertNotIn('data-tab="env"', self.html, "导航里仍有「环境」入口")
         self.assertNotIn('id="tab-env"', self.html, "独立环境页仍存在")
-        self.assertIn("env-fold", self.html, "环境信息未降级为折叠区")
+        self.assertNotIn("env-fold", self.html, "环境折叠区仍占用首页版面")
+        self.assertNotIn("env-view", self.html, "环境明细容器仍存在")
+        self.assertIn("$('#ver').textContent = 'v' + env.app_version;", self.html,
+                      "左上角未渲染版本号")
+        self.assertNotIn("· root", self.html, "版本徽标仍附带运行身份")
 
     def test_patch_card_has_semantic_state_bar(self):
         """卡片状态用语义色条表达，比单个小圆点更易整列扫读。"""

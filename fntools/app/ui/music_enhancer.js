@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         飞牛音乐 Web 端歌手封面增强与管理中心
 // @namespace    https://github.com/CiaoBye/fntools
-// @version      1.3.0
+// @version      1.3.5
 // @description  直接在飞牛音乐 Web 页面查看与管理歌手封面，支持专辑艺术家净化、多源搜图、本地同步与全端秒级点亮
 // @author       CiaoBye
 // ==/UserScript==
@@ -12,7 +12,7 @@
     if (window.__fnMusicEnhancerInjected) return;
     window.__fnMusicEnhancerInjected = true;
 
-    console.log('[FnTools] 飞牛音乐歌手封面增强与管理中心脚本已激活 (v1.3.0)');
+    console.log('[FnTools] 飞牛音乐歌手封面增强与管理中心脚本已激活 (v1.3.5)');
 
     const FNTOOLS_PORT = 18080;
     const API_BASE = `${location.protocol}//${location.hostname}:${FNTOOLS_PORT}/api/patch-custom/music-artist-enhancer`;
@@ -180,9 +180,12 @@
         }
         .fn-enh-confirm-btn.primary.danger:hover { background: #b91c1c !important; }
 
-        /* 详情页圆形 icon 按钮：尺寸与配色严格对齐官方（实测值）
-           官方排序/筛选按钮：44×44、透明底、16×16 图标、悬停才出现淡底色。
-           此前做成 32×32 + 常驻灰色圆底，比官方图标更显眼，视觉上突兀。 */
+        /* 详情页圆形 icon 按钮：尺寸、底色、配色严格对齐官方（实测值）
+           官方排序/筛选按钮的真实取值（Playwright 读取 computed style）：
+             button.semi-button-tertiary  44×44、border-radius 44px、
+             background rgba(255,255,255,.08) 常驻圆底、color #fff 纯白、图标 16×16。
+           此前做成「透明底 + 75% 白、悬停才出底色」，与并排的官方按钮相比
+           明显"飘"在外面、不像同一组控件 —— 这正是用户反馈的"不融合"。 */
         .fn-enh-detail-icon-btn {
             width: 44px !important;
             height: 44px !important;
@@ -191,22 +194,27 @@
             display: inline-flex !important;
             align-items: center !important;
             justify-content: center !important;
-            border-radius: 50% !important;
+            border-radius: 44px !important;
             border: none !important;
-            background: transparent !important;
-            color: rgba(255, 255, 255, 0.75) !important;
+            background: rgba(255, 255, 255, 0.08) !important;
+            color: #ffffff !important;
             cursor: pointer !important;
             transition: background 0.15s ease, color 0.15s ease !important;
             vertical-align: middle !important;
             user-select: none !important;
             flex-shrink: 0 !important;
         }
+        .fn-enh-detail-icon-btn svg {
+            width: 16px !important;
+            height: 16px !important;
+            flex-shrink: 0 !important;
+        }
         .fn-enh-detail-icon-btn:hover {
-            background: rgba(255, 255, 255, 0.08) !important;
+            background: rgba(255, 255, 255, 0.14) !important;
             color: #ffffff !important;
         }
         .fn-enh-detail-icon-btn:active {
-            background: rgba(255, 255, 255, 0.14) !important;
+            background: rgba(255, 255, 255, 0.2) !important;
         }
 
         /* 注入弹窗基础操作按钮 */
@@ -226,6 +234,9 @@
             transition: all 0.18s ease !important;
             user-select: none !important;
             vertical-align: middle !important;
+            /* 不被 flex 容器压缩、文字不换行 —— 按钮被压窄时中文会逐字竖排 */
+            flex-shrink: 0 !important;
+            white-space: nowrap !important;
         }
         .fn-enh-btn:hover {
             background: rgba(99, 102, 241, 0.25) !important;
@@ -545,28 +556,78 @@
             flex-shrink: 0 !important;
         }
 
-        /* 搜图与换图区 */
+        /* 搜图与写回区：拆成两行 —— 控件一行、同步开关一行。
+           旧版把下拉、搜索框、按钮、勾选项全塞进同一个 flex-wrap 行，
+           而搜索框容器是 width:100%，flex 收缩时把按钮压到只剩几像素宽，
+           「搜图」两个字被挤成竖排（实测现象）。 */
         .fn-mm-search-toolbar {
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: stretch !important;
+            gap: 10px !important;
+        }
+        .fn-mm-search-row {
             display: flex !important;
             align-items: center !important;
             gap: 10px !important;
             flex-wrap: wrap !important;
+            min-width: 0 !important;
         }
         .fn-mm-platform-select {
+            flex: 0 0 auto !important;
+            height: 36px !important;
             background: #0d0c14 !important;
             border: 1px solid rgba(255, 255, 255, 0.12) !important;
             color: #f8fafc !important;
-            padding: 8px 12px !important;
+            padding: 0 10px !important;
             border-radius: 8px !important;
             font-size: 13px !important;
             outline: none !important;
             cursor: pointer !important;
         }
-        .fn-mm-search-bar {
-            display: flex !important;
-            flex: 1 !important;
-            gap: 8px !important;
-            min-width: 240px !important;
+        /* 搜索行内：输入框自适应伸缩（min-width 允许收缩），按钮固定不压缩 ——
+           这是「搜图」不再竖排的关键。作用域限定在 .fn-mm-search-row，
+           左侧歌手搜索框仍走 .fn-mm-input-wrap 的 width:100%。 */
+        .fn-mm-search-row .fn-mm-input-wrap {
+            flex: 1 1 200px !important;
+            width: auto !important;
+            min-width: 0 !important;
+        }
+        .fn-mm-search-row .fn-mm-search-input {
+            height: 36px !important;
+            min-width: 0 !important;
+            padding: 0 12px 0 30px !important;
+        }
+        .fn-mm-search-btn {
+            flex: 0 0 auto !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            gap: 6px !important;
+            height: 36px !important;
+            padding: 0 18px !important;
+            border: 1px solid #6366f1 !important;
+            border-radius: 8px !important;
+            background: #6366f1 !important;
+            color: #ffffff !important;
+            font-size: 13px !important;
+            font-weight: 600 !important;
+            letter-spacing: 0.02em !important;
+            white-space: nowrap !important;
+            cursor: pointer !important;
+            transition: background 0.18s ease, box-shadow 0.18s ease !important;
+        }
+        .fn-mm-search-btn svg { flex-shrink: 0 !important; }
+        .fn-mm-search-btn:hover {
+            background: #4f46e5 !important;
+            border-color: #4f46e5 !important;
+            box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35) !important;
+        }
+        .fn-mm-search-btn:active { background: #4338ca !important; }
+        .fn-mm-search-btn[disabled] {
+            opacity: 0.6 !important;
+            cursor: default !important;
+            box-shadow: none !important;
         }
         .fn-mm-sync-check {
             display: flex !important;
@@ -1073,13 +1134,13 @@
 
             <!-- 在线多源搜图与写回配置 -->
             <div class="fn-mm-search-toolbar">
-                <select id="fn-mm-platform" class="fn-mm-platform-select">
-                    <option value="all">全平台 (网易/QQ/酷狗)</option>
-                    <option value="netease">网易云音乐</option>
-                    <option value="qq">QQ 音乐</option>
-                    <option value="kugou">酷狗音乐</option>
-                </select>
-                <div class="fn-mm-search-bar">
+                <div class="fn-mm-search-row">
+                    <select id="fn-mm-platform" class="fn-mm-platform-select">
+                        <option value="all">全平台 (网易/QQ/酷狗)</option>
+                        <option value="netease">网易云音乐</option>
+                        <option value="qq">QQ 音乐</option>
+                        <option value="kugou">酷狗音乐</option>
+                    </select>
                     <div class="fn-mm-input-wrap">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="fn-mm-search-icon">
                             <circle cx="11" cy="11" r="8"></circle>
@@ -1087,7 +1148,7 @@
                         </svg>
                         <input id="fn-mm-online-input" class="fn-mm-search-input" value="${artist.name}" placeholder="输入歌手名搜图..." />
                     </div>
-                    <button id="fn-mm-do-search-btn" class="fn-enh-btn fn-enh-btn-primary" style="margin-left:0;display:inline-flex;align-items:center;gap:6px;">
+                    <button id="fn-mm-do-search-btn" class="fn-mm-search-btn" type="button" title="搜索该歌手的高清封面">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="11" cy="11" r="8"></circle>
                             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -1104,7 +1165,7 @@
             <!-- 搜索结果卡片区 -->
             <div id="fn-mm-results" class="fn-mm-results-grid">
                 <div style="grid-column:1/-1;text-align:center;padding:60px 0;color:#64748b;font-size:13px;">
-                    点击上方【搜图】快速检索网易云、QQ 音乐、酷狗高清歌手封面
+                    点击右侧【搜图】，快速检索网易云、QQ 音乐、酷狗的高清歌手封面
                 </div>
             </div>
         `;
@@ -1136,7 +1197,7 @@
         try {
             const resp = await fetch(`${API_BASE}/search-online?keyword=${encodeURIComponent(kw)}&platform=${platform}`);
             const data = await resp.json();
-            if (!resp.ok || !data.ok) throw new Error(data.error || '搜图失败');
+            if (!resp.ok || !data.ok) throw new Error(data.data?.error || data.error || '搜图失败');
 
             const results = data.results || [];
             if (results.length === 0) {
@@ -1214,7 +1275,7 @@
         try {
             const resp = await fetch(`${API_BASE}/scan-import-local`, { method: 'POST' });
             const data = await resp.json();
-            if (!resp.ok || !data.ok) throw new Error(data.error || '导入失败');
+            if (!resp.ok || !data.ok) throw new Error(data.data?.error || data.error || '导入失败');
             showToast(`已成功导入【${artist.name}】本地封面！`);
             await loadArtistsAndStats(artist.name);
         } catch (e) {
@@ -1244,7 +1305,7 @@
                 body: JSON.stringify({ force: !!force }),
             });
             const data = await resp.json();
-            if (!resp.ok || !data.ok) throw new Error(data.error || '批量导入失败');
+            if (!resp.ok || !data.ok) throw new Error(data.data?.error || data.error || '批量导入失败');
 
             const count = data.data?.imported_count || 0;
             const upToDate = data.data?.up_to_date_count || 0;
@@ -1281,7 +1342,7 @@
         try {
             const resp = await fetch(`${API_BASE}/align-album-artists`, { method: 'POST' });
             const data = await resp.json();
-            if (!resp.ok || !data.ok) throw new Error(data.error || '对齐失败');
+            if (!resp.ok || !data.ok) throw new Error(data.data?.error || data.error || '对齐失败');
 
             const alignedTracks = data.data?.aligned_tracks_count || 0;
             const removed = data.data?.removed_artists_count || 0;
@@ -1311,7 +1372,11 @@
         try {
             const resp = await fetch(`${API_BASE}/revert-album-artists`, { method: 'POST' });
             const data = await resp.json();
-            if (!resp.ok || !data.ok) throw new Error(data.error || '还原失败');
+            // 后端把业务结果放在 data.data.ok（外层 ok 恒为 true）——只判 data.ok 会把
+            // 「没有备份表可还原」当成成功并提示「已成功还原」。
+            if (!resp.ok || !data.ok || data.data?.ok === false) {
+                throw new Error(data.data?.error || data.error || '还原失败');
+            }
 
             showToast('已成功还原原始曲目歌手关联与全部歌手列表！');
             await loadArtistsAndStats();
@@ -1408,6 +1473,106 @@
         const isArtistDetail = (onArtistsPath && (new URLSearchParams(location.search).has('artistId') ||
             detailStats || hasPlayAll)) || (detailStats && hasPlayAll);
 
+        /* 逐帧落点守护 —— 解决「点击切 tab 时按钮会短暂出现在播放全部上方」。
+
+           为什么单靠 MutationObserver 不够：它只能看到「节点被移除」这一类变化，
+           而官方 React 重建 DOM 时也可能把我们的按钮搬到别处（甚至直接搬进
+           歌手名/统计那个纵向容器里）。这类搬动不产生我们关心的 removedNodes，
+           于是没有任何回调被触发；等全局观察器 250ms 后纠正时，肉眼已经看到了。
+
+           这里在详情页期间用 rAF 每帧核对一次落点，不合法就立刻搬回：
+           错位最多存在一帧（<16ms），视觉上不可见。
+           只做「父节点比较 + 必要时 appendChild」，不重算按钮行，开销可忽略；
+           离开详情页立即停表，不做无谓轮询。 */
+        const ensureFrameGuard = () => {
+            if (mountWebButtons._frameGuard) return;
+            const tick = () => {
+                mountWebButtons._frameGuard = requestAnimationFrame(tick);
+                const target = mountWebButtons._btn;
+                const row = mountWebButtons._row;
+                if (!target || !row) return;
+                // 行被卸载（切页）时不做任何事，交给全局观察器重新解析
+                if (!row.isConnected) return;
+                // ① 位置稳定监测：**所在行在移动时让按钮隐形**，稳定后再显形。
+                //    这是「先出现在上面、再滑下来」的正解 —— 官方详情页分阶段渲染，
+                //    按钮行会从偏上的位置滑到最终位置；按钮始终在行里（所以下面的落点
+                //    判据不会触发、控制台也没有告警），但那一行在动。
+                //    只监测行本身，比逐帧比对按钮坐标更早发现移动、也更省。
+                const rr = row.getBoundingClientRect();
+                const posKey = `${Math.round(rr.x)},${Math.round(rr.y)}`;
+                if (posKey !== mountWebButtons._rowPos) {
+                    mountWebButtons._rowPos = posKey;
+                    mountWebButtons._rowStable = 0;
+                    target.style.visibility = 'hidden';      // 行一动就藏起来
+                } else if (target.style.visibility === 'hidden') {
+                    if ((mountWebButtons._rowStable = (mountWebButtons._rowStable || 0) + 1) >= 2) {
+                        target.style.visibility = '';        // 连续两帧没动才显形
+                        mountWebButtons._rowStable = 0;
+                    }
+                }
+
+                // ② 落点纠正：只在真的离开这一行时才搬
+                if (target.parentElement !== row) {
+                    // 判据只到「是否还在这一行里」为止，**不要求它是最后一个子元素**。
+                    // 官方会往按钮行里追加它自己的控件，那时按钮位置本来就是对的；
+                    // 把「不在末尾」也算成错位、强行 appendChild 拖到末尾，反而会打乱
+                    // 官方顺序并造成肉眼可见的跳动 —— 实测告警里 movedTo 与 expected
+                    // 是同一个容器，正是这个误判。
+                    if (!mountWebButtons._warnedMisplace) {
+                        mountWebButtons._warnedMisplace = true;
+                        console.warn('[FnTools] 换封面按钮离开了按钮行，已自动搬回。'
+                            + '若你愿意反馈，请把这条信息发给开发者：', {
+                                movedTo: target.parentElement
+                                    ? `${target.parentElement.tagName}.${String(target.parentElement.className).slice(0, 60)}`
+                                    : '(已脱离文档)',
+                                expected: `${row.tagName}.${String(row.className).slice(0, 60)}`,
+                                rowChildren: Array.from(row.children)
+                                    .map(c => `${c.tagName}.${String(c.className).slice(0, 26)}`),
+                                pathname: location.pathname,
+                            });
+                    }
+                    row.appendChild(target);
+                    settleThenReveal(target);
+                }
+            };
+            mountWebButtons._frameGuard = requestAnimationFrame(tick);
+        };
+        const stopFrameGuard = () => {
+            if (mountWebButtons._frameGuard) cancelAnimationFrame(mountWebButtons._frameGuard);
+            mountWebButtons._frameGuard = 0;
+            mountWebButtons._row = null;
+            mountWebButtons._btn = null;
+            mountWebButtons._rowPos = '';
+            mountWebButtons._rowStable = 0;
+        };
+
+        /* 让按钮「无声地」出现在新位置：先隐形，等它所在位置连续两帧不变再显形。
+           为什么每次搬动都要做：官方详情页分阶段渲染 —— 先出一版布局（按钮行偏上），
+           随后歌手信息与封面撑开，按钮行才落到最终位置。按钮始终在正确的行里
+           （所以守护器不会告警），但**那一行在动**，用户就会看到按钮「先在上面、再滑下来」。
+           只在「创建按钮」时隐藏是不够的：切页/切 tab 时按钮是被搬过去的、节点复用，
+           根本走不到创建分支，移动依然可见。
+           隐藏期间按钮照样跟着布局走，只是看不见；最多等 10 帧，位置稳定两帧即显形。 */
+        const settleThenReveal = (btn) => {
+            btn.style.visibility = 'hidden';
+            let prevKey = '';
+            let stable = 0;
+            const step = (n) => {
+                if (!btn.isConnected) return;          // 已被移除，无需再管
+                if (n > 10) { btn.style.visibility = ''; return; }
+                const r = btn.getBoundingClientRect();
+                const key = `${Math.round(r.x)},${Math.round(r.y)}`;
+                if (key === prevKey) {
+                    if (++stable >= 2) { btn.style.visibility = ''; return; }
+                } else {
+                    prevKey = key;
+                    stable = 0;
+                }
+                requestAnimationFrame(() => step(n + 1));
+            };
+            requestAnimationFrame(() => step(0));
+        };
+
         if (isArtistDetail) {
             // 官方详情页结构（取自前端 bundle，两个 tab 布局不同）：
             //   <div className="min-w-0 flex-1">
@@ -1430,100 +1595,104 @@
             const inNoise = (el) => !!(el.closest('aside') || el.closest('nav') ||
                 el.closest('#fn-music-manage-modal') || el.closest('#fn-enh-action-btn'));
 
-            // 唯一的「播放全部」主按钮
-            const findPlayAllButton = () => {
-                for (const el of document.querySelectorAll('button')) {
-                    if (inNoise(el)) continue;
-                    if ((el.textContent || '').trim() === '播放全部') return el;
-                }
-                return null;
+            // 官方「图标动作按钮」的判据：纯图标、无可见文字、44×44 圆形。
+            // 尺寸过滤是关键 —— 官方前端里带 svg 的 span/div 到处都是，
+            // 不卡尺寸就会把外层包装容器也当成按钮，进而把「按钮行」定位到包装层，
+            // 结果按钮被追加到包装层末尾而不是与官方图标同行。
+            const isOfficialIconBtn = (el) => {
+                if (!el || el.id === 'fn-enh-action-btn') return false;
+                if (inNoise(el)) return false;
+                if ((el.textContent || '').trim()) return false;      // 「播放全部」这类带文字的跳过
+                if (!el.querySelector || !el.querySelector('svg')) return false;
+                const r = el.getBoundingClientRect();
+                return r.width >= 32 && r.width <= 56 && Math.abs(r.width - r.height) <= 8;
             };
 
-            // 按钮行 = 包含「播放全部」的**最小 flex 行**（歌曲 tab，实测唯一且稳定）。
-            // 专辑 tab 没有「播放全部」，改用「详情页头部那一行」：详情页的统计文本
-            // （"N 首歌 · M 张专辑"）与按钮行**左边界对齐**，而侧边栏里那 20+ 个同名
-            // 文本的左边界明显更靠左 —— 用坐标比对即可把两侧区分开。
-            // 绝不回退到「最近的 flex 祖先」：页面渲染中会一路退到 MAIN.flex，
-            // 把按钮挂到页面右上角（实测踩过）。宁可这一轮不挂载。
-            const resolveActionRow = () => {
-                const playAll = findPlayAllButton();
-                const classOf = (node) => {
-                    const cls = node && node.className;
-                    return typeof cls === 'string' ? cls : '';
-                };
-                const rowOf = (el) => {
-                    let node = el && el.parentElement;
-                    for (let i = 0; i < 6 && node && node !== document.body; i++) {
-                        if (classOf(node).includes('flex')) return node;
-                        node = node.parentElement;
-                    }
-                    return null;
-                };
+            // 按钮行必须是**横向** flex 容器。
+            // 只判 display 含 'flex' 不够：歌手名 + 「N 首歌 · M 张专辑」那一段是
+            // flex-col，同样满足 display: flex。一旦被误选，按钮会被追加到它的末尾 ——
+            // 表现为按钮短暂出现在「播放全部」上方（用户反馈的现象），
+            // 等全局观察器下一轮校正才归位。
+            const isHorizontalFlexRow = (el) => {
+                const cs = window.getComputedStyle(el);
+                return cs.display.includes('flex') && !cs.flexDirection.startsWith('column');
+            };
 
-                if (playAll) return rowOf(playAll);
+            // 先按「无文字 + 含 svg」粗筛（便宜），再做尺寸判定（会触发重排）。
+            const iconBtnCandidates = (root) => Array.from(root.querySelectorAll('span, button, div'))
+                .filter(el => el.id !== 'fn-enh-action-btn' && !inNoise(el) &&
+                    !(el.textContent || '').trim() && el.querySelector && el.querySelector('svg'));
 
-                // 专辑 tab 等场景：靠统计文本找到详情页头部，再在其中取一行按钮
-                const statsLeaf = Array.from(document.querySelectorAll('div, span, p'))
+            // 详情页头部容器 = 同时含「N 首歌 · M 张专辑」统计文本与「官方图标按钮」的**最小**容器。
+            // 锚点用统计文本，但必须排除侧边栏 —— 侧边栏每位歌手都带这段文字
+            // （实测 24 处），否则作用域会被指到歌手列表里。
+            //
+            // 注意：**不要要求存在 h1/h2/h3**。实测官方前端的歌手名并不是标题元素，
+            // 页面上一个标题都没有；旧实现把标题当必要条件，函数一直返回 null，
+            // 只是靠调用方 `resolveDetailHeader() || document` 兜底才碰巧能用 ——
+            // 一旦去掉那个兜底（它会命中播放器之类无关区域），按钮就直接不显示了。
+            const resolveDetailHeader = () => {
+                const leaves = Array.from(document.querySelectorAll('div, span, p'))
                     .filter(el => el.children.length === 0 &&
                         /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
-                for (const leaf of statsLeaf) {
-                    const lr = leaf.getBoundingClientRect();
-                    if (lr.width === 0) continue;
+                for (const leaf of leaves) {
+                    if (inNoise(leaf)) continue;
                     let node = leaf.parentElement;
-                    for (let i = 0; i < 6 && node && node !== document.body; i++) {
-                        const buttons = Array.from(node.querySelectorAll('button, [role="button"], span'))
-                            .filter(el => !inNoise(el) && !(el.textContent || '').trim() &&
-                                el.querySelector && el.querySelector('svg'));
-                        // 该容器里出现图标按钮，且这些图标的左边界贴近统计文本 → 就是详情页头部
-                        const aligned = buttons.some(el => {
-                            const br = el.getBoundingClientRect();
-                            return br.width > 0 && Math.abs(br.x - lr.x) < 40;
-                        });
-                        if (buttons.length && aligned && classOf(node).includes('flex')) return node;
+                    for (let i = 0; i < 5 && node && node !== document.body; i++) {
+                        if (iconBtnCandidates(node).some(isOfficialIconBtn)) return node;
                         node = node.parentElement;
                     }
                 }
                 return null;
             };
 
-            // 行内的官方图标按钮（排序 / 筛选）：纯图标、无可见文字，容器通常是
-            // <span class="inline-flex" aria-label="排序">。带名字的排在前面。
-            const findRowIconButtons = (row) => {
-                if (!row) return [];
-                let localeSort = '';
-                try {
-                    const i18n = window.__MUSIC_I18N__ || window.i18n || window.$t;
-                    localeSort = (i18n && i18n.t && i18n.t('common.menu.sort')) || '';
-                } catch (e) { /* i18n 形态未知时忽略 */ }
+            // 按钮行 = **官方图标按钮的直接父元素**（实测两个 tab 都成立）：
+            //   歌曲 tab：div.relative.min-h-11.w-full.overflow-hidden
+            //             └ div.flex.max-w-full.flex-wrap.items-center.gap-2        ← 按钮行
+            //   专辑 tab：div.mt-super-loose.flex.w-full.flex-wrap.items-center.gap-2 ← 按钮行
+            // 旧实现向上找「含图标按钮的 flex 祖先」，专辑 tab 下会一路命中头部容器
+            // （div.min-w-0.flex-1），按钮被追加到头部末尾 ——
+            // 表现为掉到排序按钮下方**另起一行**（实测坐标准确复现）。
+            const resolveActionRow = () => {
+                // 头部算不出来（页面正在重渲染）时**不退回全页搜索**：
+                // 那会命中播放器/其它区域的图标，把按钮挂到毫不相干的位置。
+                // 宁可这一轮不动作，交给全局观察器下一轮再试。
+                const scope = resolveDetailHeader();
+                if (!scope) return null;
                 const found = [];
-                for (const el of row.children) {
-                    if (el.id === 'fn-enh-action-btn' || inNoise(el)) continue;
-                    if ((el.textContent || '').trim()) continue;      // 有文字的（如播放全部）跳过
-                    if (!el.querySelector || !el.querySelector('svg')) continue;
+                for (const el of iconBtnCandidates(scope)) {
+                    if (!isOfficialIconBtn(el)) continue;
+                    const parent = el.parentElement;
+                    if (!parent) continue;
+                    if (!isHorizontalFlexRow(parent)) continue;
+                    const cls = typeof parent.className === 'string' ? parent.className : '';
                     const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-                    const named = (localeSort && label === localeSort) ||
-                        label.includes('排序') || label.includes('筛选');
-                    found.push({ el, named });
+                    found.push({
+                        row: parent,
+                        wrap: cls.includes('flex-wrap'),   // 官方按钮行都带 flex-wrap
+                        named: label.includes('排序') || label.includes('筛选') ||
+                            /sort|filter/i.test(label),
+                    });
                 }
-                return found.sort((a, b) => Number(b.named) - Number(a.named)).map(x => x.el);
+                if (!found.length) return null;
+
+                // 官方图标按钮外面通常还套着一层 <span class="inline-flex">
+                // （Tooltip / Dropdown 触发器的包装）。直接取按钮的父元素会选中这层包装，
+                // 新按钮就被塞进包装内部 —— 实测表现为排序与搜图挤成一团、把「筛选」挤出该行。
+                // 因此只保留**最外层**的候选容器（不再被其它候选容器包含）。
+                const outermost = found.filter(a => !found.some(b =>
+                    b.row !== a.row && b.row.contains(a.row)));
+                const pool = outermost.length ? outermost : found;
+                const pick = pool.find(c => c.wrap && c.named) || pool.find(c => c.wrap) ||
+                    pool.find(c => c.named) || pool[0];
+                return pick.row;
             };
 
-            const findSortButton = () => {
-                const row = resolveActionRow();
-                const icons = findRowIconButtons(row);
-                return icons.length ? icons[0] : null;
-            };
-
-            // 解析歌名/歌手名：优先用「N 首歌 · M 张专辑」这段统计文本定位头部容器，
-            // 歌手名解析：从按钮行向上找头部容器，取其中字号最大的短文本。
-            // 同样**不使用**「N 首歌 · N 张专辑」定位 —— 侧边栏列表里到处都是这段文字。
-            const resolveArtistName = (anchor) => {
-                if (!anchor) return '';
-                let container = anchor;
-                for (let i = 0; i < 7 && container; i++) {
-                    if (container.querySelector && container.querySelector('h1, h2, h3')) break;
-                    container = container.parentElement;
-                }
+            // 解析歌手名：在头部容器里取字号最大的短文本（跳过按钮与统计文案）。
+            // 同样**不使用**「N 首歌 · M 张专辑」定位 —— 侧边栏列表里到处都是这段文字。
+            // 也不再向上找 h1 —— 页面上没有标题元素，那会让容器一路退到 body，
+            // 把整页文本都变成候选。
+            const resolveArtistName = (container) => {
                 if (!container || !container.querySelectorAll) return '';
 
                 let name = '';
@@ -1535,7 +1704,12 @@
                     if (t.includes('播放全部') || t.includes('首歌') || t.includes('专辑') ||
                         t.includes('排序') || t.includes('筛选')) return;
                     const fs = parseFloat(window.getComputedStyle(n).fontSize) || 0;
-                    if (fs > maxFs && fs >= 16) { maxFs = fs; name = t; }
+                    // 门槛取 13px 而不是 16px：实测官方歌手名就是 14px（1600/1280/1024
+                    // 三种视口下一致）。卡 16px 会让 artistName 永远解析为空 →
+                    // 按钮根本挂不上（控制台报「未能挂载」）；偶尔"挂上"是因为退而取到了
+                    // 别的更大字号文本，那更糟 —— 点开会打开错误的歌手。
+                    // 容器内取「字号最大的短文本」本身已经足够定位歌手名。
+                    if (fs > maxFs && fs >= 13) { maxFs = fs; name = t; }
                 });
                 return name;
             };
@@ -1546,15 +1720,87 @@
                 mountWebButtons._detailArtist = '';
             }
 
-            // 锚点优先级：官方排序/筛选图标 → 播放全部按钮
-            const anchor = findSortButton() || findPlayAllButton();
-            const row = resolveActionRow();
-            const artistName = resolveArtistName(row || anchor);
 
-            // 页面还在渲染（「播放全部」尚未出现）时不做任何挂载，
+            /* 即时补挂：官方 React 重渲染会把「它不认识的子节点」一并移除 ——
+               也就是我们插进去的按钮。全局 MutationObserver 带 250ms 防抖，
+               实测切 tab 时按钮会先消失、近 300ms 后才回来，肉眼能明显看到闪一下
+               （用户反馈的「每次点击都要闪一下才出现」）。
+               这里再挂一个精准观察器，只在「按钮本身被摘掉」时用 rAF 于下一帧补回，
+               空窗压到一帧以内。
+               观察目标必须是 document.body：切 tab 时官方会重建详情页整棵子树，
+               连头部容器都被换成新节点（实测 currentBtnRowMarked = 新节点），
+               挂在其上的观察器随之失效 —— 这一点踩过坑。
+               回调只按「被移除的节点是否包含本按钮」判断，动画等高频变更不会触发重算。 */
+            const guardActionRow = (btn, row) => {
+                if (!btn) return;
+                const prev = mountWebButtons._guard;
+                if (prev && prev.btn === btn && prev.observer) return;    // 已在守同一个按钮
+                if (prev && prev.observer) prev.observer.disconnect();
+                const state = { btn, lastRow: row || null, scheduled: false, tries: 0, observer: null };
+                state.observer = new MutationObserver((muts) => {
+                    let lost = false;
+                    for (const m of muts) {
+                        for (const n of m.removedNodes) {
+                            if (n.nodeType !== 1) continue;
+                            if (n === state.btn || (n.contains && n.contains(state.btn))) {
+                                lost = true;
+                                break;
+                            }
+                        }
+                        if (lost) break;
+                    }
+                    if (!lost || state.scheduled) return;
+                    state.scheduled = true;
+                    state.tries = 0;
+                    const restore = () => {
+                        state.scheduled = false;
+                        // 必须用保存的引用：按钮此刻已被移出文档，querySelector 必然返回
+                        // null —— 用它做判断等于每次都在这里放弃补挂（实测踩过这个坑）。
+                        const target = state.btn;
+                        if (!target) return;
+                        const currentRow = resolveActionRow();
+                        if (currentRow) {
+                            state.lastRow = currentRow;
+                            if (target.parentElement !== currentRow) {
+                                currentRow.appendChild(target);
+                            }
+                            return;
+                        }
+                        // 先挂回**上次确认过的行**，绝不退化到「某个 flex 祖先」——
+                        // 那正是按钮跑到错误位置（如「播放全部」上方）的成因。
+                        if (state.lastRow) {
+                            if (state.lastRow.isConnected) {
+                                // 宿主行还在：属切 tab 的渲染中间态，挂回去即可
+                                if (target.parentElement !== state.lastRow) {
+                                    state.lastRow.appendChild(target);
+                                }
+                            } else {
+                                // 宿主整棵子树已被卸载（切到首页等）。此时再补挂只会把
+                                // 按钮塞进别的容器 —— 直接摘掉，回到歌手页会重建。
+                                target.remove();
+                            }
+                            return;
+                        }
+                        if (++state.tries <= 3) {
+                            // 还没确认过按钮行、且页面仍在渲染：再等一帧
+                            state.scheduled = true;
+                            requestAnimationFrame(restore);
+                        }
+                    };
+                    requestAnimationFrame(restore);
+                });
+                state.observer.observe(document.body, { childList: true, subtree: true });
+                mountWebButtons._guard = state;
+            };
+
+            const header = resolveDetailHeader();
+            const row = resolveActionRow();
+            const artistName = resolveArtistName(header || row);
+
+            // 页面还在渲染（按钮行尚未出现）时不做任何挂载，
             // 更不能退回到「最近的 flex 祖先」—— 那会把按钮挂到页面级容器上，
             // 表现为跑到右上角（实测踩过）。等 MutationObserver 下一轮再试。
-            if (anchor && row && artistName) {
+            if (row && artistName) {
                 let btn = document.querySelector('#fn-enh-action-btn');
                 if (!btn) {
                     injectStyles();
@@ -1574,45 +1820,68 @@
                         // 读共享变量而非创建时的常量：切歌手后仍指向当前歌手
                         openManageModal(mountWebButtons._detailArtist || artistName);
                     };
+                    // 新按钮先隐形，等它所在的那一行**位置稳定**后再显形。
+                    //
+                    // 为什么需要：官方详情页是分阶段渲染的 —— 先出一版布局（按钮行还在
+                    // 偏上的位置），随后歌手信息/封面撑开，按钮行才落到最终位置。
+                    // 按钮始终在自己那一行里（所以守护器的「是否离开行」判据不会触发、
+                    // 控制台也没有告警），但**那一行在移动**，用户就会看到按钮
+                    // 「先出现在上面，再跟着滑下来」。
+                    // 隐藏期间按钮照样跟着布局走，只是看不见 —— 移动过程因此不可见。
+                    // 最多等 8 帧（约 130ms），位置连续 2 帧不变即显形，正常路径下
+                    // 通常 2~3 帧就恢复了，肉眼只是一次普通出现。
+                    settleThenReveal(btn);
                 }
                 // 每次都校正位置：切 tab 会让官方重渲染按钮行，
                 // 旧按钮可能还留在已隐藏的容器里（等于消失），必须搬到当前行。
                 //
-                // 参照点必须是**与按钮同容器**的节点：锚点可能包在内层 <span> 里，
-                // 直接拿它的 nextSibling 去行里 insertBefore 会因「参照节点不是该容器的子节点」抛错。
-                // 因此：锚点的父容器就是行本身 → 插到锚点之后；否则（锚点在内层包装里）
-                // 追加到行尾，视觉上同样紧跟排序/筛选按钮。
-                const container = anchor.parentElement === row ? row : null;
-                const reference = container ? anchor.nextSibling : null;
-                const alreadyPlaced = btn.parentElement === row && (container
-                    ? btn.previousElementSibling === anchor
-                    : btn === row.lastElementChild);
-                if (!alreadyPlaced) {
-                    if (reference) {
-                        row.insertBefore(btn, reference);
-                    } else {
-                        row.appendChild(btn);
-                    }
+                // 判据只看「是否在这一行里」，**不看是否在末尾**：
+                // 官方会往按钮行追加它自己的控件（实测行里还有个 aria="多选" 的按钮），
+                // 于是按钮经常会「在行内但不在末尾」。若把这种情况也当成需要校正、
+                // 每轮都 appendChild 拖回末尾，按钮就会在行内反复跳动 ——
+                // 用户看到的「闪一下」有一半来自这里。
+                if (btn.parentElement !== row) {
+                    row.appendChild(btn);   // 只有真的离开了这一行才搬
+                    settleThenReveal(btn);  // 搬完先隐形，等位置稳定再显形（避免看到移动过程）
                 }
+                guardActionRow(btn, row);
+                // 缓存当前落点并启动逐帧守护（见 ensureFrameGuard 说明）
+                mountWebButtons._row = row;
+                mountWebButtons._btn = btn;
+                ensureFrameGuard();
                 // 同步当前歌手名（仅在有值时覆盖，避免解析失败把可用值清空）
                 mountWebButtons._detailArtist = artistName;
-            } else if (!mountWebButtons._warnedDetail) {
-                // 已在歌手详情页却挂不上：把判定依据打到控制台，便于远程定位环境差异
-                // （官方改版、虚拟机前端不同等）。只提示一次，避免刷屏。
+                mountWebButtons._detailMisses = 0;
+            } else if ((mountWebButtons._detailMisses = (mountWebButtons._detailMisses || 0) + 1) >= 5 &&
+                       !mountWebButtons._warnedDetail) {
+                // 已在歌手详情页却挂不上。刚进入详情页时按钮行还没渲染，偶发一两次属正常 ——
+                // 连续 5 轮仍失败才值得报出来，否则控制台被时序噪音占满、真正的故障反而被淹没。
                 mountWebButtons._warnedDetail = true;
                 console.warn(
                     '[FnTools] 未能挂载「更换歌手封面」按钮，请把这条信息反馈给开发者：',
                     {
                         pathname: location.pathname,
                         search: location.search,
-                        hasPlayAll: !!findPlayAllButton(),
-                        hasSortButton: !!findSortButton(),
-                        anchorFound: !!anchor,
-                        rowFound: !!row,
+                        hasHeader: !!header,
+                        hasActionRow: !!row,
                         artistName: artistName || '(未解析到歌手名)',
                     }
                 );
             }
+        } else {
+            // 不在歌手详情页：把按钮清掉，并**断开补挂守护器**。
+            // 两个都必须做，缺一不可：
+            //   · 官方 SPA 切页时会复用部分容器（首页右上角那组圆形按钮就是），
+            //     按钮若挂在被复用的节点里就会跟着留到首页；
+            //   · 而只要守护器还活着，它会在按钮被摘掉的瞬间又补回去 ——
+            //     哪怕当前已经是首页，于是首页也冒出一个换封面图标。
+            // 用户反馈的「首页不该有这个图标」正是这两件事叠加的结果。
+            const stale = document.querySelector('#fn-enh-action-btn');
+            if (stale) stale.remove();
+            const guard = mountWebButtons._guard;
+            if (guard && guard.observer) guard.observer.disconnect();
+            mountWebButtons._guard = null;
+            stopFrameGuard();
         }
     }
 

@@ -12,7 +12,9 @@ import shutil
 import sqlite3
 import stat
 import ssl
+import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1128,6 +1130,367 @@ class MusicArtistEnhancer(Patch):
     # REST API 处理器
     # -----------------------------------------------------------------------
 
+    # ---- 元数据差异检测（只读）------------------------------------------------
+    #
+    # 为什么需要它：飞牛的「扫描音乐库」只做**文件系统 ↔ 数据库的增删对比** ——
+    # 文件不在库就新建解析、文件消失就删记录，而**已入库的文件一律跳过重新解析**。
+    # 因此用外部软件改完内嵌标签（歌手 / 风格 / 专辑…）后，无论点多少次扫描，
+    # 界面都还是旧值。这是 NAS 上实测确认的行为，不是配置问题：
+    #   · 把一个新文件放进库 → 扫描后正确入库，标签读对了；
+    #   · 把它的标签改掉（连文件大小一起变）→ 再扫描，库里仍是旧值；
+    #   · 删掉文件 → 再扫描，记录被正确清理。
+    # 判据与 size / hash / mtime 都无关，只看「这个路径是否已经入过库」。
+    #
+    # 所以刷新元数据只能绕开扫描：先让差异可见（本方法），
+    # 再由用户决定是否对选中的曲目执行刷新。本方法**只读**，不改任何数据。
+
+    def _read_audio_tags(self, path: str) -> dict[str, str]:
+        """用 ffprobe 读取音频文件的常用标签；读不到时返回空字典（不抛异常）。"""
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", path],
+                capture_output=True, text=True, timeout=20,
+            )
+            tags = (json.loads(out.stdout or "{}").get("format") or {}).get("tags") or {}
+        except Exception:
+            return {}
+        low = {str(k).lower(): str(v).strip() for k, v in tags.items()}
+
+        def pick(*names: str) -> str:
+            for n in names:
+                if low.get(n):
+                    return low[n]
+            return ""
+
+        return {
+            "title": pick("title"),
+            "artist": pick("artist", "album_artist"),
+            "album": pick("album"),
+            "genre": pick("genre"),
+        }
+
+    @staticmethod
+    def _same_names(db_value: str, file_value: str) -> bool:
+        """比对人名/风格这类多值字段。
+
+        顺序不比：飞牛库里的 group_concat 不保证顺序，而库里艺术家顺序
+        只影响展示，把它算成差异会大量误报。分隔符也统一按 `/` 处理。
+        """
+        def norm(text: str) -> list[str]:
+            parts = re.split(r"\s*/\s*", (text or "").strip())
+            return sorted(p.strip().lower() for p in parts if p.strip())
+
+        return norm(db_value) == norm(file_value)
+
+    def scan_metadata_drift(self, full: bool = False, limit: int = 0) -> dict:
+        """对比「文件内嵌标签」与「数据库值」，列出差异。**只读，不改任何数据。**
+
+        full=False（默认）只检查「文件 mtime 晚于记录更新时间」的曲目 ——
+        外部软件改完标签后 mtime 必然更新，因此这一步通常只剩几十条，
+        秒级出结果；full=True 才全库逐个 ffprobe（4382 个文件要几分钟）。
+        limit>0 时最多检查这么多个文件，便于先小范围试。
+        """
+        db_path = self._find_music_db()
+        if not db_path:
+            return {"error": "未找到飞牛音乐数据库"}
+        # 先确认 ffprobe 可用：缺了它每个文件都会「读不出标签」，
+        # 而下面会把读不出标签的静默跳过 —— 最终返回 drifted=0，
+        # 前端显示「未发现差异 🎉」，把「工具缺失」伪装成「标签没问题」。
+        if not shutil.which("ffprobe"):
+            return {"error": "未找到 ffprobe，无法读取音频文件的内嵌标签（飞牛音乐自带的 ffmpeg 目录或系统 PATH 中需有它）"}
+
+        started = time.time()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """
+                SELECT t.id AS track_id, t.guid, t.title,
+                       strftime('%s', t.updated_at) AS updated_ts,
+                       af.path AS path, af.size AS size,
+                       COALESCE(a.name, '') AS album_name,
+                       COALESCE((SELECT group_concat(ar.name, ' / ')
+                                 FROM track_artist ta
+                                 JOIN artist ar ON ar.id = ta.artist_id
+                                 WHERE ta.track_id = t.id), '') AS artist_names,
+                       COALESCE((SELECT group_concat(g.name, ' / ')
+                                 FROM track_genre tg
+                                 JOIN genre g ON g.id = tg.genre_id
+                                 WHERE tg.track_id = t.id), '') AS genre_names
+                FROM track t
+                JOIN audio_file af ON af.id = t.audio_file_id
+                LEFT JOIN album a ON a.id = t.album_id
+                WHERE t.is_cue = 0
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        # 先按 mtime 过滤（这一步只用 os.stat，很便宜），再决定要读哪些文件的标签。
+        candidates: list[dict] = []
+        skipped = 0
+        for r in rows:
+            path = r["path"]
+            try:
+                st = os.stat(path)
+            except OSError:
+                skipped += 1          # 文件已不在（外部删除），交给飞牛扫描清理
+                continue
+            if not full:
+                try:
+                    db_ts = int(r["updated_ts"] or 0)
+                except (TypeError, ValueError):
+                    db_ts = 0
+                # 留 1 秒容差：文件 mtime 与库记录时间可能落在同一秒
+                # （改完文件立刻扫描入库就会这样），用 <= 直接比会把它们
+                # 误判成「未改动」而漏检。多查一两个文件没有代价。
+                if db_ts and int(st.st_mtime) < db_ts:
+                    skipped += 1
+                    continue
+            candidates.append({
+                "track_id": r["track_id"],
+                "guid": r["guid"],
+                "path": path,
+                "title": r["title"],
+                "album": r["album_name"],
+                "artists": r["artist_names"],
+                "genres": r["genre_names"],
+            })
+
+        if limit and len(candidates) > limit:
+            candidates = candidates[:limit]
+
+        # ffprobe 是进程调用，串行跑全库要几分钟；并发 8 路即可压到几十秒。
+        tags_map: dict[str, dict[str, str]] = {}
+        if candidates:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for item, tags in zip(candidates, pool.map(self._read_audio_tags,
+                                                           [c["path"] for c in candidates])):
+                    tags_map[item["path"]] = tags
+
+        items = []
+        unreadable = 0
+        for c in candidates:
+            tags = tags_map.get(c["path"]) or {}
+            if not tags:
+                # 读不出标签（格式不支持/权限/文件损坏）——不当成差异，
+                # 但必须计数并在返回体里报出来，否则与「真的没差异」无法区分。
+                unreadable += 1
+                continue
+            diffs = []
+            file_title = tags.get("title", "")
+            if file_title and file_title.strip() != (c["title"] or "").strip():
+                diffs.append({"field": "标题", "db": c["title"], "file": file_title})
+            if not self._same_names(c["artists"], tags.get("artist", "")):
+                if tags.get("artist") or c["artists"]:
+                    diffs.append({"field": "艺术家", "db": c["artists"], "file": tags.get("artist", "")})
+            file_album = tags.get("album", "")
+            if file_album and file_album.strip() != (c["album"] or "").strip():
+                diffs.append({"field": "专辑", "db": c["album"], "file": file_album})
+            if not self._same_names(c["genres"], tags.get("genre", "")):
+                if tags.get("genre") or c["genres"]:
+                    diffs.append({"field": "风格", "db": c["genres"], "file": tags.get("genre", "")})
+            if diffs:
+                items.append({
+                    "track_id": c["track_id"],
+                    "guid": c["guid"],
+                    "path": c["path"],
+                    "title": c["title"],
+                    "diffs": diffs,
+                })
+
+        return {
+            "full": bool(full),
+            "scanned": len(rows),
+            "checked": len(candidates),
+            "skipped": skipped,
+            "unreadable": unreadable,
+            "drifted": len(items),
+            "elapsed_ms": int((time.time() - started) * 1000),
+            "items": items,
+        }
+
+    # ---- 元数据刷新（走飞牛官方接口）------------------------------------------
+    #
+    # 为什么不直接改 music.db：
+    # 「更新曲目元数据」在飞牛那边不只写 track 表 —— 还要维护专辑/艺术家/风格关联、
+    # 失效服务端缓存。自己改库要复刻这一整套，漏掉任何一步都会让界面与新值不一致。
+    # 走官方接口则这些副作用由飞牛自己处理；而且它更新的是**同一条 track 记录**，
+    # 主键不变 —— 收藏（favorite_track）与播放历史（play_history）都挂在 track_id 上，
+    # 因此天然不受影响。这也是飞牛自己「歌曲信息」编辑弹窗用的那条链路。
+    #
+    # 令牌处理：music-token 由前端从 cookie 读出后随请求带过来，只在内存中转发给
+    # 127.0.0.1 的音乐服务，**不落盘、不写日志、不回显**。
+
+    MUSIC_API_BASE = "http://127.0.0.1:5666/music/api/v1"
+    MUSIC_API_TIMEOUT = 20
+
+    def _music_api(self, path: str, token: str,
+                   body: dict | None = None) -> tuple[bool, Any]:
+        """带用户令牌调用飞牛音乐自己的 API。返回 (是否成功, 数据或错误说明)。"""
+        url = f"{self.MUSIC_API_BASE}{path}"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
+        # 令牌只在请求头里出现，任何日志都不记录它的值
+        req.add_header("Cookie", f"music-token={token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=self.MUSIC_API_TIMEOUT) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore") or "{}"
+        except urllib.error.HTTPError as exc:
+            return False, f"HTTP {exc.code}"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}"
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return False, "响应不是合法 JSON（令牌可能已失效）"
+        if payload.get("code") not in (0, None):
+            return False, payload.get("msg") or f"code={payload.get('code')}"
+        return True, payload.get("data")
+
+    def _name_guid_map(self, table: str) -> dict[str, str]:
+        """库里「名字 → GUID」的映射（小写归一）。只含已存在的条目。
+
+        飞牛的更新接口按 GUID 关联艺术家/风格，而文件里只有名字；
+        名字在库里不存在时**不自动创建** —— 与飞牛自己的行为一致
+        （它的编辑弹窗也只能从已有条目里选），这类值会在结果里单独报出来。
+        """
+        db_path = self._find_music_db()
+        if not db_path:
+            return {}
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = conn.execute(f"SELECT name, guid FROM {table}").fetchall()  # noqa: S608
+        finally:
+            conn.close()
+        out: dict[str, str] = {}
+        for name, guid in rows:
+            key = (name or "").strip().lower()
+            if key and guid:
+                out[key] = guid
+        return out
+
+    @staticmethod
+    def _split_names(value: str) -> list[str]:
+        return [p.strip() for p in re.split(r"\s*/\s*", value or "") if p.strip()]
+
+    def refresh_metadata(self, guids: list[str], token: str) -> dict:
+        """把指定曲目的元数据刷成「文件内嵌标签」的值。
+
+        只调用飞牛的元数据更新接口，不碰收藏 / 播放历史 / 歌单 / 封面：
+        封面走的是 GET 回来的当前值原样回传，绝不传空值覆盖。
+        """
+        if not guids:
+            return {"error": "未指定要刷新的曲目"}
+        if not token:
+            return {"error": "缺少音乐访问令牌，请先在浏览器里登录飞牛音乐后再试"}
+
+        db_path = self._find_music_db()
+        if not db_path:
+            return {"error": "未找到飞牛音乐数据库"}
+
+        placeholders = ",".join("?" for _ in guids)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT t.guid, t.title, t.cover_guid, af.path
+                FROM track t JOIN audio_file af ON af.id = t.audio_file_id
+                WHERE t.guid IN ({placeholders})
+                """,  # noqa: S608
+                guids,
+            ).fetchall()
+        finally:
+            conn.close()
+
+        artist_map = self._name_guid_map("artist")
+        genre_map = self._name_guid_map("genre")
+
+        refreshed, failed, missing_names = [], [], set()
+        for row in rows:
+            guid, path = row["guid"], row["path"]
+            tags = self._read_audio_tags(path)
+            if not tags:
+                failed.append({"guid": guid, "title": row["title"], "error": "读不出文件标签"})
+                continue
+
+            # 取当前元数据：目的是拿到现有封面，原样回传，避免更新时把封面清掉
+            ok, current = self._music_api(f"/track/metadata?guid={urllib.parse.quote(guid)}", token)
+            if not ok:
+                failed.append({"guid": guid, "title": row["title"], "error": f"读取现状失败：{current}"})
+                continue
+            cur_track = (current or {}).get("track") or {}
+            # GET 没拿到曲目现状时必须跳过：下面的 coverId/discNo/trackNo/year
+            # 全部取自它，空 dict 会让这些字段以 null 提交 —— 那等于清空封面与曲序，
+            # 与「原样回传、绝不传空值」的承诺相反。
+            if not cur_track.get("guid"):
+                failed.append({"guid": guid, "title": row["title"],
+                               "error": "读取曲目现状失败（响应为空），已跳过以免覆盖字段"})
+                continue
+
+            def merge_guids(file_names, guid_map, current_items):
+                """按名字解析 GUID，并与库中现有列表**合并**。
+
+                合并而不是整体替换：文件里写了 3 位艺术家、其中 1 位在库里时，
+                整体替换会把另外 2 位静默删掉（用户视角是「刷新后合唱歌手消失」），
+                而它们只是「库里还没有」、并不是「文件里没有」。
+                未命中的名字照旧回报给用户。
+                """
+                resolved, missing = [], []
+                for name in file_names:
+                    hit = guid_map.get(name.lower())
+                    if hit:
+                        resolved.append(hit)
+                    else:
+                        missing.append(name)
+                merged = list(resolved)
+                for item in current_items or []:
+                    g = item.get("guid")
+                    if g and g not in merged:
+                        merged.append(g)
+                return merged, missing
+
+            artist_guids, artist_missing = merge_guids(
+                self._split_names(tags.get("artist", "")), artist_map, cur_track.get("artists"))
+            genre_guids, genre_missing = merge_guids(
+                self._split_names(tags.get("genre", "")), genre_map, cur_track.get("genres"))
+            missing_names.update(artist_missing)
+            missing_names.update(genre_missing)
+
+            body = {
+                "guid": guid,
+                "title": tags.get("title") or row["title"],
+                "album": tags.get("album") or None,
+                # merge_guids 已保证：库里已有的项不会因为「文件里没写」而丢失
+                "artistGUIDs": artist_guids,
+                "genreGUIDs": genre_guids,
+                # 封面必须传原值：更新接口的字段名是 coverGUID（大写），
+                # 而 GET 响应里只有 coverId —— 只从响应取会把 coverGUID 传成 null，
+                # 有清空封面的风险。coverGUID 因此从数据库原样读回。
+                "coverGUID": row["cover_guid"],
+                "coverId": cur_track.get("coverId") or None,
+                "discNo": cur_track.get("discNo"),
+                "trackNo": cur_track.get("trackNo"),
+                "year": cur_track.get("year"),
+            }
+            ok, err = self._music_api("/track/metadata", token, body)
+            if ok:
+                refreshed.append({"guid": guid, "title": body["title"]})
+            else:
+                failed.append({"guid": guid, "title": row["title"], "error": str(err)})
+
+        return {
+            "requested": len(guids),
+            "found": len(rows),
+            "refreshed": len(refreshed),
+            "failed": failed,
+            "missing_names": sorted(missing_names),
+            "items": refreshed,
+        }
+
     def diagnose(self, ctx: PatchContext | None = None) -> dict:
         """环境体检：一次性回答「为什么这台机器上用不了」。
 
@@ -1345,6 +1708,38 @@ class MusicArtistEnhancer(Patch):
                 if p.is_file():
                     return 200, p.read_text(encoding="utf-8")
             return 200, "/* fnmusic enhancer script */"
+
+        # GET /metadata-drift: 检测「文件内嵌标签」与「数据库值」的差异（只读）
+        # 参数 full=1 全库检查（慢），limit=N 限制检查数量（先小范围试）
+        if path.startswith("/metadata-drift") and method == "GET":
+            # 参数从 **body** 取，不要从 path 里 partition("?")：
+            # 服务端在分发前已经把 query 合并进 body（GET 时 {**query, **body}），
+            # 而传到这里的是**剥离 query 后**的子路径 —— 从 path 取永远是空，
+            # 结果「全量检查」按钮点了也只会跑增量（实测 full 恒为 False）。
+            full = str((body or {}).get("full", "0")).lower() not in ("0", "", "false", "none")
+            try:
+                limit = int((body or {}).get("limit") or 0)
+            except (TypeError, ValueError):
+                limit = 0
+            try:
+                return 200, {"ok": True, "data": self.scan_metadata_drift(full=full, limit=limit)}
+            except Exception as exc:
+                logger.exception("元数据差异检测失败")
+                return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        # POST /refresh-metadata: 把选中曲目的元数据刷成文件内嵌标签的值
+        # body: {"guids": [...], "token": "<music-token>"}
+        # 令牌只在内存中转发给 127.0.0.1 的音乐服务，不落盘、不写日志。
+        if path == "/refresh-metadata" and method == "POST":
+            guids = list((body or {}).get("guids") or [])
+            token = str((body or {}).get("token") or "").strip()
+            try:
+                res = self.refresh_metadata(guids, token)
+                return 200, {"ok": "error" not in res, "data": res,
+                             **({"error": res["error"]} if "error" in res else {})}
+            except Exception as exc:
+                logger.exception("元数据刷新失败")
+                return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
         # GET /status: 统计状态
         if path == "/status" and method == "GET":

@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""飞牛音乐「元数据差异检测」测试套件。
+
+背景：飞牛的「扫描音乐库」只做文件系统↔数据库的增删对比，
+已入库文件一律跳过重新解析，因此在外部软件改完内嵌标签后
+界面仍是旧值（NAS 实测确认）。本套件锁住检测逻辑的几条关键性质：
+能发现真实差异、不把「顺序不同」误报成差异、快速模式确实跳过未改动文件。
+"""
+
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "server"))
+
+from patches.music_artist_enhancer import MusicArtistEnhancer
+
+
+class TestMetadataDrift(unittest.TestCase):
+    def setUp(self):
+        self.patch = MusicArtistEnhancer()
+        self.tmp = tempfile.mkdtemp(prefix="fntools-drift-test-")
+        self.db_path = Path(self.tmp) / "music.db"
+        self.media = Path(self.tmp) / "media"
+        self.media.mkdir(parents=True, exist_ok=True)
+
+        # 三首曲目，对应三种情形
+        self.files = {}
+        for name in ("a.flac", "b.flac", "c.flac"):
+            f = self.media / name
+            f.write_bytes(b"fake audio")
+            self.files[name] = f
+
+        self._init_db()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _init_db(self):
+        now = int(time.time())
+        with sqlite3.connect(str(self.db_path)) as conn:
+            c = conn.cursor()
+            c.executescript("""
+                CREATE TABLE artist (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE album (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE genre (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE audio_file (id INTEGER PRIMARY KEY, path TEXT, size INTEGER);
+                CREATE TABLE track (
+                    id INTEGER PRIMARY KEY, guid TEXT, audio_file_id INTEGER, album_id INTEGER,
+                    title TEXT, is_cue INTEGER DEFAULT 0, updated_at TIMESTAMP
+                );
+                CREATE TABLE track_artist (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
+                CREATE TABLE track_genre (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id INTEGER, genre_id INTEGER);
+            """)
+            c.execute("INSERT INTO artist (id, guid, name) VALUES (1, 'ar-1', '腰')")
+            c.execute("INSERT INTO artist (id, guid, name) VALUES (2, 'ar-2', '野外合作社')")
+            c.execute("INSERT INTO album (id, guid, name) VALUES (10, 'al-10', '明日小城')")
+            c.execute("INSERT INTO genre (id, guid, name) VALUES (20, 'ge-20', '摇滚')")
+            c.execute("INSERT INTO genre (id, guid, name) VALUES (21, 'ge-21', '民谣')")
+
+            for tid, (fname, title) in enumerate(
+                    (("a.flac", "失语"), ("b.flac", "旧标题"), ("c.flac", "某曲")), start=1):
+                c.execute("INSERT INTO audio_file (id, path, size) VALUES (?, ?, ?)",
+                          (tid, str(self.files[fname]), 100))
+                c.execute("INSERT INTO track (id, guid, audio_file_id, album_id, title, is_cue, updated_at)"
+                          " VALUES (?, ?, ?, 10, ?, 0, datetime('now'))",
+                          (tid, f"tr-{tid}", tid, title))
+                c.execute("INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (?, 1, 0)", (tid,))
+            c.execute("INSERT INTO track_genre (track_id, genre_id) VALUES (1, 20)")
+            c.execute("INSERT INTO track_genre (track_id, genre_id) VALUES (2, 20)")
+            c.execute("INSERT INTO track_genre (track_id, genre_id) VALUES (3, 20)")
+
+    def _run(self, tags_by_name, full=False):
+        """把文件名映射到预设标签，跑一次检测。"""
+        def fake_tags(path):
+            return tags_by_name.get(Path(path).name, {})
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_tags", side_effect=fake_tags):
+            return self.patch.scan_metadata_drift(full=full)
+
+    def test_全一致时不报差异(self):
+        res = self._run({
+            "a.flac": {"title": "失语", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+            "b.flac": {"title": "旧标题", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+            "c.flac": {"title": "某曲", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+        }, full=True)
+        self.assertEqual(res["drifted"], 0, f"不应有差异，实际：{res['items']}")
+        self.assertEqual(res["checked"], 3)
+
+    def test_能发现标题与风格差异(self):
+        res = self._run({
+            "a.flac": {"title": "失语", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+            "b.flac": {"title": "新标题", "artist": "腰", "album": "明日小城", "genre": "民谣"},
+            "c.flac": {"title": "某曲", "artist": "野外合作社", "album": "明日小城", "genre": "摇滚"},
+        }, full=True)
+        self.assertEqual(res["drifted"], 2)
+        by_title = {i["title"]: i for i in res["items"]}
+        fields_b = {d["field"] for d in by_title["旧标题"]["diffs"]}
+        self.assertEqual(fields_b, {"标题", "风格"})
+        fields_c = {d["field"] for d in by_title["某曲"]["diffs"]}
+        self.assertEqual(fields_c, {"艺术家"})
+
+    def test_艺术家顺序不同不算差异(self):
+        """库里 group_concat 不保证顺序，顺序差异属展示细节，误报会淹没真实差异。"""
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (1, 2, 1)")
+        res = self._run({
+            "a.flac": {"title": "失语", "artist": "野外合作社 / 腰", "album": "明日小城", "genre": "摇滚"},
+            "b.flac": {"title": "旧标题", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+            "c.flac": {"title": "某曲", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+        }, full=True)
+        self.assertEqual(res["drifted"], 0, f"顺序差异被误报：{res['items']}")
+
+    def test_快速模式跳过未改动的文件(self):
+        """默认只查「文件 mtime 晚于库记录更新时间」的曲目：外部软件改完标签 mtime 必变。"""
+        old = time.time() - 86400
+        for f in self.files.values():
+            os.utime(f, (old, old))          # 三个文件都很旧
+        res = self._run({
+            "b.flac": {"title": "新标题", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+        }, full=False)
+        self.assertEqual(res["checked"], 0, "快速模式不应检查 mtime 未更新的文件")
+        self.assertEqual(res["drifted"], 0)
+
+        # 把 b 的 mtime 刷新后再查，应恰好命中它
+        os.utime(self.files["b.flac"], None)
+        res2 = self._run({
+            "b.flac": {"title": "新标题", "artist": "腰", "album": "明日小城", "genre": "摇滚"},
+        }, full=False)
+        self.assertEqual(res2["checked"], 1)
+        self.assertEqual(res2["drifted"], 1)
+
+    def test_读不出标签的文件不计入差异(self):
+        """ffprobe 失败（不支持的格式/权限）返回空字典，不能据此判定「标签被清空了」。"""
+        res = self._run({}, full=True)
+        self.assertEqual(res["drifted"], 0)
+        self.assertEqual(res["checked"], 3)
+
+    def test_文件已删除时跳过而不报错(self):
+        os.remove(self.files["a.flac"])
+        res = self._run({}, full=True)
+        self.assertGreaterEqual(res["skipped"], 1)
+        self.assertEqual(res["drifted"], 0)
+
+
+
+class TestMetadataRefresh(unittest.TestCase):
+    """刷新走飞牛官方接口：只动元数据，不碰收藏 / 历史 / 歌单 / 封面。"""
+
+    def setUp(self):
+        self.patch = MusicArtistEnhancer()
+        self.tmp = tempfile.mkdtemp(prefix="fntools-refresh-test-")
+        self.db_path = Path(self.tmp) / "music.db"
+        self.audio = Path(self.tmp) / "a.flac"
+        self.audio.write_bytes(b"fake audio")
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.executescript("""
+                CREATE TABLE artist (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE genre (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE audio_file (id INTEGER PRIMARY KEY, path TEXT);
+                CREATE TABLE track (
+                    id INTEGER PRIMARY KEY, guid TEXT, audio_file_id INTEGER,
+                    title TEXT, cover_guid TEXT, is_cue INTEGER DEFAULT 0, updated_at TIMESTAMP
+                );
+            """)
+            conn.execute("INSERT INTO artist (guid, name) VALUES ('AG-摇滚人', '腰')")
+            conn.execute("INSERT INTO genre (guid, name) VALUES ('GG-摇滚', '摇滚')")
+            conn.execute("INSERT INTO audio_file (id, path) VALUES (1, ?)", (str(self.audio),))
+            conn.execute("INSERT INTO track (id, guid, audio_file_id, title, cover_guid)"
+                         " VALUES (7, 'TG-1', 1, '旧标题', 'coverguid-1')")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, tags, current=None, token="tok"):
+        calls = []
+        current = current or {"track": {
+            "guid": "TG-1", "coverId": "track_abc",
+            "discNo": 1, "trackNo": 3, "year": 2019,
+            "artists": [{"guid": "AG-摇滚人"}], "genres": [{"guid": "GG-摇滚"}],
+        }}
+
+        def fake_api(path, tk, body=None):
+            calls.append({"path": path, "body": body, "token": tk})
+            if body is None:
+                return True, current
+            return True, None
+
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_tags", return_value=tags), \
+             patch.object(MusicArtistEnhancer, "_music_api", side_effect=fake_api):
+            res = self.patch.refresh_metadata(["TG-1"], token)
+        posts = [c for c in calls if c["body"] is not None]
+        return res, posts
+
+    def test_刷新时原样保留封面与曲序(self):
+        """刷新元数据绝不能顺手清掉封面/碟号/曲号 —— 那些用户没改。"""
+        res, posts = self._run({"title": "新标题", "artist": "腰", "album": "新专辑", "genre": "摇滚"})
+        self.assertEqual(res["refreshed"], 1)
+        body = posts[0]["body"]
+        self.assertEqual(body["coverId"], "track_abc", "封面被清掉了")
+        self.assertEqual(body["coverGUID"], "coverguid-1", "封面 GUID 被清掉了")
+        self.assertEqual(body["discNo"], 1)
+        self.assertEqual(body["trackNo"], 3)
+        self.assertEqual(body["year"], 2019)
+        self.assertEqual(body["title"], "新标题")
+        self.assertEqual(body["album"], "新专辑")
+        self.assertEqual(body["artistGUIDs"], ["AG-摇滚人"])
+        self.assertEqual(body["genreGUIDs"], ["GG-摇滚"])
+
+    def test_库里没有的艺术家不清空原值(self):
+        """文件里写了库里不存在的艺术家时，应保留原有艺术家并回报该名字。"""
+        res, posts = self._run({"title": "新标题", "artist": "某个新乐队", "genre": "新风格"})
+        body = posts[0]["body"]
+        self.assertEqual(body["artistGUIDs"], ["AG-摇滚人"], "原有艺术家被清空了")
+        self.assertEqual(body["genreGUIDs"], ["GG-摇滚"], "原有风格被清空了")
+        self.assertIn("某个新乐队", res["missing_names"])
+        self.assertIn("新风格", res["missing_names"])
+
+    def test_缺少令牌时直接报错不调用接口(self):
+        res, posts = self._run({"title": "x"}, token="")
+        self.assertIn("error", res)
+        self.assertEqual(posts, [], "没有令牌却仍然发起了调用")
+
+    def test_刷新的曲目不存在时如实回报(self):
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_tags", return_value={"title": "x"}), \
+             patch.object(MusicArtistEnhancer, "_music_api", return_value=(True, None)):
+            res = self.patch.refresh_metadata(["不存在的GUID"], "tok")
+        self.assertEqual(res["found"], 0)
+        self.assertEqual(res["refreshed"], 0)
+
+class TestMetadataDriftRoute(unittest.TestCase):
+    """路由层的参数解析：曾因从 path 取 query 导致「全量检查」永远跑增量。"""
+
+    def test_full_参数从_body_读取(self):
+        """服务端把 query 合并进 body 后才分发，path 里已不含 query。
+
+        回归背景：早先写成 `parse_qs(path.partition("?")[2])`，而传进来的 path 是
+        剥离 query 后的子路径 —— 取到的永远是空，full 恒为 False，
+        「全量检查」按钮点了只会跑增量，且返回体里 full=False。
+        """
+        p = MusicArtistEnhancer()
+        seen = {}
+        with patch.object(MusicArtistEnhancer, "scan_metadata_drift",
+                          side_effect=lambda full=False, limit=0: seen.update(full=full, limit=limit) or {}):
+            p.handle_request("GET", "/metadata-drift", {"full": "1", "limit": "5"})
+        self.assertTrue(seen.get("full"), "full=1 未生效（参数被丢弃）")
+        self.assertEqual(seen.get("limit"), 5)
+
+    def test_full_缺省时为增量模式(self):
+        p = MusicArtistEnhancer()
+        seen = {}
+        with patch.object(MusicArtistEnhancer, "scan_metadata_drift",
+                          side_effect=lambda full=False, limit=0: seen.update(full=full) or {}):
+            p.handle_request("GET", "/metadata-drift", {})
+        self.assertFalse(seen.get("full"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

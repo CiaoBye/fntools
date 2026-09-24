@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.3.26"
+APP_VERSION = "0.3.38"
 SERVER_PORT_DEFAULT = 18080
 
 
@@ -58,6 +58,12 @@ RUN_USER = os.environ.get("TRIM_RUN_USERNAME") or "unknown"
 #     target/ui/       ← 前端面板
 # 即 UI 与 server **平级**，不是 server/ui。
 APP_ROOT = APP_DEST.parent
+
+#: 本进程代码的**实际**根目录（…/fntools，其下含 server/ 与 ui/）。
+#: 不能用 TRIM_APPDEST 推导：平台在回调里给的可能是 /var/apps/<app>（应用注册目录），
+#: 那里并没有 server/ —— 重启脚本拿到这个值就会「程序目录不存在」而启动失败，
+#: 表面现象是「重启了但版本没变」。
+CODE_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def _probe_manifests() -> list[tuple[Path, str]]:
@@ -198,18 +204,21 @@ def find_restart_script() -> Path | None:
     曾经把写死的 `/var/apps/<name>/cmd/main` 放在首位，结果在别的实例里
     自愈会去重启**生产环境**的那个服务，而自己毫无变化 ——
     现象就是「明明检测到更新、也执行了重启，但版本始终不更新」。
+
+    实测的真实布局是两层，cmd/ 并不在代码目录里：
+      /var/apps/<app>/            应用注册目录：cmd/ 与 manifest 在这里
+      /var/apps/<app>/target ->   实际安装目录：server/ 与 ui/ 在这里
+    所以「代码根下没有 cmd/」是常态而不是异常，`/var/apps/<app>/cmd/main`
+    必须作为第二候选而不是兜底 —— 否则每次自愈都要多走两轮无效探测。
     """
-    here = Path(__file__).resolve()
-    app_root = here.parent.parent.parent      # .../fntools（server 的上一级）
     candidates = [
-        app_root / "cmd" / "main",            # 与本进程代码同一安装目录
+        CODE_ROOT / "cmd" / "main",           # 与本进程代码同一安装目录（理想布局）
+        Path("/var/apps") / APP_NAME / "cmd" / "main",   # 实测布局：注册目录持有 cmd/
         APP_DEST.parent / "cmd" / "main",
         APP_DEST / "cmd" / "main",
     ]
     if PKG_VAR:
         candidates.append(PKG_VAR.parent / "cmd" / "main")
-    # 已知的安装位置放最后兜底：仅当上面都不存在时才用
-    candidates.append(Path("/var/apps") / APP_NAME / "cmd" / "main")
 
     for path in candidates:
         try:

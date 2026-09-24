@@ -218,8 +218,15 @@
   .patch-card[data-state="on"] .state-bar { background: var(--ok); }
   .patch-card[data-state="off"] .state-bar { background: var(--line-light); }
   .patch-card[data-state="error"] .state-bar { background: var(--err); }
+  /* 「环境不支持」用**实心**琥珀色，不再用虚线。
+     此前是 repeating-linear-gradient 画的 4px 黄 / 4px 透明：
+     在 3px 宽的细条上，虚线看起来像渲染断裂或边框破损
+     —— 用户反馈成「虚拟机上没装飞牛影视时卡片像出 bug」。
+     四种状态统一为实心条、只靠颜色区分：绿=已启用、灰=未启用、
+     红=异常、琥珀=环境不支持（颜色更淡，表示「非错误，只是缺条件」）。 */
   .patch-card[data-state="unsupported"] .state-bar {
-    background: repeating-linear-gradient(180deg, var(--warn) 0 4px, transparent 4px 8px);
+    background: var(--warn);
+    opacity: .7;
   }
   .patch-body { min-width: 0; }
   .patch-head {
@@ -288,12 +295,56 @@
     height: 10px;
     background: var(--line-light);
   }
-  .patch-ops {
-    display: flex;
+  /* 卡片操作区：同一区域内的按钮必须是**一套视觉**。
+     此前两个毛病：
+       ① flex 布局在 456px 卡片里排成 4+1，独占一行的那个被拉伸到 172px，
+          与前四个 108px 不等宽；
+       ② 同区里混用了「有底框的 .btn」和「透明无框的 .btn.ghost」，
+          一行里两种观感（用户反馈的「颜色和样式不统一」）。
+     现在：固定列宽的网格（所有按钮严格等宽）+ 统一底色与描边，
+     主操作（primary-ghost）只靠底色强调，形状尺寸与其它按钮完全一致。
+     注意 .btn.ghost 必须显式写出 —— `button.btn.ghost` 的优先级高于
+     `.patch-ops .btn`，不写就会被它的 transparent 盖掉。 */
+  .patch-ops,
+  .patch-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
     gap: 8px;
-    align-items: center;
-    flex-wrap: wrap;
     margin-top: 12px;
+  }
+  .patch-ops .btn,
+  .patch-actions .btn,
+  .patch-ops .btn.ghost,
+  .patch-actions .btn.ghost {
+    width: 100%;
+    justify-content: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: var(--bg3);
+    border: 1px solid var(--line);
+    color: var(--fg2);
+  }
+  .patch-ops .btn:hover,
+  .patch-actions .btn:hover,
+  .patch-ops .btn.ghost:hover,
+  .patch-actions .btn.ghost:hover {
+    background: var(--bg2);
+    border-color: var(--line-light);
+    color: var(--fg);
+  }
+  .patch-ops .btn.primary-ghost,
+  .patch-actions .btn.primary-ghost {
+    background: var(--acc-subtle);
+    border-color: color-mix(in srgb, var(--acc) 34%, var(--line));
+    color: var(--acc);
+    font-weight: 500;
+  }
+  .patch-ops .btn.primary-ghost:hover,
+  .patch-actions .btn.primary-ghost:hover {
+    background: color-mix(in srgb, var(--acc) 16%, transparent);
+    border-color: var(--acc);
+    color: var(--acc-hover);
   }
   button.btn.primary-ghost {
     color: var(--acc);
@@ -566,6 +617,136 @@
     color: var(--acc);
   }
 
+  /* ---------- 后台设置页 ----------
+     结构：页头说明 → 分组卡片 → 吸底保存栏。
+     每张卡片统一为「头部（图标 + 标题 + 说明）→ 表单主体 → 操作脚」，
+     卡片之间靠留白与阴影区分层级；字段多的折叠区再用 form-section 做二级分组，
+     避免十来个输入框平铺成一片、找一项要通读整页。 */
+  .settings-head {
+    margin: 0 0 18px;
+  }
+  .settings-head h2 {
+    font-size: 18px;
+    font-weight: 650;
+    margin: 0 0 5px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .settings-head p {
+    margin: 0;
+    color: var(--fg2);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .setting-card {
+    background: var(--bg2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 0;
+    margin: 0 0 16px;
+    box-shadow: var(--shadow-sm);
+    overflow: hidden;
+  }
+  .setting-card__head {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 15px 20px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, var(--acc-subtle), transparent);
+  }
+  .setting-card__icon {
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    font-size: 17px;
+    line-height: 1;
+    background: var(--bg2);
+    border: 1px solid var(--line);
+  }
+  .setting-card__title {
+    font-size: 14.5px;
+    font-weight: 600;
+    margin: 0 0 3px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .setting-card__desc {
+    margin: 0;
+    color: var(--fg2);
+    font-size: 12.5px;
+    line-height: 1.6;
+    max-width: 76ch;
+  }
+  .setting-card__body {
+    padding: 18px 20px 6px;
+  }
+  .setting-card__foot {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    border-top: 1px solid var(--line);
+    background: var(--bg3);
+  }
+  .setting-card__foot .spacer { flex: 1; }
+
+  /* 折叠式卡片（高级配置）：summary 直接充当卡片头部 */
+  details.setting-card > summary.setting-card__head {
+    align-items: center;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    font-weight: inherit;
+    color: inherit;
+  }
+  details.setting-card > summary.setting-card__head::-webkit-details-marker { display: none; }
+  details.setting-card[open] > summary.setting-card__head {
+    margin-bottom: 0;
+    color: inherit;
+  }
+  details.setting-card > summary.setting-card__head > div:nth-child(2) { min-width: 0; }
+  .setting-card__chevron {
+    margin-left: auto;
+    flex: 0 0 auto;
+    color: var(--fg3);
+    font-size: 11px;
+    transition: transform .2s ease;
+  }
+  details.setting-card[open] .setting-card__chevron { transform: rotate(180deg); }
+
+  /* 折叠区内部的二级分组 */
+  .form-section + .form-section {
+    margin-top: 20px;
+    padding-top: 18px;
+    border-top: 1px dashed var(--line);
+  }
+  .form-section__title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 0 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg2);
+  }
+  .form-section__title::before {
+    content: "";
+    width: 3px;
+    height: 12px;
+    border-radius: 2px;
+    background: var(--acc);
+    opacity: .8;
+  }
+
   /* Bottom Floating / Sticky Save Bar */
   .settings-save-bar {
     position: sticky;
@@ -584,34 +765,6 @@
   }
 
   /* Logs, Tables, Toast */
-  .env-fold {
-    margin-top: 20px;
-    background: var(--bg2);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    padding: 0 18px;
-  }
-  .env-fold > summary {
-    cursor: pointer;
-    padding: 14px 0;
-    font-size: 13px;
-    color: var(--fg2);
-    user-select: none;
-    list-style: none;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .env-fold > summary::-webkit-details-marker { display: none; }
-  .env-fold > summary::before {
-    content: "▸";
-    color: var(--fg3);
-    transition: transform 0.18s ease;
-  }
-  .env-fold[open] > summary::before { transform: rotate(90deg); }
-  .env-fold > summary:hover { color: var(--fg); }
-  .env-fold .kv { padding-bottom: 16px; }
-
   .log {
     background: var(--bg);
     border: 1px solid var(--line);
@@ -919,117 +1072,163 @@
 
     <!-- 补丁卡片网格 -->
     <div class="grid" id="patch-list"></div>
-
-    <!-- 运行环境：排障信息，默认收起，不占用日常视线 -->
-    <details class="env-fold">
-      <summary>运行环境与版本信息</summary>
-      <dl class="kv" id="env-view"></dl>
-    </details>
   </section>
 
   <!-- TAB 2: 后台设置 (统一配置中心) -->
   <section id="tab-config" class="hidden">
-    <!-- 1. Emby 媒体服务连接 -->
-    <div class="card" id="setting-connection">
-      <h2><span class="icon">🔄</span> Emby 媒体服务连接</h2>
-      <div class="desc">填入 Emby 服务器地址与 API Key 后，开启「Emby 海报同步」功能即可在后台全自动双向对齐海报，无需手动配置 Webhook。</div>
-      <div class="form-grid">
-        <label class="f">
-          <span>Emby 服务器地址</span>
-          <input data-k="emby_url" placeholder="如 http://192.168.1.100:8096">
-          <div class="input-desc">局域网 Emby 服务器完整访问地址</div>
-        </label>
-        <label class="f">
-          <span>Emby API Key</span>
-          <input data-k="emby_token" type="password" placeholder="Emby 后台 → 高级 → API 密钥">
-          <div class="input-desc">具有媒体库读取权限的 API Key</div>
-        </label>
+    <div class="settings-head">
+      <h2>⚙️ 后台设置</h2>
+      <p>集中管理外部服务连接与补丁行为。改动后点底部「保存全部设置」生效 ——
+         已启用的功能会自动热更新，不需要重装应用。</p>
+    </div>
+
+    <!-- 1. Emby 媒体服务 -->
+    <div class="setting-card" id="setting-connection">
+      <div class="setting-card__head">
+        <div class="setting-card__icon">🔄</div>
+        <div>
+          <h3 class="setting-card__title">Emby 媒体服务</h3>
+          <p class="setting-card__desc">填入地址与 API Key 后，开启「Emby 海报同步」即可在后台自动双向对齐海报，无需手动配置 Webhook。</p>
+        </div>
       </div>
-      <div class="row" style="margin-top:12px">
+      <div class="setting-card__body">
+        <div class="form-grid">
+          <label class="f">
+            <span>服务器地址</span>
+            <input data-k="emby_url" placeholder="如 http://192.168.1.100:8096">
+            <div class="input-desc">局域网 Emby 服务器的完整访问地址</div>
+          </label>
+          <label class="f">
+            <span>API Key</span>
+            <input data-k="emby_token" type="password" placeholder="Emby 后台 → 高级 → API 密钥">
+            <div class="input-desc">需要具备媒体库读取权限</div>
+          </label>
+        </div>
+      </div>
+      <div class="setting-card__foot">
+        <span class="muted">填完先保存，再回来点右侧按钮验证连通性</span>
+        <span class="spacer"></span>
         <button class="btn" id="test-emby">测试 Emby 连接</button>
       </div>
     </div>
 
-    <!-- 2. 高级与扩展设置 (折叠收纳) -->
-    <details id="setting-advanced">
-      <summary>⚙️ 高级与扩展配置（按需修改）</summary>
-      <div class="form-grid" style="margin-top:14px">
-        <label class="f">
-          <span>隐藏无头像演员：同时隐藏幕后人员</span>
-          <select data-k="filter_crew" data-bool="1">
-            <option value="false">否（默认关闭：仅隐藏无头像演员，保留主创）</option>
-            <option value="true">是（彻底隐藏所有无头像演职及幕后人员）</option>
-          </select>
-        </label>
-        <label class="f">
-          <span>海报同步：同步的图片类型</span>
-          <input data-k="image_types" data-array="1" placeholder="Primary,Backdrop,Logo">
-          <div class="input-desc">逗号分隔，支持 Primary（海报）、Backdrop（背景）、Logo</div>
-        </label>
-        <label class="f">
-          <span>海报同步：轮询间隔秒数</span>
-          <input type="number" data-k="poll_interval" placeholder="60">
-          <div class="input-desc">定时检查变更（默认 60 秒，0 为关闭轮询）</div>
-        </label>
-        <label class="f">
-          <span>TMDB 出站 HTTP 代理（可选）</span>
-          <input data-k="tmdb_proxy_url" placeholder="如 http://192.168.1.100:1080">
-          <div class="input-desc">NAS 无法直连 TMDB 时使用，留空表示直连</div>
-        </label>
-        <label class="f">
-          <span>TMDB API Key（可选）</span>
-          <input data-k="tmdb_token" type="password" placeholder="海报搜索切换到 TMDB 来源时使用">
-          <div class="input-desc">留空时海报搜索默认使用飞牛原生多语言</div>
-        </label>
-        <label class="f">
-          <span>Fanart API Key（可选）</span>
-          <input data-k="fanart_token" type="password" placeholder="海报搜索切换到 Fanart 来源时使用">
-          <div class="input-desc">可前往 fanart.tv 免费申请 Project API Key</div>
-        </label>
-        <label class="f">
-          <span>Fanart 出站 HTTP 代理（可选）</span>
-          <input data-k="fanart_proxy_url" placeholder="留空时默认使用 TMDB 出站代理">
-          <div class="input-desc">NAS 无法直连 Fanart 时使用，留空跟随 TMDB 代理或直连</div>
-        </label>
-        <label class="f">
-          <span>飞牛影视服务地址</span>
-          <input data-k="media_base" placeholder="http://127.0.0.1:5666">
-          <div class="input-desc">同机运行建议保持默认 <code>http://127.0.0.1:5666</code></div>
-        </label>
+    <!-- 2. 飞牛音乐歌手封面增强 -->
+    <div class="setting-card">
+      <div class="setting-card__head">
+        <div class="setting-card__icon">🎵</div>
+        <div>
+          <h3 class="setting-card__title">飞牛音乐歌手封面增强</h3>
+          <p class="setting-card__desc">控制封面写回范围，以及是否在飞牛音乐网页端的歌手页注入换图入口。</p>
+        </div>
       </div>
-      <div class="row" style="margin-top:14px">
-        <button class="btn" id="test-media">测试飞牛影视连接</button>
+      <div class="setting-card__body">
+        <div class="form-grid">
+          <label class="f">
+            <span>在线选图时写回本地</span>
+            <select data-k="save_local_artist_jpg" data-bool="1">
+              <option value="true">开启：在歌手目录写入 artist.jpg</option>
+              <option value="false">关闭：仅写入飞牛官方封面库</option>
+            </select>
+            <div class="input-desc">开启后更换的封面会永久归档到媒体库，重装应用也不丢失</div>
+          </label>
+          <label class="f">
+            <span>网页端就地换图按钮</span>
+            <select data-k="inject_web_button" data-bool="1">
+              <option value="true">开启：歌手页注入相机按钮</option>
+              <option value="false">关闭：仅在工具箱里管理封面</option>
+            </select>
+            <div class="input-desc">关闭后不再修改飞牛音乐前端，已注入的按钮会在保存时清除</div>
+          </label>
+        </div>
       </div>
-    </details>
+    </div>
 
-    <!-- 音乐设置 -->
-    <details class="card setting-card" open>
-      <summary><span class="icon">🎵</span> 飞牛音乐歌手封面增强设置</summary>
-      <div class="desc">配置飞牛音乐歌手封面同步、本地 artist.jpg 写入与前端挂载按钮。</div>
-      <div class="form-grid" style="margin-top:14px">
-        <label class="f">
-          <span>在线选图时写回本地</span>
-          <select data-k="save_local_artist_jpg" data-bool="1">
-            <option value="true">开启（在歌手目录写入 artist.jpg，永久归档媒体库）</option>
-            <option value="false">关闭（仅写入飞牛官方封面库，不修改本地媒体目录）</option>
-          </select>
-          <div class="input-desc">在线更换歌手封面时，是否自动在歌手媒体文件夹保存 artist.jpg</div>
-        </label>
-        <label class="f">
-          <span>飞牛音乐网页端就地换图按钮</span>
-          <select data-k="inject_web_button" data-bool="1">
-            <option value="true">开启（在飞牛音乐 Web 端歌手详情页直接注入换图按钮）</option>
-            <option value="false">关闭（仅在工具箱后台管理，不修改飞牛音乐前端网页）</option>
-          </select>
-          <div class="input-desc">在飞牛官方音乐网页端歌手页面的【播放全部】旁添加【📷 更换歌手封面】</div>
-        </label>
+    <!-- 3. 高级与扩展（折叠收纳，按需修改） -->
+    <details class="setting-card" id="setting-advanced">
+      <summary class="setting-card__head">
+        <div class="setting-card__icon">🧩</div>
+        <div>
+          <h3 class="setting-card__title">高级与扩展配置 <span class="badge off">按需修改</span></h3>
+          <p class="setting-card__desc">海报同步行为、图片源密钥与内部服务地址。不清楚作用时保持默认即可。</p>
+        </div>
+        <span class="setting-card__chevron">▼</span>
+      </summary>
+      <div class="setting-card__body">
+        <div class="form-section">
+          <div class="form-section__title">海报同步</div>
+          <div class="form-grid">
+            <label class="f">
+              <span>同步的图片类型</span>
+              <input data-k="image_types" data-array="1" placeholder="Primary,Backdrop,Logo">
+              <div class="input-desc">逗号分隔，支持 Primary（海报）、Backdrop（背景）、Logo</div>
+            </label>
+            <label class="f">
+              <span>轮询间隔（秒）</span>
+              <input type="number" data-k="poll_interval" placeholder="60">
+              <div class="input-desc">定时检查 Emby 变更，默认 60 秒；填 0 表示关闭轮询</div>
+            </label>
+            <label class="f">
+              <span>隐藏无头像演员：同时隐藏幕后人员</span>
+              <select data-k="filter_crew" data-bool="1">
+                <option value="false">否（保留主创，仅隐藏无头像演员）</option>
+                <option value="true">是（彻底隐藏所有无头像演职及幕后人员）</option>
+              </select>
+              <div class="input-desc">影响飞牛影视详情页的演职人员区块</div>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section__title">图片源与出站代理</div>
+          <div class="form-grid">
+            <label class="f">
+              <span>TMDB API Key（可选）</span>
+              <input data-k="tmdb_token" type="password" placeholder="海报搜索切到 TMDB 来源时使用">
+              <div class="input-desc">留空时海报搜索使用飞牛原生多语言来源</div>
+            </label>
+            <label class="f">
+              <span>Fanart API Key（可选）</span>
+              <input data-k="fanart_token" type="password" placeholder="海报搜索切到 Fanart 来源时使用">
+              <div class="input-desc">可前往 fanart.tv 免费申请 Project API Key</div>
+            </label>
+            <label class="f">
+              <span>TMDB 出站代理（可选）</span>
+              <input data-k="tmdb_proxy_url" placeholder="如 http://192.168.1.100:1080">
+              <div class="input-desc">NAS 无法直连 TMDB 时填写，留空表示直连</div>
+            </label>
+            <label class="f">
+              <span>Fanart 出站代理（可选）</span>
+              <input data-k="fanart_proxy_url" placeholder="留空时跟随 TMDB 代理">
+              <div class="input-desc">NAS 无法直连 Fanart 时填写</div>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section__title">内部服务地址</div>
+          <div class="form-grid">
+            <label class="f">
+              <span>飞牛影视服务地址</span>
+              <input data-k="media_base" placeholder="http://127.0.0.1:5666">
+              <div class="input-desc">同机运行请保持默认 <code>http://127.0.0.1:5666</code></div>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="setting-card__foot">
+        <span class="muted">改动需保存后才会写入配置</span>
+        <span class="spacer"></span>
+        <button class="btn" id="test-media">测试飞牛影视连接</button>
       </div>
     </details>
 
     <!-- 底部固定保存栏 -->
     <div class="settings-save-bar">
-      <div class="desc" style="margin:0">所有设置保存后，已启用的功能将自动热更新同步。</div>
-      <button class="btn primary" id="save-config" style="padding:8px 24px;font-size:14px">
+      <div>
+        <div style="font-size:13.5px;font-weight:600;margin-bottom:2px">保存全部设置</div>
+        <div class="muted">已启用的功能会立即热更新，无需重装应用。</div>
+      </div>
+      <button class="btn primary" id="save-config" style="padding:9px 26px;font-size:14px;min-width:150px">
         <span>💾 保存全部设置</span>
       </button>
     </div>
@@ -1259,8 +1458,11 @@ function patchCard(p) {
       <button class="btn btn-sm primary-ghost" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 导入封面库，已是最新的会自动跳过">
         导入本地封面${hasLocal ? ` (${hasLocal})` : ''}
       </button>
-      <button class="btn btn-sm" data-act="music-force-refresh" data-id="${m.id}" title="用其他软件改过歌手图片后，忽略时间戳全量重导一次">
-        强制刷新
+      <button class="btn btn-sm" data-act="music-force-refresh" data-id="${m.id}" title="忽略时间戳，把本地 artist.jpg 全部重新导入一遍（只影响歌手封面，不动曲目信息）">
+        重导本地封面
+      </button>
+      <button class="btn btn-sm" data-act="music-metadata-drift" data-id="${m.id}" title="对比文件内嵌标签与飞牛库里的值，找出被外部软件改过、但飞牛没同步的曲目">
+        检测元数据差异
       </button>
       <button class="btn btn-sm ghost" data-act="music-open-web" data-id="${m.id}" title="前往飞牛音乐 Web 端使用原生管理中心">
         打开音乐管理
@@ -1414,9 +1616,10 @@ function highlightLog(text) {
 
 async function loadEnv() {
   const env = await api('/api/env');
-  $('#env-view').innerHTML = Object.entries(env)
-    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
-  $('#ver').textContent = 'v' + env.app_version + (env.is_root ? ' · root' : '');
+  // 面板只取版本号渲染左上角徽标。运行环境明细属于排障信息，
+  // 需要时用 `fntools doctor` 看（比界面里那几行更全），不再占用首页版面；
+  // 徽标也不再附带运行身份（root）—— 那同样是排障信息，不是日常要读的。
+  $('#ver').textContent = 'v' + env.app_version;
 }
 
 /* ---------- Tab 切换辅助 ---------- */
@@ -1426,7 +1629,6 @@ function switchTab(tabName) {
     $('#tab-' + t).classList.toggle('hidden', t !== tabName));
   if (tabName === 'backups') loadBackups();
   if (tabName === 'logs') loadLogs();
-  if (tabName === 'env') loadEnv();
 }
 
 /* ---------- 统一事件处理 ---------- */
@@ -1566,13 +1768,31 @@ document.addEventListener('click', async (e) => {
     } finally {
       actBtn.disabled = false;
     }
+  } else if (act === 'music-metadata-drift') {
+    const label = actBtn.textContent;
+    actBtn.disabled = true;
+    actBtn.textContent = '检测中…';
+    toast('正在对比文件内嵌标签与飞牛库里的值，请稍候…', '');
+    try {
+      const r = await api('/api/patch-custom/music-artist-enhancer/metadata-drift');
+      if (!r.ok) throw new Error(r.error || '检测失败');
+      showMetadataDrift(r.data);
+    } catch (err) {
+      toast('检测失败：' + (err.message || err), 'err');
+    } finally {
+      actBtn.disabled = false;
+      actBtn.textContent = label;
+    }
   } else if (act === 'music-import-local' || act === 'music-force-refresh') {
     const force = act === 'music-force-refresh';
     if (force && !await askConfirm({
-    title: '强制刷新本地封面',
+    title: '重导本地封面',
     desc: '忽略时间戳，把本地 artist.jpg 全部重新导入一遍。',
-    list: ['适用于用其他软件改过歌手图片，但这里仍显示旧封面', '已是最新的歌手会一并重导，耗时略长'],
-    confirmText: '强制刷新',
+    list: [
+      '只处理歌手封面，不改动曲目标题 / 歌手 / 风格等内嵌信息',
+      '已是最新的歌手会一并重导，耗时略长',
+    ],
+    confirmText: '重导封面',
   })) {
       return;
     }
@@ -1698,7 +1918,12 @@ $('#refresh').onclick = async () => {
 
 $('#save-config').onclick = async () => {
   const btn = $('#save-config');
+  // 保存会连带重新应用已启用的补丁，可能要好几秒 ——
+  // 只禁用按钮不给文字反馈，用户会以为没点上（提交反馈是表单类交互的硬要求）。
+  const label = btn.querySelector('span') || btn;
+  const original = label.textContent;
   btn.disabled = true;
+  label.textContent = '⏳ 正在保存…';
   try {
     const data = collectConfigFromTabs();
     const r = await api('/api/config', { method: 'POST', body: data });
@@ -1710,6 +1935,7 @@ $('#save-config').onclick = async () => {
       // 自动检查是否有启用的补丁需要热重载（例如 hide-no-avatar-actors 的 filter_crew 改变）
       const activeInjects = PATCHES.filter(p => p.status?.enabled);
       if (activeInjects.length > 0) {
+        label.textContent = '⏳ 同步已启用功能…';
         toast('正在为已启用功能同步最新设置...', 'ok');
         for (const p of activeInjects) {
           await api(`/api/patches/${p.meta.id}/enable`, { method: 'POST', body: {} });
@@ -1724,6 +1950,7 @@ $('#save-config').onclick = async () => {
     toast('保存发生异常：' + err, 'err');
   } finally {
     btn.disabled = false;
+    label.textContent = original;
   }
 };
 
@@ -1790,15 +2017,177 @@ function showDiagnose(r) {
       display:flex;align-items:center;justify-content:center" onclick="this.parentNode.remove()">
     <div class="card" style="max-width:640px;width:90%;margin:0;box-shadow:var(--shadow)" onclick="event.stopPropagation()">
       <h2>匹配诊断结果</h2>${html}
-      <div class="row" style="margin-top:14px"><button class="btn primary" onclick="this.closest('div[style]').parentNode.remove()">关闭</button></div>
+      <div class="row" style="margin-top:14px"><button class="btn primary" onclick="this.closest('.card').parentNode.remove()">关闭</button></div>
     </div></div>`;
   document.body.appendChild(el);
+}
+
+/* 读取飞牛音乐的登录令牌。
+   cookie 的 domain 是 NAS 地址、path=/，所以面板页（不同端口）也能读到；
+   它只在跳转到本机服务时随请求带一次，不写入任何存储。 */
+function readMusicToken() {
+  const m = document.cookie.match(/(?:^|;\s*)music-token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+/* 把选中的曲目刷成文件里的标签值。
+   走飞牛自己的「更新曲目元数据」接口 —— 更新的是同一条 track 记录，
+   所以收藏（favorite_track）、播放历史（play_history）、歌单引用都不受影响；
+   封面与碟号/曲号也是原值回传，不会被顺手清掉。 */
+async function refreshDriftedMetadata(items, btn) {
+  const guids = items.map(i => i.guid).filter(Boolean);
+  if (!guids.length) return;
+  if (!await askConfirm({
+    title: '刷新元数据',
+    desc: `把选中的 ${guids.length} 个曲目刷成文件里的内嵌信息。`,
+    list: [
+      '只更新标题 / 专辑 / 艺术家 / 风格',
+      '收藏、播放历史、自建歌单都不受影响（曲目记录本身不变）',
+      '封面不会被改动',
+    ],
+    note: '文件里写了、但飞牛库里还没有的艺术家或风格不会自动创建，会在结果里列出来。',
+    confirmText: '开始刷新',
+  })) return;
+
+  const token = readMusicToken();
+  if (!token) {
+    toast('没读到飞牛音乐的登录令牌 —— 请先在浏览器里打开并登录一次飞牛音乐，再回来刷新', 'err');
+    return;
+  }
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '刷新中…';
+  try {
+    const r = await api('/api/patch-custom/music-artist-enhancer/refresh-metadata', {
+      method: 'POST',
+      body: { guids, token },
+    });
+    const d = r.data || {};
+    if (!r.ok) throw new Error(r.error || d.error || '刷新失败');
+    const missed = (d.missing_names || []).length
+      ? `；库中还没有：${d.missing_names.slice(0, 6).join('、')}${d.missing_names.length > 6 ? ' 等' : ''}`
+      : '';
+    toast(`已刷新 ${d.refreshed || 0} / ${d.requested || 0} 个曲目${missed}`,
+          (d.failed && d.failed.length) ? 'err' : 'ok');
+    if (d.failed && d.failed.length) {
+      console.warn('[FnTools] 刷新失败的曲目：', d.failed);
+    }
+    btn.textContent = '刷新完成';
+    setTimeout(() => { btn.disabled = false; btn.textContent = label; }, 2500);
+    toast('刷新飞牛音乐页面（F5）即可看到新信息', 'ok');
+  } catch (err) {
+    toast('刷新失败：' + (err.message || err), 'err');
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+/* ---------- 元数据差异清单 ----------
+   背景（NAS 实测确认）：飞牛的「扫描音乐库」只做「文件系统 ↔ 数据库」的增删对比 ——
+   文件不在库就新建解析、文件消失就删记录，而**已入库的文件一律跳过重新解析**，
+   判据与 size / hash / mtime 都无关。所以用外部软件改完内嵌标签后，
+   无论点多少次扫描，界面都还是旧值。
+   差异只能自己比出来：读文件标签 → 与库里的值对照 → 列给用户看。 */
+function showMetadataDrift(data) {
+  const items = data.items || [];
+  const stats = `检查 ${data.checked} 个文件（跳过 ${data.skipped} 个未改动的），`
+    + `发现 <b>${data.drifted}</b> 个与库中不一致 · 耗时 ${(data.elapsed_ms / 1000).toFixed(1)}s`;
+  // 读不出标签的文件数必须显示：否则 ffprobe 缺失/全部读取失败时，
+  // 界面会显示「未发现差异 🎉」，把「工具没工作」伪装成「标签没问题」。
+  const unreadable = data.unreadable || 0;
+  const warn = unreadable
+    ? `<div style="padding:10px 12px;border-radius:8px;background:var(--warn-subtle);border:1px solid var(--warn);color:var(--fg);font-size:12.5px">
+         有 <b>${unreadable}</b> 个文件读不出内嵌标签（格式不支持 / 权限不足 / 文件损坏），
+         它们<b>未参与比对</b>，所以「未发现差异」不代表这些文件没问题。
+       </div>`
+    : '';
+  const rows = items.map(it => {
+    const first = it.diffs[0];
+    const extra = it.diffs.slice(1)
+      .map(d => `<div class="muted" style="font-size:12px;margin-top:2px">${esc(d.field)}：「${esc(d.db)}」→「${esc(d.file)}」</div>`)
+      .join('');
+    return `<tr>
+      <td>
+        <div style="font-weight:600">${esc(it.title)}</div>
+        <div class="muted" style="font-size:11.5px;word-break:break-all">${esc(it.path)}</div>
+        ${extra}
+      </td>
+      <td style="white-space:nowrap">${esc(first.field)}</td>
+      <td class="muted">${esc(first.db) || '<i>（空）</i>'}</td>
+      <td><b>${esc(first.file) || '<i>（空）</i>'}</b></td>
+    </tr>`;
+  }).join('');
+
+  const body = items.length
+    ? `<div style="overflow:auto;flex:1;border:1px solid var(--line);border-radius:8px">
+         <table style="margin:0">
+           <thead><tr><th style="width:auto">曲目</th><th>字段</th><th>飞牛库里的值</th><th>文件内嵌标签</th></tr></thead>
+           <tbody>${rows}</tbody>
+         </table>
+       </div>`
+    : `<div style="padding:28px;text-align:center;color:var(--fg2)">
+         <div style="font-size:15px;margin-bottom:6px">未发现差异 🎉</div>
+         <div class="muted">${data.full
+            ? '已全库逐个读取内嵌标签，库里都是最新的。'
+            : '默认只检查了「文件比库记录更新」的曲目。如果确定改过标签却没有检出，可以点下方「全量检查」逐个比对全部文件（约需几分钟）。'}</div>
+       </div>`;
+
+  const mask = document.createElement('div');
+  mask.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:999;'
+    + 'display:flex;align-items:center;justify-content:center;padding:24px';
+  mask.onclick = () => mask.remove();
+  mask.innerHTML = `
+    <div class="card" style="max-width:920px;width:100%;max-height:82vh;margin:0;display:flex;flex-direction:column;gap:12px"
+         onclick="event.stopPropagation()">
+      <div>
+        <h2 style="margin:0 0 4px"><span class="icon">🔍</span> 元数据差异检测</h2>
+        <div class="desc" style="margin:0">对比「文件内嵌标签」与「飞牛音乐库里的值」。</div>
+      </div>
+      <div class="muted">${stats}${data.full ? ' · 全量模式' : ''}</div>
+      ${warn}
+      ${body}
+      <div class="muted" style="line-height:1.6">
+        飞牛的「扫描音乐库」不会重新解析已入库的文件，所以这些差异<b>点多少次扫描都不会消失</b>。
+      </div>
+      <div class="row" style="justify-content:flex-end">
+        ${items.length ? '<button class="btn primary" id="drift-refresh">刷新这些曲目</button>' : ''}
+        ${data.full ? '' : '<button class="btn ghost" id="drift-full">全量检查</button>'}
+        <button class="btn ghost" id="drift-close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector('#drift-close').onclick = () => mask.remove();
+
+  const refreshBtn = mask.querySelector('#drift-refresh');
+  if (refreshBtn) refreshBtn.onclick = () => refreshDriftedMetadata(items, refreshBtn);
+
+  const fullBtn = mask.querySelector('#drift-full');
+  if (fullBtn) {
+    fullBtn.onclick = async () => {
+      fullBtn.disabled = true;
+      fullBtn.textContent = '全量检查中…（可能几分钟）';
+      try {
+        const r = await api('/api/patch-custom/music-artist-enhancer/metadata-drift?full=1');
+        if (!r.ok) throw new Error(r.error || '检测失败');
+        mask.remove();
+        showMetadataDrift(r.data);
+      } catch (err) {
+        toast('全量检查失败：' + (err.message || err), 'err');
+        fullBtn.disabled = false;
+        fullBtn.textContent = '全量检查';
+      }
+    };
+  }
 }
 
 /* ---------- 飞牛音乐歌手封面管理弹窗 ---------- */
 async function showMusicManageModal() {
   const overlay = document.createElement('div');
   overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:999;display:flex;align-items:center;justify-content:center;';
+  // 用 data 属性标记遮罩：cssText 赋值后浏览器会把内联样式序列化成
+  // "position: fixed"（带空格），早先按无空格子串写的属性选择器永远匹配不到，
+  // 导致 ✕ 按钮 closest() 返回 null、抛错且弹窗关不掉。
+  overlay.dataset.fnModal = 'music-manage';
   overlay.onclick = () => overlay.remove();
 
   overlay.innerHTML = `
@@ -1807,7 +2196,7 @@ async function showMusicManageModal() {
         <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px">
           <span>🎵</span> 飞牛音乐歌手封面管理
         </h2>
-        <button class="btn btn-sm ghost" style="padding:4px 8px;font-size:18px" onclick="this.closest('div[style*=\\'position:fixed\\']').remove()">✕</button>
+        <button class="btn btn-sm ghost" style="padding:4px 8px;font-size:18px" onclick="this.closest('[data-fn-modal]').remove()">✕</button>
       </div>
 
       <div style="display:grid;grid-template-columns:300px 1fr;flex:1;overflow:hidden">
@@ -1909,8 +2298,8 @@ async function showMusicManageModal() {
       <!-- 在线搜图与设为封面 -->
       <div style="display:flex;flex-direction:column;gap:10px">
         <div style="display:flex;gap:8px;align-items:center">
-          <input type="text" id="detail-search-kw" value="${esc(art.name)}" placeholder="搜索歌手图片..." style="flex:1;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
-          <select id="detail-search-platform" style="padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+          <input type="text" id="detail-search-kw" value="${esc(art.name)}" placeholder="搜索歌手图片..." style="flex:1 1 auto;min-width:0;width:auto;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+          <select id="detail-search-platform" style="flex:0 0 auto;width:auto;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
             <option value="all">全平台 (网易/QQ/酷狗)</option>
             <option value="kugou">酷狗音乐</option>
             <option value="netease">网易云音乐</option>
@@ -1921,7 +2310,7 @@ async function showMusicManageModal() {
 
         <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-dim)">
           <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
-            <input type="checkbox" id="detail-save-local-check" checked>
+            <input type="checkbox" id="detail-save-local-check" style="flex:0 0 auto;width:auto;height:auto" checked>
             <span>选图保存时同步写入本地 ${esc(art.artist_dir ? art.artist_dir + '/artist.jpg' : 'artist.jpg')}</span>
           </label>
         </div>
@@ -2068,54 +2457,71 @@ function hideBootMask() {
 /* ---------- 版本漂移监视：装好新版本但服务仍是旧代码 ----------
    飞牛装完新包会自行拉起服务，可能与升级回调里的重启互相覆盖，
    结果进程仍加载旧代码：应用中心显示新版本，面板却还是旧版本号。
-   服务端已能自愈（自动退出让平台重拉），面板负责把状态说清楚并提供手动入口。 */
+   服务端有自愈线程（检测到代码指纹变化即重启），但自愈有轮询间隔，
+   用户在这个窗口里打开面板就会看到「需要重启」—— 长得像出错了。
+   这里改成：发现漂移先给一句「正在自动应用」的轻提示并自动重启，
+   只有自动重启迟迟不生效时才把按钮交回给用户。 */
 let versionTimer = null;
+let driftAutoApplied = false;      // 本轮漂移是否已自动处理过
 
-function showVersionBanner(runningVersion, codeVersion) {
-  if ($('#version-banner')) return;
-  const bar = document.createElement('div');
-  bar.id = 'version-banner';
-  bar.style.cssText = [
-    'position:sticky', 'top:0', 'z-index:60',
-    'display:flex', 'align-items:center', 'justify-content:center', 'gap:12px',
-    'flex-wrap:wrap', 'padding:10px 16px',
-    'background:var(--warn-subtle)', 'border-bottom:1px solid var(--warn)',
-    'color:var(--fg)', 'font-size:13px',
-  ].join(';');
-  bar.innerHTML = `
-    <span>⚠️ 已安装新版本 <b>v${esc(codeVersion)}</b>，但服务仍在运行 v${esc(runningVersion)}。</span>
-    <span class="muted">服务会自动重启一次；若一直停在这里，点右侧按钮手动重启。</span>
-    <button class="btn primary btn-sm" id="version-restart-btn">↻ 立即重启服务</button>
-  `;
-  document.body.insertBefore(bar, document.body.firstChild);
+/** 漂移提示条。state='auto' 正在自动应用；'manual' 需要用户介入。 */
+function showVersionBanner(runningVersion, codeVersion, state) {
+  const auto = state !== 'manual';
+  let bar = $('#version-banner');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'version-banner';
+    bar.style.cssText = [
+      'position:sticky', 'top:0', 'z-index:60',
+      'display:flex', 'align-items:center', 'justify-content:center', 'gap:12px',
+      'flex-wrap:wrap', 'padding:10px 16px',
+      'background:var(--warn-subtle)', 'border-bottom:1px solid var(--warn)',
+      'color:var(--fg)', 'font-size:13px',
+    ].join(';');
+    document.body.insertBefore(bar, document.body.firstChild);
+  }
+  const html = auto
+    ? `<span>⏳ 正在自动应用新版本 <b>v${esc(codeVersion)}</b>…</span>
+       <span class="muted">服务重启期间无需操作，恢复后页面会自动刷新。</span>`
+    : `<span>⚠️ 已安装新版本 <b>v${esc(codeVersion)}</b>，但服务仍在运行 v${esc(runningVersion)}。</span>
+       <span class="muted">自动重启未生效，可点右侧按钮手动重启。</span>
+       <button class="btn primary btn-sm" id="version-restart-btn">↻ 立即重启服务</button>`;
+  if (bar.dataset.state === state && bar.innerHTML === html) return;
+  bar.dataset.state = state;
+  bar.innerHTML = html;
+  if (!auto) $('#version-restart-btn').onclick = (e) => manualRestart(e.currentTarget, codeVersion);
+}
 
-  $('#version-restart-btn').onclick = async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    btn.textContent = '正在重启…';
+/** 请求重启并等待新版本上线，成功后整页刷新以加载新的前端资源。 */
+async function restartAndWait(btn, codeVersion) {
+  try {
+    await api('/api/restart', { method: 'POST', body: {} });
+  } catch (err) {
+    // 服务可能重启得很快、连接被直接掐断，这属于预期情况，继续等待即可
+  }
+  // 最多等 40 秒；服务起不来时把入口交回用户
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 1000));
     try {
-      const r = await api('/api/restart', { method: 'POST', body: {} });
-      toast(r.message || '服务正在重启，页面将自动刷新', 'ok');
-      // 服务重启期间轮询，恢复后整页刷新以加载新的前端资源
-      let tries = 0;
-      const wait = setInterval(async () => {
-        tries += 1;
-        try {
-          const res = await fetch('/api/health', { cache: 'no-store' });
-          const health = await res.json();
-          if (health.version === codeVersion) {
-            clearInterval(wait);
-            location.reload();
-          }
-        } catch (err) { /* 服务尚未恢复，继续等待 */ }
-        if (tries > 30) clearInterval(wait);
-      }, 1000);
-    } catch (err) {
-      toast('重启请求失败：' + err.message, 'err');
-      btn.disabled = false;
-      btn.textContent = '↻ 立即重启服务';
-    }
-  };
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      const health = await res.json();
+      if (health.version === codeVersion) {
+        location.reload();
+        return true;
+      }
+    } catch (err) { /* 服务尚未恢复，继续等待 */ }
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '↻ 立即重启服务'; }
+  return false;
+}
+
+async function manualRestart(btn, codeVersion) {
+  btn.disabled = true;
+  btn.textContent = '正在重启…';
+  toast('服务正在重启，页面将在恢复后自动刷新', 'ok');
+  if (!await restartAndWait(btn, codeVersion)) {
+    toast('重启后版本仍未切换，请到应用中心停用再启用一次', 'err');
+  }
 }
 
 function hideVersionBanner() {
@@ -2126,18 +2532,42 @@ function hideVersionBanner() {
 function startVersionWatch() {
   clearInterval(versionTimer);
   const poll = async () => {
+    let health;
     try {
-      const health = await api('/api/health');
-      if (health.restart_required && health.code_version &&
-          health.code_version !== health.version) {
-        showVersionBanner(health.version, health.code_version);
-      } else {
-        hideVersionBanner();
+      health = await api('/api/health');
+    } catch (err) {
+      return;                       // 服务重启中，忽略本轮
+    }
+    const drifted = health.restart_required && health.code_version &&
+      health.code_version !== health.version;
+    if (!drifted) {
+      driftAutoApplied = false;
+      hideVersionBanner();
+      return;
+    }
+    if (driftAutoApplied) {
+      // 已经自动重启过一次仍未切换：多半是自愈和平台重启互相打架，
+      // 不再无限重试，把决定权交回用户。
+      showVersionBanner(health.version, health.code_version, 'manual');
+      return;
+    }
+    driftAutoApplied = true;
+    showVersionBanner(health.version, health.code_version, 'auto');
+    const target = health.code_version;
+    // 先给服务端自愈线程几秒钟（它会在指纹变化后主动重启）；
+    // 仍然没动静才由前端补一次，避免两端同时重启造成端口争抢。
+    setTimeout(async () => {
+      try {
+        const h = await api('/api/health');
+        if (!h.restart_required || h.code_version === h.version) return;
+      } catch (err) {
+        return;                     // 正在重启，说明自愈已生效
       }
-    } catch (err) { /* 服务重启中，忽略 */ }
+      await restartAndWait(null, target);
+    }, 8000);
   };
   poll();
-  versionTimer = setInterval(poll, 15000);
+  versionTimer = setInterval(poll, 5000);
 }
 
 async function boot() {

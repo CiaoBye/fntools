@@ -8,8 +8,23 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 卸载 ====="
 
-    SERVER_DIR="${TRIM_APPDEST}/server"
-    if [ -d "${SERVER_DIR}" ]; then
+    # 与 install/upgrade_callback 保持一致的多候选探测。
+    # 飞牛真实布局是两层：/var/apps/<app>/ 持有 cmd/，而 server/ 在其 target 下，
+    # 回调拿到的若是注册目录，直接拼 /server 会落空并静默跳过回滚 ——
+    # 后果是应用卸载后，系统文件仍停留在打过补丁的状态，而回滚工具已随应用消失。
+    APP_NAME="fntools"
+    APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/${APP_NAME}}"
+    SERVER_DIR=""
+    for cand in \
+        "${APP_DEST}/server" \
+        "${APP_DEST}/target/server" \
+        "/usr/local/apps/@appcenter/${APP_NAME}/server" \
+        "/var/apps/${APP_NAME}/target/server" \
+        "/var/apps/${APP_NAME}/server"; do
+        if [ -d "${cand}" ]; then SERVER_DIR="${cand}"; break; fi
+    done
+
+    if [ -n "${SERVER_DIR}" ] && [ -d "${SERVER_DIR}" ]; then
         PY="$(command -v python3 || echo /usr/bin/python3)"
         if [ -x "${PY}" ]; then
             echo "--- 回滚所有已应用补丁 ---"
@@ -17,7 +32,8 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
             echo "--- 回滚结束 ---"
         fi
     else
-        echo "程序目录已不存在，跳过自动回滚"
+        echo "程序目录已不存在（已探测 5 个候选位置），跳过自动回滚"
+        echo "！注意：补丁可能仍处于已应用状态，恢复系统请重新安装本应用后再执行 rollback-all"
     fi
 
     # 清理外部残留的 systemd 服务

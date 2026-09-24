@@ -1,17 +1,47 @@
 #!/bin/bash
 # 升级后回调：保留数据目录，仅记录版本变化并自检
 
-SERVER_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}/server"
+APP_NAME="fntools"
+APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
 DATA_DIR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/fntools}"
 export TRIM_PKGVAR="${DATA_DIR}"
-export TRIM_APPDEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
+export TRIM_APPDEST="${APP_DEST}"
 LOG="${DATA_DIR}/logs/upgrade.log"
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+
+# ── 路径解析（关键）──────────────────────────────────────────────
+# 飞牛的真实布局是两层（实测）：
+#   /var/apps/<app>/            应用注册目录：cmd/ 与 manifest 在这里
+#   /var/apps/<app>/target ->   实际安装目录：server/ 与 ui/ 在这里
+# 回调拿到的是前者还是后者并不固定，写死其中一种就会落空：
+#   · 只认 $TRIM_APPDEST/cmd/main  → 找不到脚本，「重启以加载新代码」被静默跳过；
+#   · 只认 $TRIM_APPDEST/server    → 目录不存在，start 直接失败。
+# 两种都表现为「升级后版本不更新」，因此这里逐一探测。
+SERVER_DIR=""
+for cand in \
+    "${APP_DEST}/server" \
+    "${APP_DEST}/target/server" \
+    "/usr/local/apps/@appcenter/${APP_NAME}/server" \
+    "/var/apps/${APP_NAME}/target/server" \
+    "/var/apps/${APP_NAME}/server"; do
+    if [ -d "${cand}" ]; then SERVER_DIR="${cand}"; break; fi
+done
+[ -n "${SERVER_DIR}" ] || SERVER_DIR="${APP_DEST}/server"
+
+MAIN=""
+for cand in \
+    "${APP_DEST}/cmd/main" \
+    "/var/apps/${APP_NAME}/cmd/main" \
+    "/usr/local/apps/@appcenter/${APP_NAME}/cmd/main"; do
+    if [ -x "${cand}" ]; then MAIN="${cand}"; break; fi
+done
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 升级 ====="
     echo "旧版本: ${TRIM_OLD_APPVER}  →  新版本: ${TRIM_APPVER}"
     echo "数据与备份目录保持原样：${DATA_DIR}"
+    echo "代码目录: ${SERVER_DIR}"
+    echo "生命周期脚本: ${MAIN:-（未找到）}"
 
     # 清理遗留或外部冲突的 systemd 服务
     if command -v systemctl >/dev/null 2>&1; then
@@ -32,12 +62,11 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
     # ── 重启服务以加载新代码 ──
     # 必须走 restart 而不是 start：start_process 发现「已在运行」会直接跳过，
     # 结果服务继续跑旧代码，用户必须自己停用再启用才生效（历史问题）。
-    MAIN="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}/cmd/main"
-    if [ -x "${MAIN}" ]; then
+    if [ -n "${MAIN}" ]; then
         echo "── 重启服务以应用新版本 ──"
-        bash "${MAIN}" restart 2>&1
+        TRIM_APPDEST="${SERVER_DIR%/server}" bash "${MAIN}" restart 2>&1
     else
-        echo "！未找到生命周期脚本 ${MAIN}，跳过重启"
+        echo "！未找到生命周期脚本 cmd/main，跳过重启"
     fi
 
     # ── 校验运行版本是否已切换 ──

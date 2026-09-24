@@ -645,11 +645,15 @@ def make_server(port: int | None = None) -> ThreadingHTTPServer:
     return httpd
 
 
-def version_watch_loop(interval: int = 30) -> None:
+def version_watch_loop(interval: int = 10) -> None:
     """监视「装好了新版本、但服务还在跑旧代码」，并主动自愈。
 
     场景：飞牛装完新包不一定重启服务，于是进程继续加载旧代码 ——
     表现为「装完新版本，面板还是旧版本号，必须手动停用再启用」。
+
+    轮询间隔取 10 秒：指纹只读 7 个源码文件（约 200KB），开销可以忽略，
+    而间隔越长，「装完到生效」之间那段用户能看见的空窗就越长
+    （面板会显示「需要重启服务」的提示）。
 
     判据用**代码内容指纹**而不是版本号：
     版本号依赖「找到安装清单」，而清单位置不固定（实测 @appcenter/fntools 下没有
@@ -713,8 +717,11 @@ def version_watch_loop(interval: int = 30) -> None:
                         ["/bin/bash", str(script), "restart"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         start_new_session=True,
+                        # TRIM_APPDEST 必须是**代码根**（…/fntools，其下含 server/），
+                        # 而不是脚本所在目录：注册目录 /var/apps/<app> 下没有 server/，
+                        # 传错会让 restart 只完成 stop、start 因「程序目录不存在」失败。
                         env={**os.environ,
-                             "TRIM_APPDEST": str(script.parent.parent),
+                             "TRIM_APPDEST": str(env.CODE_ROOT),
                              "TRIM_PKGVAR": str(env.PKG_VAR or env.DATA_ROOT)},
                     )
                     _RESTART_ATTEMPT_TS = time.time()

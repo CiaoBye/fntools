@@ -6,7 +6,6 @@
 
 APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
-SERVER_DIR="${APP_DEST}/server"
 DATA_DIR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/fntools}"
 LOG_FILE="${DATA_DIR}/logs/lifecycle.log"
 PID_FILE="${DATA_DIR}/app.pid"
@@ -14,6 +13,30 @@ ERR_FILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
 PORT="${TRIM_SERVICE_PORT:-18080}"
 PYTHON="$(command -v python3 || echo /usr/bin/python3)"
 
+# 解析真正的代码目录。
+# 飞牛的真实布局是两层（实测）：
+#   /var/apps/<app>/            应用注册目录：cmd/ 与 manifest 在这里
+#   /var/apps/<app>/target ->   实际安装目录：server/ 与 ui/ 在这里
+# 平台在回调里给的 TRIM_APPDEST 可能是前者，直接拼 /server 会得到不存在的路径，
+# 于是「重启」只完成了 stop、start 直接失败 —— 表面现象却是「升级后版本不更新」。
+resolve_server_dir() {
+    local cand
+    for cand in \
+        "${APP_DEST}/server" \
+        "${APP_DEST}/target/server" \
+        "/usr/local/apps/@appcenter/${APP_NAME}/server" \
+        "/var/apps/${APP_NAME}/target/server" \
+        "/var/apps/${APP_NAME}/server"; do
+        if [ -d "${cand}" ]; then
+            printf "%s" "${cand}"
+            return 0
+        fi
+    done
+    printf "%s" "${APP_DEST}/server"
+    return 1
+}
+
+SERVER_DIR="$(resolve_server_dir)"
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
 
 log_msg() {
@@ -191,9 +214,18 @@ stop_process() {
         fi
     fi
     if ! check_process "${pid}"; then
+        # pidfile 陈旧（服务被平台直接拉起过、或上次是 os._exit 退出没清 pidfile）时
+        # **不能直接返回**：端口上很可能还活着一个我们没记录的 server.py。
+        # 不杀掉它，紧接着的 start 会通过 find_running_server_pid 认领它并「跳过启动」，
+        # restart 就静默失效了 —— 正是「装完新版本要手动停用再启用才生效」的老毛病。
         rm -f "${PID_FILE}"
-        log_msg "进程 ${pid} 不存在，已清理 pidfile"
-        return 0
+        log_msg "pidfile 中的进程 ${pid} 不存在，改为探测实际运行中的 server.py"
+        pid="$(find_running_server_pid)"
+        if [ -z "${pid}" ]; then
+            log_msg "未发现运行中的 server.py，判定为已停止"
+            return 0
+        fi
+        log_msg "发现运行中的 server.py (${pid})，继续停止"
     fi
 
     log_msg "停止进程 ${pid} ..."
