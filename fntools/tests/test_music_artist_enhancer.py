@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import ssl
 import sys
 import tempfile
 import time
@@ -22,6 +23,7 @@ from patches.music_artist_enhancer import (
     HTML_MARKER_START,
     HTML_MARKER_END,
     search_all_sources,
+    SSL_CONTEXT,
 )
 
 
@@ -29,6 +31,13 @@ class TestMusicArtistEnhancer(unittest.TestCase):
     def setUp(self):
         self.patch = MusicArtistEnhancer()
         self.tmp_dir = tempfile.mkdtemp(prefix="fntools-music-test-")
+        self._env_patches = [
+            patch("core.env.DATA_ROOT", Path(self.tmp_dir) / "fntools-data"),
+            patch("core.env.BACKUP_DIR", Path(self.tmp_dir) / "fntools-data" / "backups"),
+            patch("core.env.LOG_DIR", Path(self.tmp_dir) / "fntools-data" / "logs"),
+        ]
+        for env_patch in self._env_patches:
+            env_patch.start()
         self.db_path = Path(self.tmp_dir) / "music.db"
         self.cover_root = Path(self.tmp_dir) / "cover" / "artist"
         self.cover_root.mkdir(parents=True, exist_ok=True)
@@ -40,6 +49,8 @@ class TestMusicArtistEnhancer(unittest.TestCase):
         self._init_mock_db()
 
     def tearDown(self):
+        for env_patch in reversed(self._env_patches):
+            env_patch.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def _init_mock_db(self):
@@ -140,6 +151,10 @@ class TestMusicArtistEnhancer(unittest.TestCase):
         self.assertIn(HTML_MARKER_END, tag)
         self.assertIn(":18080/api/patch-custom/music-artist-enhancer/script.js", tag)
 
+    def test_online_image_requests_verify_tls(self):
+        self.assertTrue(SSL_CONTEXT.check_hostname)
+        self.assertEqual(SSL_CONTEXT.verify_mode, ssl.CERT_REQUIRED)
+
     def test_collect_artists_with_local_artist_jpg(self):
         with sqlite3.connect(str(self.db_path)) as conn:
             artists_map = self.patch._collect_artists_with_dirs(conn)
@@ -209,6 +224,22 @@ class TestMusicArtistEnhancer(unittest.TestCase):
                 guid = conn.execute("SELECT cover_guid FROM artist WHERE id = 1").fetchone()[0]
             stored = self.cover_root / guid[:2] / guid
             self.assertEqual(stored.read_bytes(), new_bytes, "封面库应更新为外部改动后的图片")
+
+    def test_single_import_does_not_touch_another_artist(self):
+        other_cover = self.media_dir / "周杰伦" / "artist.jpg"
+        other_cover.write_bytes(self.fake_jpg_bytes + b"other")
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
+             patch.object(self.patch, "_find_cover_root", return_value=self.cover_root):
+            code, response = self.patch.handle_request(
+                "POST", "/scan-import-local", {"artist_id": 1})
+        self.assertEqual(code, 200)
+        self.assertEqual(response["data"]["total_artists"], 1)
+        self.assertEqual(response["data"]["imported_count"], 1)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            self.assertIsNotNone(conn.execute(
+                "SELECT cover_guid FROM artist WHERE id = 1").fetchone()[0])
+            self.assertIsNone(conn.execute(
+                "SELECT cover_guid FROM artist WHERE id = 2").fetchone()[0])
 
     def test_diagnose_reports_missing_environment(self):
         """体检报告必须结构完整，并在缺数据库时给出结论与提示。"""
@@ -363,6 +394,38 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             local_art_jpg = self.media_dir / "周杰伦" / "artist.jpg"
             self.assertTrue(local_art_jpg.is_file())
             self.assertEqual(local_art_jpg.read_bytes(), new_cover_bytes)
+            self.assertEqual(local_art_jpg.stat().st_mode & 0o777, 0o644)
+            self.assertTrue((Path(self.tmp_dir) / "fntools-data" / "backups"
+                             / f"{res['local_backup_id']}.json").is_file())
+
+    def test_local_write_setting_is_enforced_and_old_cover_is_recoverable(self):
+        before = self.artist1_cover.read_bytes()
+        self.artist1_cover.chmod(0o666)
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
+             patch.object(self.patch, "_find_cover_root", return_value=self.cover_root), \
+             patch("patches.music_artist_enhancer._store.CONFIG.get", return_value=False):
+            disabled = self.patch.save_artist_cover(
+                artist_id=1, image_bytes=b"new-cover", save_local=True)
+            code, status = self.patch.handle_request("GET", "/status", {})
+        self.assertEqual(code, 200)
+        self.assertFalse(status["save_local_artist_jpg"])
+        self.assertIsNone(disabled["saved_local_path"])
+        self.assertEqual(self.artist1_cover.read_bytes(), before)
+
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
+             patch.object(self.patch, "_find_cover_root", return_value=self.cover_root), \
+             patch("patches.music_artist_enhancer._store.CONFIG.get", return_value=True):
+            enabled = self.patch.save_artist_cover(
+                artist_id=1, image_bytes=b"new-cover", save_local=True)
+        self.assertEqual(self.artist1_cover.read_bytes(), b"new-cover")
+        self.assertEqual(self.artist1_cover.stat().st_mode & 0o777, 0o644)
+        from core.backup import BackupManager, find_record
+        record = find_record(enabled["local_backup_id"])
+        self.assertIsNotNone(record)
+        manager = BackupManager.__new__(BackupManager)
+        manager.record = record
+        self.assertFalse(manager.rollback()["skipped"])
+        self.assertEqual(self.artist1_cover.read_bytes(), before)
 
     def test_apply_and_revert_web_html(self):
         ctx = PatchContext(
@@ -382,6 +445,16 @@ class TestMusicArtistEnhancer(unittest.TestCase):
         self.assertIn(HTML_MARKER_START, html_after)
         self.assertIn("18080/api/patch-custom/music-artist-enhancer/script.js", html_after)
 
+        # 设置关闭时重新应用，必须清除已经注入的脚本。
+        disabled_ctx = PatchContext(
+            dry_run=False,
+            settings={**ctx.settings, "inject_web_button": False},
+        )
+        disabled = self.patch.apply(disabled_ctx)
+        self.assertTrue(disabled.ok)
+        self.assertNotIn(HTML_MARKER_START, self.html_path.read_text(encoding="utf-8"))
+
+        self.patch.apply(ctx)
         # Revert
         rev_res = self.patch.revert(ctx)
         self.assertTrue(rev_res.ok)
@@ -487,6 +560,61 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             code, r_data = self.patch.handle_request("POST", "/revert-album-artists", {})
             self.assertEqual(code, 200)
             self.assertTrue(r_data["ok"])
+
+    def test_revert_keeps_new_library_rows_and_undoes_album_fill(self):
+        # 让对齐先产生新补的 album_artist 行。
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("DELETE FROM album_artist WHERE album_id = 301")
+            conn.execute("INSERT INTO artist (id, guid, name) VALUES (3, 'g3', '新入库歌手')")
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            aligned = self.patch.align_album_artists()
+            self.assertTrue(aligned["ok"])
+            with sqlite3.connect(str(self.db_path)) as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM album_artist WHERE album_id = 301").fetchone()[0], 1)
+                # 模拟对齐后又正常入库的新歌手、曲目与曲目关联。
+                conn.execute("INSERT INTO artist (id, guid, name) VALUES (4, 'g4', '后续歌手')")
+                conn.execute("INSERT INTO track (id, album_id, title) VALUES (204, 302, '后续曲目')")
+                conn.execute("INSERT INTO track_artist (track_id, artist_id) VALUES (204, 4)")
+            restored = self.patch.revert_album_artists()
+        self.assertTrue(restored["ok"], restored)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM album_artist WHERE album_id = 301").fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT name FROM artist WHERE id = 4").fetchone()[0], "后续歌手")
+            self.assertEqual(conn.execute(
+                "SELECT artist_id FROM track_artist WHERE track_id = 204").fetchone()[0], 4)
+
+    def test_align_preserves_artist_unrelated_to_changed_tracks(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("INSERT INTO artist (id, guid, name) VALUES (3, 'g3', '待入库歌手')")
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            result = self.patch.align_album_artists()
+        self.assertTrue(result["ok"])
+        with sqlite3.connect(str(self.db_path)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT name FROM artist WHERE id = 3").fetchone()[0], "待入库歌手")
+
+    def test_revert_skips_track_changed_after_alignment(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("INSERT INTO artist (id, guid, name) VALUES (3, 'g3', '客串')")
+            conn.execute("INSERT INTO album (id, name) VALUES (303, '合唱')")
+            conn.execute("INSERT INTO album_artist (album_id, artist_id) VALUES (303, 1)")
+            conn.execute("INSERT INTO track (id, album_id, title) VALUES (203, 303, '合唱曲')")
+            conn.execute("INSERT INTO track_artist (track_id, artist_id) VALUES (203, 1)")
+            conn.execute("INSERT INTO track_artist (track_id, artist_id) VALUES (203, 3)")
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self.assertTrue(self.patch.align_album_artists()["ok"])
+            with sqlite3.connect(str(self.db_path)) as conn:
+                conn.execute("INSERT INTO track_artist (track_id, artist_id) VALUES (203, 2)")
+            result = self.patch.revert_album_artists()
+        self.assertFalse(result["ok"])
+        self.assertGreater(result["pending_count"], 0)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            artists = [r[0] for r in conn.execute(
+                "SELECT artist_id FROM track_artist WHERE track_id = 203")]
+        self.assertIn(2, artists, "后续编辑不得被还原覆盖")
 
 
 if __name__ == "__main__":

@@ -23,17 +23,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from clients.emby import EmbyClient, EmbyItem, parse_webhook
+from clients.emby import EmbyClient, EmbyFetchError, EmbyItem, parse_webhook
 from clients.media import MediaClient, base_from_host, discover_local_token
 from core import log as _log
 from core import store as _store
@@ -41,6 +41,7 @@ from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
 
 
 class EmbyPosterSync(Patch):
+    _webhook_lock = threading.RLock()
     meta = PatchMeta(
         id="emby-poster-sync",
         name="Emby 海报同步到飞牛影视",
@@ -179,7 +180,7 @@ class EmbyPosterSync(Patch):
             # 记录 webhook token（供 Emby 回调使用）
             token = cfg.get("webhook_token") or _store.CONFIG.get("webhook_token")
             if not token:
-                token = hashlib.sha256(f"{time.time()}-{self.meta.id}".encode()).hexdigest()[:24]
+                token = secrets.token_urlsafe(24)
                 _store.CONFIG.set("webhook_token", token)
 
             # 尝试静默在 Emby 端注册 Webhook
@@ -221,8 +222,10 @@ class EmbyPosterSync(Patch):
                            warnings=warnings)
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
-        self._stop_worker()
-        _store.set_patch_state(self.meta.id, enabled=False)
+        # Wait for any in-flight webhook to finish before reporting disabled.
+        with self._webhook_lock:
+            self._stop_worker()
+            _store.set_patch_state(self.meta.id, enabled=False)
         return ApplyResult(ok=True, message="海报同步已停用（已同步的远端图片不会自动恢复）")
 
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
@@ -300,18 +303,34 @@ class EmbyPosterSync(Patch):
             stop.wait(interval)
 
     # ---- 核心业务 -----------------------------------------------------------
-    def poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False) -> dict:
+    def poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False,
+                  force: bool = False) -> dict:
         """扫描 Emby 的图片版本标记，与上次记录对比，变化则同步。
 
         ignore_first_run=True 时不做"首次只建基线"的抑制（供强制扫描使用）。
         """
         cfg = _store.CONFIG.all()
+        if cfg.get("sync_enabled") is False and not dry_run:
+            return {"ok": False, "checked": 0, "changed": 0, "synced": [],
+                    "errors": [], "message": "海报同步配置已关闭"}
         emby = self._emby(cfg)
         media = self._media(cfg)
         st = _store.patch_state(self.meta.id)
         seen: dict[str, dict] = st.get("emby_tags") or {}
+        compare_seen = {} if force else seen
 
-        items = emby.items(item_types="Movie,Series,BoxSet", limit=2000)
+        try:
+            items = emby.items(item_types="Movie,Series,BoxSet", limit=2000,
+                               strict=True)
+        except EmbyFetchError as exc:
+            _log.warn(f"Emby 扫描失败，保留原同步基线：{exc}", tag=self.meta.id)
+            return {"ok": False, "checked": 0, "changed": 0, "synced": [],
+                    "errors": [{"error": str(exc)}], "message": "Emby 扫描失败，已保留原基线"}
+        if not items and (seen or st.get("poll_pending")):
+            _log.warn("Emby 意外返回空媒体库，保留原同步基线", tag=self.meta.id)
+            return {"ok": False, "checked": 0, "changed": 0, "synced": [],
+                    "errors": [{"error": "Emby 意外返回空媒体库"}],
+                    "message": "Emby 返回空库，已保留原基线"}
         changed: list[EmbyItem] = []
         new_seen: dict[str, dict] = {}
         for it in items:
@@ -319,7 +338,7 @@ class EmbyPosterSync(Patch):
             tags = {t: it.tag_of(t) for t in (cfg.get("image_types")
                                               or ["Primary", "Backdrop"])}
             new_seen[key] = {"name": it.name, "tags": tags, "type": it.item_type}
-            if seen.get(key, {}).get("tags") != tags:
+            if compare_seen.get(key, {}).get("tags") != tags:
                 changed.append(it)
 
         result: dict[str, Any] = {"checked": len(items), "changed": len(changed),
@@ -329,7 +348,7 @@ class EmbyPosterSync(Patch):
         #   baseline（默认）= 只记录当前基线，不主动同步
         #   sync           = 首次即全量对齐
         # ignore_first_run=True 时跳过该策略（供"强制扫描"使用）
-        if not seen and not st.get("poll_pending") and not ignore_first_run:
+        if not compare_seen and not st.get("poll_pending") and not (ignore_first_run or force):
             mode = (cfg.get("first_run_mode") or "baseline").lower()
             result["first_run"] = True
             result["first_run_mode"] = mode
@@ -394,13 +413,17 @@ class EmbyPosterSync(Patch):
         Webhook 是外部回调，任何异常都必须被吞掉并转成结果对象 ——
         否则 Emby 会看到 5xx，还可能触发它的重试风暴。
         """
-        try:
-            return self._handle_webhook_inner(payload)
-        except Exception as exc:
-            _log.error(f"处理 webhook 异常：{exc}", tag=self.meta.id)
-            import traceback
-            _log.error(traceback.format_exc()[-800:], tag=self.meta.id)
-            return {"ok": False, "message": f"处理异常：{exc}"}
+        with self._webhook_lock:
+            if (not _store.patch_state(self.meta.id).get("enabled") or
+                    _store.CONFIG.get("sync_enabled") is False):
+                return {"ok": False, "message": "海报同步补丁未启用"}
+            try:
+                return self._handle_webhook_inner(payload)
+            except Exception as exc:
+                _log.error(f"处理 webhook 异常：{exc}", tag=self.meta.id)
+                import traceback
+                _log.error(traceback.format_exc()[-800:], tag=self.meta.id)
+                return {"ok": False, "message": f"处理异常：{exc}"}
 
     def _handle_webhook_inner(self, payload: dict) -> dict:
         ev = parse_webhook(payload)
@@ -971,11 +994,10 @@ class EmbyPosterSync(Patch):
             dry = bool(body.get("dry_run"))
             force = bool(body.get("force"))
             if force and not dry:
-                # 强制模式：清空基线，让本次扫描把所有条目视为"变化"
-                _store.set_patch_state(self.meta.id, emby_tags={}, poll_pending=[])
                 _log.audit("poster.sync.force-scan", patch=self.meta.id,
-                           detail="清空基线并全量扫描")
-            return 200, self.poll_once(dry_run=dry, ignore_first_run=force)
+                           detail="全量扫描，成功后才更新基线")
+            return 200, self.poll_once(dry_run=dry, ignore_first_run=force,
+                                       force=force)
         if path == "/baseline/reset" and method == "POST":
             _store.set_patch_state(self.meta.id, emby_tags={}, poll_pending=[])
             return 200, {"ok": True, "message": "基线已重置，下次扫描将重新识别所有条目"}

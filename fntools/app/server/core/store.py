@@ -87,6 +87,8 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "sync_mode": "upload",
     "max_width": 2000,
     "first_run_mode": "baseline",
+    "save_local_artist_jpg": True,
+    "inject_web_button": True,
     "log_level": "info",
 })
 
@@ -99,8 +101,10 @@ def patch_state(patch_id: str) -> dict:
 
 
 def set_patch_state(patch_id: str, **kw) -> None:
-    patches = STATE.get("patches", {})
-    cur = patches.get(patch_id, {})
-    cur.update(kw)
-    patches[patch_id] = cur
-    STATE.set("patches", patches)
+    # 整个读-改-写必须共用一把锁，否则并发更新不同补丁时会丢状态。
+    with _LOCK:
+        data = _load(STATE.path)
+        patches = data.setdefault("patches", {})
+        cur = patches.setdefault(patch_id, {})
+        cur.update(kw)
+        _save(STATE.path, data)

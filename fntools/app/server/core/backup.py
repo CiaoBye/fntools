@@ -76,6 +76,8 @@ class BackupRecord:
     reverted: bool = False
     reverted_at: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+    # 部分回滚时记录已经完成的条目，重试只处理尚未恢复的路径。
+    rollback_completed: list[int] = field(default_factory=list)
 
     @property
     def path(self) -> Path:
@@ -201,7 +203,11 @@ class BackupManager:
     def rollback(self, *, force: bool = False) -> dict[str, Any]:
         """按登记逆序还原所有路径。"""
         result = {"restored": [], "removed": [], "skipped": [], "errors": []}
-        for item in reversed(self.record.items):
+        completed = set(self.record.rollback_completed)
+        for index in range(len(self.record.items) - 1, -1, -1):
+            if index in completed:
+                continue
+            item = self.record.items[index]
             p = Path(item.path)
             try:
                 if not item.existed:
@@ -216,6 +222,7 @@ class BackupManager:
                         else:
                             p.unlink()
                         result["removed"].append(str(p))
+                    completed.add(index)
                     continue
 
                 # 原本存在 → 还原内容
@@ -227,6 +234,7 @@ class BackupManager:
                             p.unlink()
                     os.symlink(item.target, p)
                     result["restored"].append(str(p))
+                    completed.add(index)
                 elif item.kind == "dir":
                     if item.blob:
                         src = env.BACKUP_DIR / item.blob
@@ -234,6 +242,9 @@ class BackupManager:
                             shutil.rmtree(p)
                         shutil.copytree(src, p, symlinks=True)
                         result["restored"].append(str(p))
+                        completed.add(index)
+                    else:
+                        result["errors"].append({"path": str(p), "error": "目录备份内容缺失"})
                 else:
                     if item.blob:
                         # 漂移检测：文件在补丁应用之后又被改过（例如系统/应用升级
@@ -248,12 +259,16 @@ class BackupManager:
                         if item.mode:
                             os.chmod(p, int(item.mode, 8))
                         result["restored"].append(str(p))
+                        completed.add(index)
+                    else:
+                        result["errors"].append({"path": str(p), "error": "文件备份内容缺失"})
             except OSError as exc:
                 result["errors"].append({"path": str(p), "error": str(exc)})
 
-        ok = not result["errors"]
+        self.record.rollback_completed = sorted(completed)
+        ok = not result["errors"] and not result["skipped"] and len(completed) == len(self.record.items)
         self.record.reverted = ok
-        self.record.reverted_at = _now()
+        self.record.reverted_at = _now() if ok else None
         self.record.save()
         _log.audit("backup.rollback", patch=self.record.patch_id,
                    result="ok" if ok else "partial",
@@ -287,6 +302,10 @@ class BackupManager:
             if not p.exists():
                 return None
             if p.is_dir() or not p.is_file():
+                return None
+            # 某些注入补丁会先精确移除自己的标记；文件已是备份原文时
+            # 直接将它视为可恢复，避免把已完成的清理误判为外部漂移。
+            if item.sha256 and sha256_file(p) == item.sha256:
                 return None
             if not item.after_sha256:
                 # 没有应用后记录（旧备份）→ 无法判断，保持原有行为

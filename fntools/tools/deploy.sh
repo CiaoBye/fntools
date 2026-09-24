@@ -10,13 +10,13 @@
 #
 # 环境变量：
 #   FNTOOLS_SSH_HOST   SSH 别名（默认 fnos）
-#   FNTOOLS_REMOTE_DIR NAS 上的构建目录（默认 /tmp/fnbuild/fntools）
+#   FNTOOLS_REMOTE_DIR NAS 上尚不存在的 /tmp 构建目录（默认自动创建）
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST="${FNTOOLS_SSH_HOST:-fnos}"
-REMOTE_DIR="${FNTOOLS_REMOTE_DIR:-/tmp/fnbuild/fntools}"
+REMOTE_DIR="${FNTOOLS_REMOTE_DIR:-}"
 LOCAL_FPK="${ROOT}/../fntools.fpk"
 VERIFY=0
 
@@ -26,6 +26,23 @@ for arg in "$@"; do
         *) echo "未知参数：$arg"; exit 2 ;;
     esac
 done
+
+# 每次使用新的临时目录，避免 --delete 清理已有文件，也避免旧源码混入安装包。
+if [ -z "${REMOTE_DIR}" ]; then
+    REMOTE_DIR="$(ssh "${HOST}" 'mktemp -d /tmp/fntools-build-XXXXXXXX')"
+else
+    case "${REMOTE_DIR}" in
+        /tmp/*) ;;
+        *) echo "构建目录必须位于 /tmp 下：${REMOTE_DIR}" >&2; exit 2 ;;
+    esac
+    case "${REMOTE_DIR}" in
+        *..*|*[!a-zA-Z0-9_./-]*) echo "构建目录包含非法字符：${REMOTE_DIR}" >&2; exit 2 ;;
+    esac
+    if ! ssh "${HOST}" "test ! -e '${REMOTE_DIR}' && mkdir -p '${REMOTE_DIR}'"; then
+        echo "构建目录已存在或无法创建：${REMOTE_DIR}" >&2
+        exit 2
+    fi
+fi
 
 GRN=$'\033[32m'; RED=$'\033[31m'; CYN=$'\033[36m'; BLD=$'\033[1m'; YLW=$'\033[33m'; RST=$'\033[0m'
 step() { echo; echo "${CYN}── $1 ──${RST}"; }
@@ -59,8 +76,7 @@ fi
 
 # ---- 2. 同步源码 ------------------------------------------------------------
 step "同步源码到 NAS"
-ssh "$HOST" "mkdir -p '${REMOTE_DIR}'"
-rsync -az --delete \
+rsync -az \
     --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
     -e ssh "${ROOT}/" "${HOST}:${REMOTE_DIR}/"
 # CHANGELOG 在仓库根目录（fntools 的上一层），rsync 只同步了 fntools/ 的内容。
@@ -92,6 +108,9 @@ run_test "内核自测"   "python3 tests/test_core.py"
 run_test "链路自测"   "python3 tests/test_poster_sync.py"
 run_test "生命周期"   "bash tests/test_lifecycle.sh"
 run_test "补丁事务"   "python3 tests/test_patch_transaction.py"
+run_test "回滚安全"   "python3 tests/test_recovery_safety.py"
+run_test "接口安全"   "python3 tests/test_server_security.py"
+run_test "会话鉴权"   "python3 tests/test_server_auth_http.py"
 run_test "同步重试"   "python3 tests/test_sync_retry.py"
 run_test "影视契约"   "python3 tests/test_media_contract.py"
 run_test "TMDB 图片"  "python3 tests/test_tmdb_poster.py"
@@ -110,10 +129,7 @@ run_test "向导与重启" "python3 tests/test_wizard_and_restart.py"
 
 # ---- 4. 打包 ---------------------------------------------------------------
 step "打包 .fpk"
-ssh "$HOST" "cd '${REMOTE_DIR}' && \
-    find . -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null; \
-    find . -name '*.pyc' -delete 2>/dev/null; \
-    rm -f fntools.fpk && fnpack build"
+ssh "$HOST" "cd '${REMOTE_DIR}' && fnpack build"
 # 校验包内不含缓存文件
 PYCACHE_COUNT=$(ssh "$HOST" "cd '${REMOTE_DIR}' && tar xzOf fntools.fpk app.tgz | tar tz | grep -c pycache || true")
 if [ "${PYCACHE_COUNT}" != "0" ]; then

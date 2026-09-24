@@ -225,6 +225,17 @@ class TestMetadataRefresh(unittest.TestCase):
         self.assertIn("某个新乐队", res["missing_names"])
         self.assertIn("新风格", res["missing_names"])
 
+    def test_文件标签可完整解析时替换旧艺术家与风格(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("INSERT INTO artist (guid, name) VALUES ('AG-新', '新歌手')")
+            conn.execute("INSERT INTO genre (guid, name) VALUES ('GG-新', '新风格')")
+        res, posts = self._run({
+            "title": "新标题", "artist": "新歌手", "genre": "新风格",
+        })
+        self.assertEqual(res["refreshed"], 1)
+        self.assertEqual(posts[0]["body"]["artistGUIDs"], ["AG-新"])
+        self.assertEqual(posts[0]["body"]["genreGUIDs"], ["GG-新"])
+
     def test_缺少令牌时直接报错不调用接口(self):
         res, posts = self._run({"title": "x"}, token="")
         self.assertIn("error", res)

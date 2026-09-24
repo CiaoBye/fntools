@@ -43,14 +43,6 @@ done
     echo "代码目录: ${SERVER_DIR}"
     echo "生命周期脚本: ${MAIN:-（未找到）}"
 
-    # 清理遗留或外部冲突的 systemd 服务
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl stop fntools.service 2>/dev/null || true
-        systemctl disable fntools.service 2>/dev/null || true
-        rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
-        systemctl daemon-reload 2>/dev/null || true
-    fi
-
     # 升级后自动对所有已启用的补丁执行重新应用（以注入最新版补丁代码并清理历史旧版）
     chmod +x "${SERVER_DIR}/bin/fntools" "${SERVER_DIR}/server.py" 2>/dev/null
     PY="$(command -v python3 || echo /usr/bin/python3)"

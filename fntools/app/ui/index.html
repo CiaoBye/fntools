@@ -981,6 +981,10 @@
   }
 
   .hidden { display: none !important; }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--acc);
+    outline-offset: 2px;
+  }
 
   /* ---------- 启动遮罩：服务未就绪时的可见状态，避免 iframe 白屏 ---------- */
   #boot-mask {
@@ -1290,12 +1294,115 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
-const api = async (path, opts = {}) => {
+let adminLoginPromise = null;
+function requestAdminSession() {
+  if (adminLoginPromise) return adminLoginPromise;
+  adminLoginPromise = new Promise((resolve, reject) => {
+    const mask = document.createElement('div');
+    mask.className = 'confirm-mask';
+    mask.style.zIndex = '100001'; // 启动遮罩为 99999，首次登录必须位于其上方。
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+    mask.setAttribute('aria-label', '登录 FnTools 管理界面');
+    const panel = document.createElement('form');
+    panel.className = 'confirm-panel';
+    panel.style.width = 'min(440px, 92vw)';
+    const title = document.createElement('h3');
+    title.textContent = '登录 FnTools 管理界面';
+    const description = document.createElement('p');
+    description.className = 'cf-desc';
+    description.textContent = '在 NAS 终端读取 FnTools 管理令牌，只在本次输入。';
+    const tokenFile = document.createElement('p');
+    tokenFile.className = 'muted';
+    tokenFile.style.wordBreak = 'break-all';
+    const label = document.createElement('label');
+    label.textContent = '管理令牌';
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.name = 'fntools-admin-token';
+    input.autocomplete = 'off';
+    input.required = true;
+    input.style.cssText = 'display:block;width:100%;box-sizing:border-box;margin-top:8px;padding:10px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px';
+    label.appendChild(input);
+    const error = document.createElement('p');
+    error.setAttribute('role', 'alert');
+    error.style.cssText = 'color:var(--err);min-height:1.4em;margin:8px 0';
+    const actions = document.createElement('div');
+    actions.className = 'cf-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'btn';
+    cancel.textContent = '取消';
+    const submit = document.createElement('button');
+    submit.type = 'submit';
+    submit.className = 'btn primary';
+    submit.textContent = '登录';
+    actions.append(cancel, submit);
+    panel.append(title, description, tokenFile, label, error, actions);
+    mask.appendChild(panel);
+    document.body.appendChild(mask);
+    const previousFocus = document.activeElement;
+    const close = (failure = null) => {
+      input.value = '';
+      mask.remove();
+      if (previousFocus?.isConnected) previousFocus.focus();
+      if (failure) reject(failure); else resolve();
+    };
+    cancel.onclick = () => close(new Error('管理登录已取消'));
+    mask.onkeydown = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); cancel.click(); }
+      if (event.key === 'Tab') {
+        const focusable = [input, cancel, submit];
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
+    panel.onsubmit = async (event) => {
+      event.preventDefault();
+      const token = input.value.trim();
+      if (!token) return;
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const response = await fetch('/api/auth/session', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'same-origin',
+        });
+        input.value = '';
+        if (!response.ok) {
+          error.textContent = response.status === 401 ? '令牌无效，请重试。' : `登录失败：HTTP ${response.status}`;
+          input.focus();
+          return;
+        }
+        close();
+      } catch (err) {
+        input.value = '';
+        error.textContent = '无法连接 FnTools 服务：' + err.message;
+      } finally {
+        submit.disabled = false;
+      }
+    };
+    input.focus();
+    fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then(response => response.ok ? response.json() : null)
+      .then(info => { if (info?.token_file && mask.isConnected) tokenFile.textContent = `令牌文件：${info.token_file}`; })
+      .catch(() => {});
+  }).finally(() => { adminLoginPromise = null; });
+  return adminLoginPromise;
+}
+const api = async (path, opts = {}, retryAuth = true) => {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
     ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
+  if (res.status === 401 && retryAuth) {
+    await requestAdminSession();
+    return api(path, opts, false);
+  }
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
@@ -1390,7 +1497,11 @@ function askConfirm(opts = {}) {
     };
     const onKey = (e) => {
       if (e.key === 'Escape') { e.preventDefault(); close(false); }
-      else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); close(true); }
+      else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); close(document.activeElement !== cancelBtn); }
+      else if (e.key === 'Tab') {
+        if (e.shiftKey && document.activeElement === cancelBtn) { e.preventDefault(); okBtn.focus(); }
+        else if (!e.shiftKey && document.activeElement === okBtn) { e.preventDefault(); cancelBtn.focus(); }
+      }
     };
     document.addEventListener('keydown', onKey, true);
     mask.addEventListener('click', (e) => { if (e.target === mask) close(false); });
@@ -1401,8 +1512,15 @@ function askConfirm(opts = {}) {
 }
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const safeRemoteImageUrl = (value) => {
+  try {
+    const url = new URL(String(value), location.href);
+    return /^(https?:)$/.test(url.protocol) ? url.href : null;
+  } catch { return null; }
+};
 
 let PATCHES = [], CONFIG = {};
+const configEnabled = (key) => CONFIG[key] === true || CONFIG[key] === 'true';
 
 /* ---------- 补丁分类与图标 ---------- */
 const PATCH_ICONS = {
@@ -1438,8 +1556,8 @@ function patchCard(p) {
   if (m.id === 'emby-poster-sync' && isEnabled) {
     actionsHtml = `
     <div class="patch-ops">
-      <button class="btn btn-sm" data-act="poll" data-id="${m.id}">立即扫描</button>
-      <button class="btn btn-sm ghost" data-act="diagnose" data-id="${m.id}">匹配诊断</button>
+      <button class="btn btn-sm" data-act="poll" data-id="${esc(m.id)}">立即扫描</button>
+      <button class="btn btn-sm ghost" data-act="diagnose" data-id="${esc(m.id)}">匹配诊断</button>
     </div>`;
   }
   if (m.id === 'music-artist-enhancer') {
@@ -1449,25 +1567,25 @@ function patchCard(p) {
     const hasLocal = stats.has_local || 0;
     actionsHtml = `
     <div class="patch-meta">
-      <span><b>${total}</b> 位歌手</span>
+      <span><b>${esc(total)}</b> 位歌手</span>
       <span class="sep"></span>
-      <span><b>${hasCover}</b> 位已有封面</span>
-      ${hasLocal ? `<span class="sep"></span><span class="accent">${hasLocal} 位可导入</span>` : ''}
+      <span><b>${esc(hasCover)}</b> 位已有封面</span>
+      ${hasLocal ? `<span class="sep"></span><span class="accent">${esc(hasLocal)} 位可导入</span>` : ''}
     </div>
     <div class="patch-ops">
-      <button class="btn btn-sm primary-ghost" data-act="music-import-local" data-id="${m.id}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 导入封面库，已是最新的会自动跳过">
-        导入本地封面${hasLocal ? ` (${hasLocal})` : ''}
+      <button class="btn btn-sm primary-ghost" data-act="music-import-local" data-id="${esc(m.id)}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 导入封面库，已是最新的会自动跳过">
+        导入本地封面${hasLocal ? ` (${esc(hasLocal)})` : ''}
       </button>
-      <button class="btn btn-sm" data-act="music-force-refresh" data-id="${m.id}" title="忽略时间戳，把本地 artist.jpg 全部重新导入一遍（只影响歌手封面，不动曲目信息）">
+      <button class="btn btn-sm" data-act="music-force-refresh" data-id="${esc(m.id)}" title="忽略时间戳，把本地 artist.jpg 全部重新导入一遍（只影响歌手封面，不动曲目信息）">
         重导本地封面
       </button>
-      <button class="btn btn-sm" data-act="music-metadata-drift" data-id="${m.id}" title="对比文件内嵌标签与飞牛库里的值，找出被外部软件改过、但飞牛没同步的曲目">
+      <button class="btn btn-sm" data-act="music-metadata-drift" data-id="${esc(m.id)}" title="对比文件内嵌标签与飞牛库里的值，找出被外部软件改过、但飞牛没同步的曲目">
         检测元数据差异
       </button>
-      <button class="btn btn-sm ghost" data-act="music-open-web" data-id="${m.id}" title="前往飞牛音乐 Web 端使用原生管理中心">
-        打开音乐管理
+      <button class="btn btn-sm ghost" data-act="${configEnabled('inject_web_button') ? 'music-open-web' : 'music-manage'}" data-id="${esc(m.id)}" title="${configEnabled('inject_web_button') ? '前往飞牛音乐 Web 端使用原生管理中心' : '在 FnTools 中管理歌手封面'}">
+        ${configEnabled('inject_web_button') ? '打开音乐管理' : '在工具箱管理歌手'}
       </button>
-      <button class="btn btn-sm ghost" data-act="music-align-artists" data-id="${m.id}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手">
+      <button class="btn btn-sm ghost" data-act="music-align-artists" data-id="${esc(m.id)}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手">
         净化歌手列表
       </button>
     </div>`;
@@ -1475,7 +1593,7 @@ function patchCard(p) {
   if (isEnabled && st.details?.version === 'legacy') {
     actionsHtml += `
     <div class="patch-actions">
-      <button class="btn btn-sm" data-act="upgrade-patch" data-id="${m.id}">⚡ 立即平滑升级到新版</button>
+      <button class="btn btn-sm" data-act="upgrade-patch" data-id="${esc(m.id)}">⚡ 立即平滑升级到新版</button>
     </div>`;
   }
 
@@ -1484,7 +1602,7 @@ function patchCard(p) {
     : isEnabled ? (isHealthy ? 'on' : 'error') : 'off';
 
   return `
-  <div class="card patch-card" data-patch="${m.id}" data-state="${state}">
+  <div class="card patch-card" data-patch="${esc(m.id)}" data-state="${state}">
     <span class="state-bar" title="${esc(dotTitle)}"></span>
     <div class="patch-body">
       <div class="patch-head">
@@ -1496,7 +1614,7 @@ function patchCard(p) {
       ${actionsHtml}
     </div>
     <label class="switch" title="${isEnabled ? '点击关闭此功能' : (canToggle ? '点击开启此功能' : '环境不支持此功能')}">
-      <input type="checkbox" data-act="toggle" data-id="${m.id}" ${isEnabled ? 'checked' : ''} ${!canToggle ? 'disabled' : ''}>
+      <input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" ${isEnabled ? 'checked' : ''} ${!canToggle ? 'disabled' : ''}>
       <span class="slider"></span>
     </label>
   </div>`;
@@ -1549,7 +1667,7 @@ async function loadBackups() {
     <td class="muted" style="font-family:ui-monospace,Menlo,monospace">${esc(b.backup_id)}</td>
     <td><b>${esc(b.patch_id)}</b></td>
     <td class="muted">${esc(b.created_at)}</td>
-    <td>${b.items} 项</td>
+    <td>${esc(b.items)} 项</td>
     <td>${b.reverted ? '<span class="badge off">已回滚</span>'
          : b.applied ? '<span class="badge ok">已应用</span>' : '<span class="badge warn">未完成</span>'}</td>
     <td>
@@ -1653,7 +1771,9 @@ document.addEventListener('click', async (e) => {
     try {
       const r = await api('/api/backups/prune-reverted', { method: 'POST', body: {} });
       toast(r.message || `已清理 ${r.count || 0} 条记录`, r.ok ? 'ok' : 'err');
-      loadBackups();
+      await loadBackups();
+    } catch (err) {
+      toast('清理备份失败：' + err.message, 'err');
     } finally {
       pruneBtn.disabled = false;
     }
@@ -1676,9 +1796,11 @@ document.addEventListener('click', async (e) => {
   })) return;
     delBtn.disabled = true;
     try {
-      const r = await api(`/api/backups/${bid}`, { method: 'DELETE' });
+      const r = await api(`/api/backups/${encodeURIComponent(bid)}`, { method: 'DELETE' });
       toast(r.ok ? '备份记录已删除' : ('删除失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
-      loadBackups();
+      await loadBackups();
+    } catch (err) {
+      toast('删除备份失败：' + err.message, 'err');
     } finally {
       delBtn.disabled = false;
     }
@@ -1697,10 +1819,14 @@ document.addEventListener('click', async (e) => {
   })) return;
     rbBtn.disabled = true;
     try {
-      const r = await api(`/api/backups/${rbBtn.dataset.rb}/rollback`, { method: 'POST', body: {} });
-      toast(`回滚完成：还原 ${r.restored?.length || 0}，删除 ${r.removed?.length || 0}`,
-            r.errors?.length ? 'err' : 'ok');
-      loadBackups(); loadPatches();
+      const r = await api(`/api/backups/${encodeURIComponent(rbBtn.dataset.rb)}/rollback`, { method: 'POST', body: {} });
+      const skipped = r.skipped?.length || 0;
+      const errors = r.errors?.length || 0;
+      toast(`回滚${skipped || errors ? '部分完成' : '完成'}：还原 ${r.restored?.length || 0}，删除 ${r.removed?.length || 0}，跳过 ${skipped}，失败 ${errors}`,
+            skipped || errors || !r.ok ? 'err' : 'ok');
+      await Promise.all([loadBackups(), loadPatches()]);
+    } catch (err) {
+      toast('回滚失败：' + err.message, 'err');
     } finally {
       rbBtn.disabled = false;
     }
@@ -1849,7 +1975,7 @@ document.addEventListener('click', async (e) => {
     const webUrl = `${location.protocol}//${location.hostname}${port}/music/artists`;
     window.open(webUrl, '_blank');
   } else if (act === 'music-manage') {
-    showMusicManageModal();
+    showMusicManageModal().catch(err => toast('打开歌手管理失败：' + err.message, 'err'));
   }
 });
 
@@ -1910,10 +2036,10 @@ $('#btn-enable-recommended').onclick = async () => {
 
 /* ---------- 刷新 / 保存 / 回滚全部 ---------- */
 $('#refresh').onclick = async () => {
-  await loadPatches();
-  await loadBackups();
-  await loadEnv();
-  toast('已刷新最新状态', 'ok');
+  try {
+    await Promise.all([loadPatches(), loadBackups(), loadEnv()]);
+    toast('已刷新最新状态', 'ok');
+  } catch (err) { toast('刷新失败：' + err.message, 'err'); }
 };
 
 $('#save-config').onclick = async () => {
@@ -1942,6 +2068,8 @@ $('#save-config').onclick = async () => {
         }
         await loadPatches();
         toast('相关功能已自动重新应用', 'ok');
+      } else {
+        await loadPatches();
       }
     } else {
       toast('保存失败：' + (r.error || '未知错误'), 'err');
@@ -1967,26 +2095,37 @@ $('#rollback-all').onclick = async () => {
   btn.disabled = true;
   try {
     const r = await api('/api/rollback-all', { method: 'POST', body: {} });
-    toast(`已回滚 ${r.results?.length || 0} 个补丁`, 'ok');
-    loadPatches(); loadBackups();
+    const results = r.results || [];
+    const skipped = results.reduce((sum, x) => sum + (x.skipped?.length || 0), 0);
+    const errors = results.reduce((sum, x) => sum + (x.errors?.length || 0), 0)
+      + (r.disabled || []).filter(x => !x.ok).length;
+    toast(`回滚${skipped || errors || !r.ok ? '部分完成' : '完成'}：${results.length} 个补丁，跳过 ${skipped}，失败 ${errors}`,
+      skipped || errors || !r.ok ? 'err' : 'ok');
+    await Promise.all([loadPatches(), loadBackups()]);
+  } catch (err) {
+    toast('全部回滚失败：' + err.message, 'err');
   } finally {
     btn.disabled = false;
   }
 };
 
 $('#test-emby').onclick = async () => {
-  const data = collectConfigFromTabs();
-  const r = await api('/api/test/emby', { method: 'POST', body: data });
-  toast('Emby：' + (r.message || ''), r.ok ? 'ok' : 'err');
+  try {
+    const data = collectConfigFromTabs();
+    const r = await api('/api/test/emby', { method: 'POST', body: data });
+    toast('Emby：' + (r.message || r.error || ''), r.ok ? 'ok' : 'err');
+  } catch (err) { toast('Emby 测试失败：' + err.message, 'err'); }
 };
 
 $('#test-media').onclick = async () => {
-  const data = collectConfigFromTabs();
-  const r = await api('/api/test/media', { method: 'POST', body: data });
-  toast('飞牛影视：' + (r.message || ''), r.ok ? 'ok' : 'err');
+  try {
+    const data = collectConfigFromTabs();
+    const r = await api('/api/test/media', { method: 'POST', body: data });
+    toast('飞牛影视：' + (r.message || r.error || ''), r.ok ? 'ok' : 'err');
+  } catch (err) { toast('飞牛影视测试失败：' + err.message, 'err'); }
 };
 
-$('#load-logs').onclick = loadLogs;
+$('#load-logs').onclick = () => loadLogs().catch(err => toast('加载日志失败：' + err.message, 'err'));
 
 // 级别筛选：只影响展示，不重新请求
 $('#log-filters').onclick = (e) => {
@@ -2003,11 +2142,11 @@ function showDiagnose(r) {
   const rows = (list) => (list || []).map(x =>
     `<div class="muted">· ${esc(x.name)}${x.target ? ' → ' + esc(x.target) : ''}</div>`).join('');
   const html = `<div style="max-height:60vh;overflow:auto">
-    <p><span class="badge ${cls}">匹配率 ${r.match_rate}%</span>
-       取样 ${r.emby.sampled} / Emby 共 ${r.emby.items_total} 条 ·
-       影视 ${r.media.entries} 条</p>
-    <p>匹配 <b>${r.matched}</b> 条（其中 ${r.matched_with_poster} 条有海报），
-       未匹配 <b>${r.unmatched}</b> 条</p>
+    <p><span class="badge ${cls}">匹配率 ${esc(r.match_rate)}%</span>
+       取样 ${esc(r.emby.sampled)} / Emby 共 ${esc(r.emby.items_total)} 条 ·
+       影视 ${esc(r.media.entries)} 条</p>
+    <p>匹配 <b>${esc(r.matched)}</b> 条（其中 ${esc(r.matched_with_poster)} 条有海报），
+       未匹配 <b>${esc(r.unmatched)}</b> 条</p>
     ${r.samples && r.samples.matched.length ? '<p><b>匹配示例</b></p>' + rows(r.samples.matched) : ''}
     ${r.samples && r.samples.unmatched.length ? '<p><b>未匹配示例</b></p>' + rows(r.samples.unmatched) : ''}
     <p class="muted">${esc(r.hint || '')}</p>
@@ -2090,14 +2229,14 @@ async function refreshDriftedMetadata(items, btn) {
    差异只能自己比出来：读文件标签 → 与库里的值对照 → 列给用户看。 */
 function showMetadataDrift(data) {
   const items = data.items || [];
-  const stats = `检查 ${data.checked} 个文件（跳过 ${data.skipped} 个未改动的），`
-    + `发现 <b>${data.drifted}</b> 个与库中不一致 · 耗时 ${(data.elapsed_ms / 1000).toFixed(1)}s`;
+  const stats = `检查 ${esc(data.checked)} 个文件（跳过 ${esc(data.skipped)} 个未改动的），`
+    + `发现 <b>${esc(data.drifted)}</b> 个与库中不一致 · 耗时 ${esc((Number(data.elapsed_ms || 0) / 1000).toFixed(1))}s`;
   // 读不出标签的文件数必须显示：否则 ffprobe 缺失/全部读取失败时，
   // 界面会显示「未发现差异 🎉」，把「工具没工作」伪装成「标签没问题」。
   const unreadable = data.unreadable || 0;
   const warn = unreadable
     ? `<div style="padding:10px 12px;border-radius:8px;background:var(--warn-subtle);border:1px solid var(--warn);color:var(--fg);font-size:12.5px">
-         有 <b>${unreadable}</b> 个文件读不出内嵌标签（格式不支持 / 权限不足 / 文件损坏），
+         有 <b>${esc(unreadable)}</b> 个文件读不出内嵌标签（格式不支持 / 权限不足 / 文件损坏），
          它们<b>未参与比对</b>，所以「未发现差异」不代表这些文件没问题。
        </div>`
     : '';
@@ -2184,19 +2323,37 @@ function showMetadataDrift(data) {
 async function showMusicManageModal() {
   const overlay = document.createElement('div');
   overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:999;display:flex;align-items:center;justify-content:center;';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', '飞牛音乐歌手封面管理');
+  const previousFocus = document.activeElement;
+  const closeModal = () => {
+    overlay.remove();
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
   // 用 data 属性标记遮罩：cssText 赋值后浏览器会把内联样式序列化成
   // "position: fixed"（带空格），早先按无空格子串写的属性选择器永远匹配不到，
   // 导致 ✕ 按钮 closest() 返回 null、抛错且弹窗关不掉。
   overlay.dataset.fnModal = 'music-manage';
-  overlay.onclick = () => overlay.remove();
+  overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
+  overlay.onkeydown = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
+    if (e.key === 'Tab') {
+      const focusable = Array.from(overlay.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled)'))
+        .filter(el => el.getClientRects().length > 0);
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  };
 
   overlay.innerHTML = `
-    <div class="card" style="max-width:860px;width:92%;height:85vh;margin:0;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;padding:0;" onclick="event.stopPropagation()">
+    <div class="card" style="max-width:860px;width:92%;height:85vh;margin:0;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;padding:0;">
       <div style="display:flex;justify-content:space-between;align-items:center;padding:16px 20px;border-bottom:1px solid var(--border);background:var(--bg-card)">
         <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px">
           <span>🎵</span> 飞牛音乐歌手封面管理
         </h2>
-        <button class="btn btn-sm ghost" style="padding:4px 8px;font-size:18px" onclick="this.closest('[data-fn-modal]').remove()">✕</button>
+        <button class="btn btn-sm ghost" id="music-modal-close" type="button" aria-label="关闭歌手管理" style="padding:4px 8px;font-size:18px">✕</button>
       </div>
 
       <div style="display:grid;grid-template-columns:300px 1fr;flex:1;overflow:hidden">
@@ -2218,10 +2375,19 @@ async function showMusicManageModal() {
     </div>
   `;
   document.body.appendChild(overlay);
+  overlay.querySelector('#music-modal-close').onclick = closeModal;
+  overlay.querySelector('#music-modal-search').focus();
 
-  const res = await api('/api/patch-custom/music-artist-enhancer/artists');
+  let res;
+  try {
+    res = await api('/api/patch-custom/music-artist-enhancer/artists');
+  } catch (err) {
+    closeModal();
+    throw err;
+  }
   if (!res.ok) {
     toast('加载歌手失败：' + (res.error || '无法连接'), 'err');
+    closeModal();
     return;
   }
   const allArtists = res.artists || [];
@@ -2229,12 +2395,16 @@ async function showMusicManageModal() {
 
   const renderList = (filterText = '') => {
     const kw = filterText.trim().toLowerCase();
-    const list = kw ? allArtists.filter(a => a.name.toLowerCase().includes(kw)) : allArtists;
+    const list = kw ? allArtists.filter(a => String(a.name ?? '').toLowerCase().includes(kw)) : allArtists;
     const listEl = overlay.querySelector('#music-modal-artist-list');
+    const previousArtistId = currentArtist?.id;
     if (!list.length) {
+      currentArtist = null;
       listEl.innerHTML = '<div style="text-align:center;padding:20px;color:var(--text-dim)">无匹配歌手</div>';
+      renderDetail(null);
       return;
     }
+    if (!list.some(a => a.id === currentArtist?.id)) currentArtist = list[0];
     listEl.innerHTML = list.map(a => {
       const hasCover = Boolean(a.cover_guid);
       const hasLocal = Boolean(a.local_cover);
@@ -2243,26 +2413,25 @@ async function showMusicManageModal() {
         : (hasLocal ? '<span class="badge warn" style="font-size:11px">本地可用</span>' : '<span class="badge" style="font-size:11px">无封面</span>');
       const isSel = currentArtist && currentArtist.id === a.id;
       return `
-        <div class="music-artist-item" data-id="${a.id}" style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:6px;cursor:pointer;margin-bottom:2px;background:${isSel ? 'var(--primary-light, rgba(0,100,255,0.15))' : 'transparent'};border:${isSel ? '1px solid var(--primary, #0064ff)' : '1px solid transparent'}">
-          <div style="display:flex;align-items:center;gap:8px;overflow:hidden">
-            <div style="width:28px;height:28px;border-radius:50%;background:#333;display:flex;align-items:center;justify-content:center;font-size:12px;overflow:hidden;flex-shrink:0">
-              ${hasCover ? `<img src="/music/api/v1/static/cover?coverId=artist_${a.cover_guid}" style="width:100%;height:100%;object-fit:cover" onerror="this.parentNode.innerHTML=\\'🎤\\'">` : '🎤'}
-            </div>
+        <button type="button" class="music-artist-item" data-id="${esc(a.id)}" aria-pressed="${Boolean(isSel)}" style="width:100%;color:inherit;font:inherit;display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:6px;cursor:pointer;margin-bottom:2px;background:${isSel ? 'var(--primary-light, rgba(0,100,255,0.15))' : 'transparent'};border:${isSel ? '1px solid var(--primary, #0064ff)' : '1px solid transparent'}">
+          <span style="display:flex;align-items:center;gap:8px;overflow:hidden">
+            <span style="width:28px;height:28px;border-radius:50%;background:#333;display:flex;align-items:center;justify-content:center;font-size:12px;overflow:hidden;flex-shrink:0">
+              ${hasCover ? `<img src="/music/api/v1/static/cover?coverId=artist_${encodeURIComponent(String(a.cover_guid))}" alt="" style="width:100%;height:100%;object-fit:cover">` : '🎤'}
+            </span>
             <span style="font-size:13px;font-weight:${isSel ? '600' : 'normal'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</span>
-          </div>
+          </span>
           ${badge}
-        </div>
+        </button>
       `;
     }).join('');
 
     listEl.querySelectorAll('.music-artist-item').forEach(el => {
       el.onclick = () => {
-        const id = parseInt(el.dataset.id, 10);
-        currentArtist = allArtists.find(a => a.id === id);
+        currentArtist = allArtists.find(a => String(a.id) === el.dataset.id);
         renderList(overlay.querySelector('#music-modal-search').value);
-        renderDetail(currentArtist);
       };
     });
+    if (currentArtist?.id !== previousArtistId) renderDetail(currentArtist);
   };
 
   const renderDetail = (art) => {
@@ -2279,7 +2448,7 @@ async function showMusicManageModal() {
       <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:12px">
         <div style="display:flex;align-items:center;gap:12px">
           <div style="width:56px;height:56px;border-radius:50%;background:#222;overflow:hidden;display:flex;align-items:center;justify-content:center;border:2px solid var(--border)">
-            ${hasCover ? `<img id="detail-current-avatar" src="/music/api/v1/static/cover?coverId=artist_${art.cover_guid}" style="width:100%;height:100%;object-fit:cover">` : '<span style="font-size:24px">🎤</span>'}
+            ${hasCover ? `<img id="detail-current-avatar" src="/music/api/v1/static/cover?coverId=artist_${encodeURIComponent(String(art.cover_guid))}" alt="" style="width:100%;height:100%;object-fit:cover">` : '<span style="font-size:24px">🎤</span>'}
           </div>
           <div>
             <h3 style="margin:0;font-size:16px">${esc(art.name)}</h3>
@@ -2310,7 +2479,7 @@ async function showMusicManageModal() {
 
         <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-dim)">
           <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
-            <input type="checkbox" id="detail-save-local-check" style="flex:0 0 auto;width:auto;height:auto" checked>
+            <input type="checkbox" id="detail-save-local-check" style="flex:0 0 auto;width:auto;height:auto" ${configEnabled('save_local_artist_jpg') ? 'checked' : 'disabled'}>
             <span>选图保存时同步写入本地 ${esc(art.artist_dir ? art.artist_dir + '/artist.jpg' : 'artist.jpg')}</span>
           </label>
         </div>
@@ -2326,13 +2495,21 @@ async function showMusicManageModal() {
       importSingleBtn.onclick = async () => {
         importSingleBtn.disabled = true;
         try {
-          await api('/api/patch-custom/music-artist-enhancer/scan-import-local', { method: 'POST', body: {} });
-          toast(`已导入【${art.name}】的本地 artist.jpg！`, 'ok');
-          loadPatches();
+          const imported = await api('/api/patch-custom/music-artist-enhancer/scan-import-local', {
+            method: 'POST', body: { artist_id: art.id }
+          });
+          if (!imported.ok) throw new Error(imported.error || imported.data?.error || '导入失败');
+          const count = Number(imported.data?.imported_count || 0);
+          const upToDate = Number(imported.data?.up_to_date_count || 0);
+          toast(count ? `已导入【${art.name}】的本地 artist.jpg！` :
+            (upToDate ? `【${art.name}】的本地封面已是最新。` : `【${art.name}】未找到可导入的本地封面。`), count ? 'ok' : '');
+          await loadPatches();
           const fresh = await api('/api/patch-custom/music-artist-enhancer/artists?keyword=' + encodeURIComponent(art.name));
-          if (fresh.artists && fresh.artists[0]) {
-            Object.assign(art, fresh.artists[0]);
-            renderDetail(art);
+          if (!fresh.ok) throw new Error(fresh.error || '刷新歌手数据失败');
+          const updated = (fresh.artists || []).find(item => String(item.id) === String(art.id));
+          if (updated) {
+            Object.assign(art, updated);
+            if (currentArtist?.id === art.id) renderDetail(art);
             renderList(overlay.querySelector('#music-modal-search').value);
           }
         } catch (e) {
@@ -2354,28 +2531,36 @@ async function showMusicManageModal() {
       resultsBox.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:30px;color:var(--text-dim)">跨源搜图中...</div>';
       try {
         const sr = await api(`/api/patch-custom/music-artist-enhancer/search-online?keyword=${encodeURIComponent(kw)}&platform=${platformSelect.value}`);
+        if (!sr.ok) throw new Error(sr.error || sr.data?.error || '搜图失败');
         const list = sr.results || [];
         if (!list.length) {
           resultsBox.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:30px;color:var(--text-dim)">未找到封面结果</div>';
           return;
         }
-        resultsBox.innerHTML = list.map(item => `
-          <div class="card" style="padding:6px;display:flex;flex-direction:column;gap:6px;align-items:center;cursor:pointer;transition:transform .15s;border:1px solid var(--border)" onmouseover="this.style.borderColor=\\'var(--primary)\\'" onmouseout="this.style.borderColor=\\'var(--border)\\'">
-            <img src="${esc(item.avatar_url)}" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px" loading="lazy">
-            <div style="font-size:11px;color:var(--text-dim);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%">
-              ${esc(item.platform_name || item.platform)}
-            </div>
-            <button class="btn btn-sm primary" style="width:100%;padding:3px 0;font-size:11px" data-pick-url="${esc(item.avatar_url)}">
-              应用此图
-            </button>
-          </div>
-        `).join('');
-
-        resultsBox.querySelectorAll('[data-pick-url]').forEach(btn => {
+        resultsBox.replaceChildren();
+        for (const item of list) {
+          const pickUrl = safeRemoteImageUrl(item.avatar_url);
+          if (!pickUrl) continue;
+          const card = document.createElement('div');
+          card.className = 'card';
+          card.style.cssText = 'padding:6px;display:flex;flex-direction:column;gap:6px;align-items:center;border:1px solid var(--border)';
+          const img = document.createElement('img');
+          img.src = pickUrl;
+          img.alt = '候选歌手封面';
+          img.loading = 'lazy';
+          img.style.cssText = 'width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px';
+          const source = document.createElement('div');
+          source.style.cssText = 'font-size:11px;color:var(--text-dim);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%';
+          source.textContent = item.platform_name || item.platform || '';
+          const btn = document.createElement('button');
+          btn.className = 'btn btn-sm primary';
+          btn.style.cssText = 'width:100%;padding:3px 0;font-size:11px';
+          btn.textContent = '应用此图';
+          card.append(img, source, btn);
+          resultsBox.appendChild(card);
           btn.onclick = async (ev) => {
             ev.stopPropagation();
-            const pickUrl = btn.dataset.pickUrl;
-            const saveLocal = detailEl.querySelector('#detail-save-local-check').checked;
+            const saveLocal = configEnabled('save_local_artist_jpg') && detailEl.querySelector('#detail-save-local-check').checked;
             btn.disabled = true;
             btn.textContent = '保存中...';
             try {
@@ -2390,9 +2575,9 @@ async function showMusicManageModal() {
               });
               if (!saveRes.ok) throw new Error(saveRes.error || '保存失败');
               toast(`已为【${art.name}】应用新封面！全端生效。`, 'ok');
-              loadPatches();
+              await loadPatches();
               art.cover_guid = saveRes.data.cover_guid;
-              renderDetail(art);
+              if (currentArtist?.id === art.id) renderDetail(art);
               renderList(overlay.querySelector('#music-modal-search').value);
             } catch (err) {
               toast('应用封面失败：' + err.message, 'err');
@@ -2400,7 +2585,8 @@ async function showMusicManageModal() {
               btn.textContent = '应用此图';
             }
           };
-        });
+        }
+        if (!resultsBox.childElementCount) resultsBox.textContent = '没有可用的封面图片';
       } catch (err) {
         resultsBox.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:30px;color:var(--err)">搜索异常：${esc(err.message)}</div>`;
       }
@@ -2594,8 +2780,9 @@ async function boot() {
   }
   if ($('#boot-mask').classList.contains('is-hidden')) return;  // 已进入主界面，不打扰
   bootAttempts += 1;
-  const retrying = bootAttempts < BOOT_MAX_ATTEMPTS;
-  const prefix = (reason ? reason + ' ' : '') + '通常出现在应用安装或升级过程中。';
+  const cancelledAuth = reason === '管理登录已取消';
+  const retrying = !cancelledAuth && bootAttempts < BOOT_MAX_ATTEMPTS;
+  const prefix = cancelledAuth ? '管理登录已取消。' : (reason ? reason + ' ' : '') + '通常出现在应用安装或升级过程中。';
   showBootError(retrying
     ? `${prefix} 正在自动重试（${bootAttempts}/${BOOT_MAX_ATTEMPTS}），或点击下方按钮立即重试。`
     : `${prefix} 可点击下方按钮重试，或稍后刷新页面。`);

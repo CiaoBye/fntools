@@ -5,7 +5,7 @@
  * 断言相机按钮落在「官方按钮行内、排序按钮之后、同一水平行」——
  * 这正是用户截图里箭头所指的位置，且歌曲/专辑两个 tab 都要成立。
  *
- * 注意：本脚本会启动 Chrome。默认使用无窗口模式（headless），
+ * 注意：本脚本会启动 Playwright Chromium。默认使用无窗口模式（headless），
  * 不会弹出可见窗口；如需肉眼观察，传 --visible。
  *
  * 用法：node tests/verify_artist_btn_mount.cjs [--visible]
@@ -13,14 +13,11 @@
 const path = require('path');
 const fs = require('fs');
 
-const PLAYWRIGHT_PATH = '/Users/ayuan/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright';
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-
 let chromium;
 try {
-  ({ chromium } = require(PLAYWRIGHT_PATH));
+  ({ chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright'));
 } catch (e) {
-  console.error('无法加载 playwright：', e.message);
+  console.error('无法加载 playwright；请安装依赖或设置 PLAYWRIGHT_MODULE_PATH：', e.message);
   process.exit(2);
 }
 
@@ -39,7 +36,8 @@ function check(name, ok, detail = '') {
   const script = fs.readFileSync(SCRIPT, 'utf8');
   const visible = process.argv.includes('--visible');
   const browser = await chromium.launch({
-    executablePath: CHROME,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
     headless: !visible,          // 默认无窗口，避免打扰正在使用电脑的人
     args: ['--no-first-run', '--no-default-browser-check', '--disable-extensions'],
   });

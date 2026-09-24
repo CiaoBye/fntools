@@ -223,11 +223,18 @@ def _run_webhook_http_endpoint() -> tuple[int, int]:
                 return e.code, {"raw": body}
 
     # 生成 webhook token
+    _srv._patch.load_patches()
     _store.CONFIG.set("webhook_token", "testtoken123")
     _store.CONFIG.set("emby_url", "http://127.0.0.1:1")   # 故意不可达
+    _store.set_patch_state("emby-poster-sync", enabled=False)
 
     code, body = post("/hook/emby/wrongtoken", {"Event": "item.updated"})
     ck("错误 token 被拒绝(403)", code == 403, f"code={code} body={body}")
+
+    code, body = post("/hook/emby/testtoken123", {"Event": "item.updated"})
+    ck("补丁停用时 webhook 被忽略且不触发重试", code == 200 and body.get("ok") is False,
+       f"code={code} body={body}")
+    _store.set_patch_state("emby-poster-sync", enabled=True)
 
     code, body = post("/hook/emby/testtoken123", {})
     ck("空事件体返回 200（不 500）", code == 200, f"code={code} body={body}")
@@ -244,6 +251,7 @@ def _run_webhook_http_endpoint() -> tuple[int, int]:
     ck("未知 webhook 路径返回 404", code == 404, f"code={code}")
 
     httpd.shutdown()
+    _store.set_patch_state("emby-poster-sync", enabled=False)
     return local_pass, local_fail
 
 
@@ -1163,6 +1171,7 @@ def main() -> int:
     check("空事件体返回 None", parse_webhook({}) is None)
 
     _store.CONFIG.update(cfg)
+    _store.set_patch_state(p.meta.id, enabled=True)
     hook_result = p.handle_webhook({"Event": "item.updated",
                                     "Item": {"Id": "777", "Name": "测试电影",
                                              "Type": "Movie"}})
@@ -1288,4 +1297,3 @@ def test_client_headers_sent():
 
 if __name__ == "__main__":
     sys.exit(main())
-

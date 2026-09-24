@@ -31,6 +31,10 @@ EVENT_ALIASES = {
 }
 
 
+class EmbyFetchError(RuntimeError):
+    """An Emby library request failed; callers must retain their old baseline."""
+
+
 @dataclass
 class EmbyItem:
     id: str
@@ -187,15 +191,50 @@ class EmbyClient:
         return None
 
     def items(self, *, recursive: bool = True, item_types: str = "",
-              limit: int = 500, fields: str = "Path,ImageTags,ProviderIds") -> list[EmbyItem]:
+              limit: int = 500, fields: str = "Path,ImageTags,ProviderIds",
+              strict: bool = False) -> list[EmbyItem]:
         params: dict[str, Any] = {"Recursive": str(recursive).lower(), "Limit": limit,
                                   "Fields": fields}
         if item_types:
             params["IncludeItemTypes"] = item_types
-        ok, data, _ = self.api("/Items", params)
-        if ok and isinstance(data, dict):
-            return [EmbyItem.from_api(x) for x in data.get("Items", [])]
-        return []
+        collected: list[EmbyItem] = []
+        seen_ids: set[str] = set()
+        total: int | None = None
+        for _ in range(1000 if strict else 1):
+            if strict:
+                params["StartIndex"] = len(collected)
+            ok, data, _ = self.api("/Items", params)
+            if not (ok and isinstance(data, dict) and isinstance(data.get("Items"), list)):
+                if strict:
+                    raise EmbyFetchError("Emby 媒体列表请求失败或响应格式异常")
+                return []
+            batch = data["Items"]
+            if not strict:
+                return [EmbyItem.from_api(x) for x in batch if isinstance(x, dict)]
+            if any(not isinstance(x, dict) or not x.get("Id") for x in batch):
+                raise EmbyFetchError("Emby 媒体列表中包含无效条目")
+            reported = data.get("TotalRecordCount")
+            if isinstance(reported, int):
+                if total is not None and reported != total:
+                    raise EmbyFetchError("Emby 媒体库在扫描期间发生变化，已保留原同步基线")
+                total = reported
+            if not batch:
+                if total is not None and len(collected) < total:
+                    raise EmbyFetchError("Emby 媒体列表未完整返回，已保留原同步基线")
+                return collected
+            for raw in batch:
+                item = EmbyItem.from_api(raw)
+                if item.id in seen_ids:
+                    raise EmbyFetchError("Emby 分页返回了重复条目，已保留原同步基线")
+                seen_ids.add(item.id)
+                collected.append(item)
+            if total is not None and len(collected) >= total:
+                if len(collected) > total:
+                    raise EmbyFetchError("Emby 媒体总数与返回条目不一致")
+                return collected
+            if total is None and len(batch) < limit:
+                return collected
+        raise EmbyFetchError("Emby 媒体列表分页过多，已保留原同步基线")
 
     def image_url(self, item_id: str, image_type: str = "Primary", *,
                   tag: str = "", max_width: int = 2000, quality: int = 90) -> str:

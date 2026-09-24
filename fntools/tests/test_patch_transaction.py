@@ -131,6 +131,24 @@ class EnableTransactionTests(unittest.TestCase):
         self.assertTrue(result.backup_id)
         self.assertFalse(self.state["enabled"])
 
+    def test_disable_reports_partial_rollback_and_force_can_finish_it(self):
+        applied = lifecycle.enable(self.worker)
+        self.assertTrue(applied.ok)
+        self.target.write_text("external update")
+
+        partial = lifecycle.disable(self.worker)
+        self.assertFalse(partial.ok)
+        self.assertIn("文件回滚未完成", partial.message)
+        self.assertTrue(self.state["rollback_pending"])
+        self.assertFalse(backup.find_record(applied.backup_id).reverted)
+        self.assertEqual(self.target.read_text(), "external update")
+
+        forced = lifecycle.disable(self.worker, force=True)
+        self.assertTrue(forced.ok)
+        self.assertFalse(self.state["rollback_pending"])
+        self.assertTrue(backup.find_record(applied.backup_id).reverted)
+        self.assertEqual(self.target.read_text(), "original")
+
     def test_dry_run_keeps_files_and_state_unchanged(self):
         self.state.update(enabled=False, backup_id="existing")
         before = copy.deepcopy(self.state)

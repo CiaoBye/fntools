@@ -200,7 +200,7 @@ def _rollback_record(bid: str, force: bool) -> int:
         print(_c(f"  跳过: {s['path']} —— {s['reason']}", "y"))
     for e in res["errors"]:
         print(_c(f"  错误: {e['path']} —— {e['error']}", "r"))
-    return 0 if not res["errors"] else 1
+    return 0 if not res["errors"] and not res["skipped"] else 1
 
 
 def cmd_rollback(args) -> int:
@@ -214,8 +214,12 @@ def cmd_rollback_all(args) -> int:
         return 0
     for r in results:
         print(f"{r['patch_id']} ({r['backup_id']}): 还原 {len(r['restored'])}，"
-              f"删除 {len(r['removed'])}，错误 {len(r['errors'])}")
-    return 0
+              f"删除 {len(r['removed'])}，跳过 {len(r['skipped'])}，错误 {len(r['errors'])}")
+        for item in r["skipped"]:
+            print(_c(f"  跳过: {item['path']} —— {item['reason']}", "y"))
+        for item in r["errors"]:
+            print(_c(f"  错误: {item['path']} —— {item['error']}", "r"))
+    return 1 if any(r["skipped"] or r["errors"] for r in results) else 0
 
 
 def cmd_config(args) -> int:

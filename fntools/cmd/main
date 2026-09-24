@@ -54,6 +54,36 @@ check_process() {
     kill -0 "$1" 2>/dev/null
 }
 
+is_our_pid() {
+    "$PYTHON" - "$1" "$SERVER_DIR/server.py" "$PORT" <<'PYEOF' 2>/dev/null
+import os, shlex, subprocess, sys
+pid, script, port = int(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3]
+if os.path.isdir(f"/proc/{pid}"):
+    try:
+        args = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        paths = [os.path.realpath(a.decode(errors="ignore")) for a in args if a]
+        if script not in paths:
+            sys.exit(1)
+        raw = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        values = dict(x.decode(errors="ignore").split("=", 1) for x in raw if b"=" in x)
+        sys.exit(0 if values.get("TRIM_SERVICE_PORT", "18080") == port else 1)
+    except (OSError, ValueError):
+        sys.exit(1)
+try:
+    command = subprocess.check_output(
+        ["ps", "-p", str(pid), "-o", "command="], stderr=subprocess.DEVNULL
+    ).decode(errors="ignore").strip()
+except (OSError, subprocess.CalledProcessError):
+    sys.exit(1)
+try:
+    args = shlex.split(command)
+except ValueError:
+    args = command.split()
+sys.exit(0 if args and "python" in os.path.basename(args[0]).lower()
+         and script in (os.path.realpath(arg) for arg in args[1:]) else 1)
+PYEOF
+}
+
 read_pid() {
     [ -r "${PID_FILE}" ] || return 1
     head -n 1 "${PID_FILE}" | tr -d '[:space:]'
@@ -77,9 +107,10 @@ PYEOF
 }
 
 find_running_server_pid() {
-    "${PYTHON}" - "${SERVER_DIR}" <<'PYEOF' 2>/dev/null
-import os, sys, subprocess
-server_dir = os.path.realpath(sys.argv[1]) if sys.argv[1:] else ""
+    "$PYTHON" - "$SERVER_DIR/server.py" "$PORT" <<'PYEOF' 2>/dev/null
+import os, shlex, sys, subprocess
+script = os.path.realpath(sys.argv[1])
+port = sys.argv[2]
 my_pid = os.getpid()
 if os.path.exists('/proc'):
     for entry in os.listdir('/proc'):
@@ -87,8 +118,12 @@ if os.path.exists('/proc'):
             continue
         try:
             with open(f'/proc/{entry}/cmdline', 'rb') as f:
-                cmd = f.read().decode('utf-8', errors='ignore')
-                if 'server.py' in cmd and (server_dir in cmd or 'fntools' in cmd):
+                args = [os.path.realpath(a.decode(errors='ignore'))
+                        for a in f.read().split(b'\0') if a]
+                raw = open(f'/proc/{entry}/environ', 'rb').read().split(b'\0')
+                values = dict(x.decode(errors='ignore').split('=', 1)
+                              for x in raw if b'=' in x)
+                if script in args and values.get('TRIM_SERVICE_PORT', '18080') == port:
                     print(entry)
                     sys.exit(0)
         except Exception:
@@ -100,7 +135,13 @@ try:
         parts = line.strip().split(None, 1)
         if len(parts) == 2:
             pid, cmd = parts
-            if pid.isdigit() and int(pid) != my_pid and 'server.py' in cmd and (server_dir in cmd or 'fntools' in cmd):
+            try:
+                args = shlex.split(cmd)
+            except ValueError:
+                args = cmd.split()
+            if (pid.isdigit() and int(pid) != my_pid and args
+                    and 'python' in os.path.basename(args[0]).lower()
+                    and script in (os.path.realpath(arg) for arg in args[1:])):
                 print(pid)
                 sys.exit(0)
 except Exception:
@@ -112,7 +153,7 @@ PYEOF
 status() {
     local pid
     pid="$(read_pid)"
-    if [ -n "${pid}" ] && check_process "${pid}"; then
+    if [ -n "${pid}" ] && check_process "${pid}" && is_our_pid "${pid}" && port_in_use; then
         return 0
     fi
     local active_pid
@@ -127,39 +168,12 @@ status() {
 }
 
 start_process() {
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active fntools.service >/dev/null 2>&1 || [ -f /etc/systemd/system/fntools.service ]; then
-            log_msg "清理外部 systemd fntools.service 冲突..."
-            systemctl stop fntools.service 2>/dev/null || true
-            systemctl disable fntools.service 2>/dev/null || true
-            rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
-            systemctl daemon-reload 2>/dev/null || true
-        fi
-    fi
-
     if status; then
         log_msg "已在运行 (pid=$(read_pid))，跳过启动"
         return 0
     fi
     if port_in_use; then
-        local orphan_pid
-        orphan_pid="$(find_running_server_pid)"
-        if [ -n "${orphan_pid}" ]; then
-            log_msg "端口 ${PORT} 被遗留 fntools 进程 (${orphan_pid}) 占用，尝试安全回收..."
-            kill -TERM "${orphan_pid}" 2>/dev/null || true
-            local count=0
-            while check_process "${orphan_pid}" && [ $count -lt 5 ]; do
-                sleep 1
-                count=$((count + 1))
-            done
-            if check_process "${orphan_pid}"; then
-                kill -KILL "${orphan_pid}" 2>/dev/null || true
-                sleep 1
-            fi
-        fi
-        if port_in_use; then
-            fail "端口 ${PORT} 已被占用，FnTools 无法启动。请检查是否有其他程序占用该端口。"
-        fi
+        fail "端口 ${PORT} 已被占用，FnTools 无法启动。请检查是否有其他程序占用该端口。"
     fi
 
     [ -d "${SERVER_DIR}" ] || fail "程序目录不存在：${SERVER_DIR}"
@@ -193,16 +207,10 @@ start_process() {
 }
 
 stop_process() {
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl stop fntools.service 2>/dev/null || true
-        systemctl disable fntools.service 2>/dev/null || true
-        rm -f /etc/systemd/system/fntools.service /etc/systemd/system/fntools-server.service 2>/dev/null || true
-        systemctl daemon-reload 2>/dev/null || true
-    fi
-
     local pid
     pid="$(read_pid)"
-    if [ -z "${pid}" ]; then
+    if [ -z "${pid}" ] || ! is_our_pid "${pid}"; then
+        rm -f "${PID_FILE}"
         local orphan_pid
         orphan_pid="$(find_running_server_pid)"
         if [ -n "${orphan_pid}" ]; then
@@ -213,7 +221,7 @@ stop_process() {
             return 0
         fi
     fi
-    if ! check_process "${pid}"; then
+    if ! check_process "${pid}" || ! is_our_pid "${pid}"; then
         # pidfile 陈旧（服务被平台直接拉起过、或上次是 os._exit 退出没清 pidfile）时
         # **不能直接返回**：端口上很可能还活着一个我们没记录的 server.py。
         # 不杀掉它，紧接着的 start 会通过 find_running_server_pid 认领它并「跳过启动」，

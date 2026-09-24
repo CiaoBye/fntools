@@ -9,8 +9,24 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -n "${FNTOOLS_TEST_PORT:-}" ]; then
+    PORT="${FNTOOLS_TEST_PORT}"
+else
+    if ! PORT="$(python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)"; then
+        echo "无法分配本地测试端口" >&2
+        exit 2
+    fi
+fi
+case "$PORT" in
+    ''|*[!0-9]*) echo "测试端口无效：$PORT" >&2; exit 2 ;;
+esac
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/fntools-lifecycle-XXXXXX")"
-PORT="${FNTOOLS_TEST_PORT:-18099}"
 PASS=0
 FAIL=0
 
@@ -57,6 +73,7 @@ wait_down() {
 section() { echo; echo "${CYN}── $1 ──${RST}"; }
 
 run_main() {
+    FNTOOLS_TEST_MODE=1 \
     TRIM_APPDEST="${WORK}/target" \
     TRIM_PKGVAR="${WORK}/var" \
     TRIM_SERVICE_PORT="${PORT}" \
@@ -67,9 +84,21 @@ run_main() {
 cleanup() {
     run_main stop >/dev/null 2>&1 || true
     if [ -n "${BLOCKER:-}" ]; then kill "${BLOCKER}" 2>/dev/null || true; fi
+    if [ -n "${UNRELATED:-}" ]; then kill "${UNRELATED}" 2>/dev/null || true; fi
     rm -rf "${WORK}"
 }
 trap cleanup EXIT
+
+# 测试端口若已被占用，立刻退出；绝不接管或停止该端口上的现有服务。
+if python3 - "$PORT" <<'PY'
+import socket, sys
+with socket.socket() as sock:
+    sys.exit(0 if sock.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
+PY
+then
+    echo "测试端口 ${PORT} 已被占用，请指定其他 FNTOOLS_TEST_PORT" >&2
+    exit 2
+fi
 
 # ---- 准备仿真环境 -----------------------------------------------------------
 mkdir -p "${WORK}/var" "${WORK}/target"
@@ -93,7 +122,9 @@ run_main status
 ck "启动后 status 返回 0" test $? -eq 0
 ck "HTTP 服务可响应" bash -c "curl -sf -m 5 http://127.0.0.1:${PORT}/api/health >/dev/null"
 ck "健康检查返回 ok" bash -c "curl -s -m 5 http://127.0.0.1:${PORT}/api/health | grep -q '\"ok\": true'"
-ck "补丁清单接口可用" bash -c "curl -s -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
+ck "补丁接口拒绝匿名请求" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
+TOKEN="$(cat "${WORK}/var/admin_token")"
+ck "持令牌可读取补丁清单" bash -c "curl -sf -m 10 -H 'Authorization: Bearer ${TOKEN}' http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
 
 # ---- 3. 幂等启动 ------------------------------------------------------------
 section "重复启动（幂等）"
@@ -124,6 +155,17 @@ ck "端口已释放（连接被拒绝）" wait_down 40
 run_main status
 ck "停止后 status 返回 3" test $? -eq 3
 ck "PID 文件已清理" test ! -f "${WORK}/var/app.pid"
+
+# 错误的 pidfile 不得让测试/生命周期脚本杀掉无关进程。
+sleep 30 &
+UNRELATED=$!
+printf '%s' "$UNRELATED" > "${WORK}/var/app.pid"
+run_main status
+ck "其他进程 PID 不会被认作 FnTools" test $? -eq 3
+run_main stop
+ck "停止时保留其他进程" kill -0 "$UNRELATED"
+kill "$UNRELATED" 2>/dev/null || true
+UNRELATED=""
 
 # ---- 6. 日志 ---------------------------------------------------------------
 section "生命周期日志"

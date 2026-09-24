@@ -124,25 +124,6 @@ class HideNoAvatarActors(Patch):
             },
         )
 
-    def _cleanup_db_placeholders(self) -> int:
-        db_paths = [
-            Path("/usr/local/apps/@appdata/trim.media/database/trimmedia.db"),
-            Path("/var/apps/trim.media/database/trimmedia.db"),
-        ]
-        total_updated = 0
-        for db_path in db_paths:
-            try:
-                if db_path.is_file():
-                    import sqlite3
-                    with sqlite3.connect(str(db_path), timeout=5.0) as conn:
-                        cur = conn.cursor()
-                        cur.execute("UPDATE person SET profile_path = '' WHERE profile_path LIKE '%13aMSYBX%' OR profile_path LIKE '%Aqon0a2%'")
-                        total_updated += cur.rowcount
-                        conn.commit()
-            except Exception:
-                pass
-        return total_updated
-
     def apply(self, ctx: PatchContext) -> ApplyResult:
         files = self._candidates(ctx)
         if len(files) != 1:
@@ -155,9 +136,6 @@ class HideNoAvatarActors(Patch):
             changed, count = prepare_hide_actors_transform(text, filter_crew=filter_crew)
         except ValueError as exc:
             return ApplyResult(ok=False, message=str(exc))
-
-        if not ctx.dry_run:
-            self._cleanup_db_placeholders()
 
         if text == changed:
             return ApplyResult(ok=True, message="已处于目标配置状态，无需重复写入")

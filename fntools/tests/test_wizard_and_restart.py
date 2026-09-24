@@ -82,14 +82,15 @@ class WizardContractTests(unittest.TestCase):
                 self.assertIn(f"v{version}", text)
 
     def test_upgrade_wizard_states_restart_behavior(self):
-        """重启选项文案不能让人误以为「不重启也能生效」。"""
+        """向导说明应与实际回调行为一致，不展示无人读取的选择项。"""
         step = self._step(self.upgrade, "升级后建议")
-        radio = next((i for i in step["items"] if i.get("field") == "wizard_after_upgrade"), None)
-        self.assertIsNotNone(radio, "缺少重启选项")
-        labels = " ".join(o["label"] for o in radio["options"])
-        self.assertIn("自动重启", labels)
-        self.assertRegex(labels, r"本次即生效|立即生效",
-                         "推荐项应说明升级后立即生效")
+        self.assertFalse(any(i.get("field") == "wizard_after_upgrade" for i in step["items"]))
+        self.assertIn("自动重启", " ".join(i.get("helpText", "") for i in step["items"]))
+
+    def test_install_wizard_does_not_offer_ignored_autostart_choice(self):
+        step = self._step(self.install, "预设行为")
+        self.assertFalse(any(i.get("field") == "wizard_autostart_patches" for i in step["items"]))
+        self.assertIn("恢复此前已启用", " ".join(i.get("helpText", "") for i in step["items"]))
 
 
 class UpgradeRestartTests(unittest.TestCase):

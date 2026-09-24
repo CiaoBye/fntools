@@ -321,7 +321,11 @@ class TestStaticCachePolicy(unittest.TestCase):
     def test_api_sends_single_cache_control_header(self):
         """重复的 Cache-Control 头会让客户端取值不确定。"""
         request = urllib.request.Request(self.base + "/api/patches")
-        with urllib.request.urlopen(request, timeout=5) as response:
+        try:
+            response = urllib.request.urlopen(request, timeout=5)
+        except urllib.error.HTTPError as exc:
+            response = exc  # 鉴权后的 401 也必须只发送一个缓存头
+        with response:
             raw = response.headers.get_all("Cache-Control") or []
         self.assertEqual(len(raw), 1, f"Cache-Control 头重复：{raw}")
 

@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import ssl
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 import urllib.error
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from core import store as _store
+from core.backup import BackupManager
 from core.patch import (
     ApplyResult,
     Patch,
@@ -50,8 +52,28 @@ def make_inject_tag(port: int = 18080) -> str:
 
 
 SSL_CONTEXT = ssl.create_default_context()
-SSL_CONTEXT.check_hostname = False
-SSL_CONTEXT.verify_mode = ssl.CERT_NONE
+
+
+def _setting_enabled(value: Any) -> bool:
+    """兼容 CLI 写入的字符串布尔值，同时避免把 ``"false"`` 当成 True。"""
+    return value in (True, 1, "true", "True", "1", "yes")
+
+
+def _atomic_write_image(target: Path, data: bytes, mode: int = 0o644) -> None:
+    """在目标目录写临时文件后原子替换，不临时放宽现有文件权限。"""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=f".{target.name}.fntools-", dir=target.parent,
+                                         delete=False) as fp:
+            tmp_path = Path(fp.name)
+            fp.write(data)
+            fp.flush()
+            os.fsync(fp.fileno())
+        tmp_path.chmod(mode)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -545,7 +567,7 @@ class MusicArtistEnhancer(Patch):
         if not cover_root:
             return PatchStatus(available=False, message="未找到飞牛音乐官方封面目录")
 
-        inject_web = bool(ctx.settings.get("inject_web_button", True))
+        inject_web = _setting_enabled(ctx.settings.get("inject_web_button", True))
         is_injected = False
         if web_html and web_html.is_file():
             try:
@@ -590,7 +612,7 @@ class MusicArtistEnhancer(Patch):
         if not db_path or not cover_root:
             return ApplyResult(ok=False, message="飞牛音乐数据库或封面目录未定位，无法应用")
 
-        inject_web = bool(ctx.settings.get("inject_web_button", True))
+        inject_web = _setting_enabled(ctx.settings.get("inject_web_button", True))
         actions = []
 
         # 1. 前端网页挂载（如果开启）
@@ -617,6 +639,17 @@ class MusicArtistEnhancer(Patch):
                     actions.append("已更新飞牛音乐网页端挂载脚本")
                 else:
                     actions.append("飞牛音乐网页端已处于挂载状态")
+        elif web_html and web_html.is_file():
+            text = web_html.read_text(encoding="utf-8")
+            if HTML_MARKER_START in text:
+                pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
+                clean, count = pat.subn("", text)
+                if count:
+                    if not ctx.dry_run:
+                        if ctx.backup:
+                            ctx.track(web_html)
+                        web_html.write_text(clean, encoding="utf-8")
+                    actions.append("已清除飞牛音乐网页端挂载代码")
 
         return ApplyResult(
             ok=True,
@@ -771,7 +804,7 @@ class MusicArtistEnhancer(Patch):
 
         return artists
 
-    def scan_and_import_local_covers(self, force: bool = False) -> dict:
+    def scan_and_import_local_covers(self, force: bool = False, artist_id: int | None = None) -> dict:
         """扫描并导入本地 artist.jpg。
 
         增量语义（解决「第三方工具改了封面，这里不动」的问题）：
@@ -787,6 +820,10 @@ class MusicArtistEnhancer(Patch):
 
         with sqlite3.connect(str(db_path), timeout=10.0) as conn:
             artists_map = self._collect_artists_with_dirs(conn)
+            if artist_id is not None:
+                if artist_id not in artists_map:
+                    raise ValueError(f"歌手 ID {artist_id} 不存在")
+                artists_map = {artist_id: artists_map[artist_id]}
             cur = conn.cursor()
             imported = []
             skipped = []
@@ -876,6 +913,9 @@ class MusicArtistEnhancer(Patch):
         if not image_bytes:
             raise ValueError("图片数据为空")
 
+        save_local = bool(save_local) and _setting_enabled(
+            _store.CONFIG.get("save_local_artist_jpg", True))
+
         with sqlite3.connect(str(db_path), timeout=10.0) as conn:
             cur = conn.cursor()
             # 定位歌手
@@ -893,23 +933,16 @@ class MusicArtistEnhancer(Patch):
             aid, guid, name, old_cover_guid = row
 
             # 生成新 cover_guid
-            cover_guid = hashlib.md5(f"{name}:{int(time.time()*1000)}".encode("utf-8")).hexdigest()
-
-            # 2. 写入官方封面存储库
+            cover_guid = hashlib.md5(
+                f"{name}:{time.time_ns()}:{os.urandom(8).hex()}".encode("utf-8")
+            ).hexdigest()
             target_dir = cover_root / cover_guid[:2]
             target_dir.mkdir(parents=True, exist_ok=True)
             target_file = target_dir / cover_guid
-            target_file.write_bytes(image_bytes)
-            target_file.chmod(0o644)
 
-            # 3. 更新数据库
-            cur.execute(
-                "UPDATE artist SET cover_guid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (cover_guid, aid),
-            )
-            conn.commit()
-
-            # 4. 可选：同步写回本地歌手文件夹 artist.jpg
+            # 写本地媒体文件前先留恢复点。原文件权限只会收紧，不临时 chmod 0666。
+            local_target = None
+            local_backup = None
             saved_local_path = None
             if save_local:
                 artists_map = self._collect_artists_with_dirs(conn)
@@ -918,20 +951,34 @@ class MusicArtistEnhancer(Patch):
                     art_dir = Path(art_info["artist_dir"])
                     if art_dir.is_dir():
                         local_target = art_dir / "artist.jpg"
-                        try:
-                            if local_target.exists():
-                                try:
-                                    local_target.chmod(0o666)
-                                except Exception:
-                                    pass
-                            local_target.write_bytes(image_bytes)
-                            try:
-                                local_target.chmod(0o666)
-                            except Exception:
-                                pass
-                            saved_local_path = str(local_target)
-                        except Exception as e:
-                            logger.warning(f"写回本地 artist.jpg 失败: {e}")
+                        if local_target.is_symlink():
+                            raise ValueError("artist.jpg 是符号链接，已拒绝覆盖")
+                        local_backup = BackupManager(self.meta.id, reason=f"在线更换歌手封面：{name}")
+                        local_backup.track(local_target)
+
+            try:
+                _atomic_write_image(target_file, image_bytes)
+                if local_target is not None:
+                    old_mode = (stat.S_IMODE(local_target.stat().st_mode)
+                                if local_target.exists() else 0o644)
+                    _atomic_write_image(local_target, image_bytes, old_mode & 0o644)
+                    saved_local_path = str(local_target)
+                    local_backup.commit()
+
+                cur.execute(
+                    "UPDATE artist SET cover_guid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (cover_guid, aid),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                if local_backup is not None:
+                    try:
+                        local_backup.rollback(force=True)
+                    except Exception:
+                        logger.exception("本地 artist.jpg 写入失败后回滚也失败")
+                target_file.unlink(missing_ok=True)
+                raise
 
         return {
             "ok": True,
@@ -939,6 +986,7 @@ class MusicArtistEnhancer(Patch):
             "name": name,
             "cover_guid": cover_guid,
             "saved_local_path": saved_local_path,
+            "local_backup_id": local_backup.record.backup_id if local_backup else None,
         }
 
     def get_album_artist_stats(self, db_path: Path | None = None) -> dict:
@@ -959,8 +1007,10 @@ class MusicArtistEnhancer(Patch):
                 cur.execute("SELECT COUNT(*) FROM artist")
                 total = cur.fetchone()[0]
 
-                # 检查是否存在备份表
-                cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_fntools_backup_track_artist'")
+                # 新版逐行变更日志与旧版全表快照都表示有待还原的操作。
+                cur.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                               AND name IN ('_fntools_align_journal', '_fntools_backup_track_artist')
+                               LIMIT 1""")
                 has_backup = bool(cur.fetchone())
 
                 # 具有专辑的艺术家（专辑艺术家）
@@ -990,16 +1040,54 @@ class MusicArtistEnhancer(Patch):
             logger.warning(f"获取专辑艺术家统计异常: {e}")
             return {"total_artists": 0, "album_artists_count": 0, "guest_artists_count": 0, "has_backup": False, "guest_artists": [], "error": str(e)}
 
+    @staticmethod
+    def _db_rows(cur: sqlite3.Cursor, table: str, where: str = "",
+                 args: tuple = ()) -> list[dict]:
+        # table/where 仅由本类中的常量调用，不接受请求参数。
+        cur.execute(f"SELECT * FROM {table} {where} ORDER BY rowid", args)
+        return [dict(row) for row in cur.fetchall()]
+
+    @staticmethod
+    def _insert_db_row(cur: sqlite3.Cursor, table: str, row: dict) -> None:
+        names = list(row)
+        quoted = ", ".join('"' + name.replace('"', '""') + '"' for name in names)
+        placeholders = ", ".join("?" for _ in names)
+        cur.execute(f"INSERT INTO {table} ({quoted}) VALUES ({placeholders})",
+                    tuple(row[name] for name in names))
+
+    @staticmethod
+    def _journal(cur: sqlite3.Cursor, kind: str, key: str,
+                 before: Any, after: Any) -> None:
+        cur.execute(
+            "INSERT INTO _fntools_align_journal (kind, row_key, before_json, after_json)"
+            " VALUES (?, ?, ?, ?)",
+            (kind, key, json.dumps(before, ensure_ascii=False),
+             json.dumps(after, ensure_ascii=False)),
+        )
+
     def align_album_artists(self) -> dict:
-        """曲目艺术家对齐为专辑艺术家（净化合唱客串歌手，精简全端歌手列表）。"""
+        """只记录并改动本次涉及的行，之后新增的媒体库数据不属于还原范围。"""
         db_path = self._find_music_db()
         if not db_path:
             raise RuntimeError("未检测到飞牛音乐数据库")
 
         with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+            conn.row_factory = sqlite3.Row
             cur = conn.cursor()
+            conn.execute("BEGIN IMMEDIATE")
+            cur.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                           AND name IN ('_fntools_align_journal', '_fntools_backup_track_artist')
+                           LIMIT 1""")
+            if cur.fetchone():
+                return {"ok": False, "error": "已有待还原的歌手对齐记录，请先还原后再对齐"}
 
-            # 1. 自动修补缺少 album_artist 的全专同歌手专辑（如 伍佰 的《泪桥》）
+            cur.execute("""CREATE TABLE _fntools_align_journal (
+                           kind TEXT NOT NULL, row_key TEXT NOT NULL,
+                           before_json TEXT NOT NULL, after_json TEXT NOT NULL,
+                           PRIMARY KEY (kind, row_key))""")
+
+            # 先记录本次补齐的专辑艺术家。旧实现把补齐操作放在备份之前，
+            # 导致还原时无法识别这些新增行。
             cur.execute("""
                 SELECT a.id, MIN(ta.artist_id)
                 FROM album a
@@ -1009,21 +1097,21 @@ class MusicArtistEnhancer(Patch):
                 GROUP BY a.id
                 HAVING COUNT(DISTINCT ta.artist_id) = 1
             """)
-            fill_rows = cur.fetchall()
+            fill_rows = [(r[0], r[1]) for r in cur.fetchall()]
             for aid, artist_id in fill_rows:
+                cur.execute("SELECT id FROM track WHERE album_id = ? ORDER BY id", (aid,))
+                track_ids = [r[0] for r in cur.fetchall()]
                 cur.execute(
                     "INSERT OR IGNORE INTO album_artist (album_id, artist_id, artist_order) VALUES (?, ?, 0)",
                     (aid, artist_id),
                 )
+                if cur.rowcount:
+                    added = self._db_rows(cur, "album_artist",
+                                          "WHERE album_id = ? AND artist_id = ?",
+                                          (aid, artist_id))[0]
+                    self._journal(cur, "album_artist", f"{aid}:{artist_id}",
+                                  {"track_ids": track_ids}, added)
 
-            # 2. 检查并建立备份表
-            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_fntools_backup_track_artist'")
-            if not cur.fetchone():
-                cur.execute("CREATE TABLE _fntools_backup_track_artist AS SELECT * FROM track_artist")
-                cur.execute("CREATE TABLE _fntools_backup_artist AS SELECT * FROM artist")
-
-            # 3. 统计并执行曲目歌手对齐
-            # 找到所有曲目歌手与专辑艺术家不一致的曲目
             cur.execute("""
                 SELECT t.id, a.id
                 FROM track t
@@ -1031,99 +1119,170 @@ class MusicArtistEnhancer(Patch):
                 WHERE EXISTS (SELECT 1 FROM album_artist aa WHERE aa.album_id = a.id)
                   AND (
                       EXISTS (
-                          SELECT 1 FROM track_artist ta 
-                          WHERE ta.track_id = t.id 
-                            AND ta.artist_id NOT IN (SELECT aa.artist_id FROM album_artist aa WHERE aa.album_id = a.id)
+                          SELECT 1 FROM track_artist ta
+                          WHERE ta.track_id = t.id
+                            AND ta.artist_id NOT IN
+                                (SELECT aa.artist_id FROM album_artist aa WHERE aa.album_id = a.id)
                       )
                       OR (
-                          (SELECT COUNT(*) FROM track_artist ta WHERE ta.track_id = t.id) != 
+                          (SELECT COUNT(*) FROM track_artist ta WHERE ta.track_id = t.id) !=
                           (SELECT COUNT(*) FROM album_artist aa WHERE aa.album_id = a.id)
                       )
                   )
             """)
-            tracks_to_align = cur.fetchall()
-
-            # 预查所有 album_id 对应的 album_artists: [(artist_id, artist_order), ...]
-            cur.execute("SELECT album_id, artist_id, artist_order FROM album_artist ORDER BY album_id, artist_order ASC")
+            tracks_to_align = [(r[0], r[1]) for r in cur.fetchall()]
+            cur.execute("SELECT album_id, artist_id, artist_order FROM album_artist ORDER BY album_id, artist_order")
             album_artists_map: dict[int, list[tuple[int, int]]] = {}
             for aid, artist_id, order in cur.fetchall():
                 album_artists_map.setdefault(aid, []).append((artist_id, order))
 
             aligned_count = 0
+            detached_artist_ids: set[int] = set()
             for tid, aid in tracks_to_align:
                 target_artists = album_artists_map.get(aid)
                 if not target_artists:
                     continue
-                # 删除当前曲目的原有多歌手记录
+                before = self._db_rows(cur, "track_artist", "WHERE track_id = ?", (tid,))
+                detached_artist_ids.update(row["artist_id"] for row in before)
                 cur.execute("DELETE FROM track_artist WHERE track_id = ?", (tid,))
-                # 重新写入对应专辑的主艺术家
                 for artist_id, order in target_artists:
                     cur.execute(
                         "INSERT OR IGNORE INTO track_artist (track_id, artist_id, artist_order) VALUES (?, ?, ?)",
                         (tid, artist_id, order),
                     )
+                after = self._db_rows(cur, "track_artist", "WHERE track_id = ?", (tid,))
+                self._journal(cur, "track_artist", str(tid), before, after)
                 aligned_count += 1
 
-            # 4. 清理游离无专辑且无曲目的客串歌手
-            cur.execute("""
-                SELECT id, name FROM artist
-                WHERE id NOT IN (SELECT DISTINCT artist_id FROM album_artist)
-                  AND id NOT IN (SELECT DISTINCT artist_id FROM track_artist)
-            """)
-            removed_artists = [{"id": r[0], "name": r[1]} for r in cur.fetchall()]
+            # 只清理本次对齐真正移走关联的歌手，保留原本就在库中但
+            # 尚未关联曲目的歌手（可能是扫描中的新数据）。
+            removed_artists = []
+            for artist_id in sorted(detached_artist_ids):
+                cur.execute("""SELECT id, name FROM artist WHERE id = ?
+                               AND id NOT IN (SELECT artist_id FROM album_artist)
+                               AND id NOT IN (SELECT artist_id FROM track_artist)""",
+                            (artist_id,))
+                row = cur.fetchone()
+                if row:
+                    removed_artists.append({"id": row[0], "name": row[1]})
+            for item in removed_artists:
+                aid = item["id"]
+                before = self._db_rows(cur, "artist", "WHERE id = ?", (aid,))[0]
+                self._journal(cur, "artist", str(aid), before, None)
+                cur.execute("DELETE FROM artist WHERE id = ?", (aid,))
 
-            if removed_artists:
-                removed_ids = [r["id"] for r in removed_artists]
-                placeholders = ",".join("?" * len(removed_ids))
-                cur.execute(f"DELETE FROM artist WHERE id IN ({placeholders})", removed_ids)
-
+            cur.execute("SELECT COUNT(*) FROM _fntools_align_journal")
+            if cur.fetchone()[0] == 0:
+                cur.execute("DROP TABLE _fntools_align_journal")
             conn.commit()
-
-            # 获取最新艺术家总数
             cur.execute("SELECT COUNT(*) FROM artist")
-            total_artists_now = cur.fetchone()[0]
-
             return {
                 "ok": True,
                 "aligned_tracks_count": aligned_count,
                 "removed_artists_count": len(removed_artists),
                 "removed_artists": removed_artists,
-                "total_artists_now": total_artists_now,
+                "total_artists_now": cur.fetchone()[0],
             }
 
     def revert_album_artists(self) -> dict:
-        """从备份表恢复曲目原始歌手与全部歌手列表。"""
+        """仅撤销本次对齐记录的行；外部改动冲突时保留日志供人工处理。"""
         db_path = self._find_music_db()
         if not db_path:
             raise RuntimeError("未检测到飞牛音乐数据库")
 
         with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+            conn.row_factory = sqlite3.Row
             cur = conn.cursor()
-            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_fntools_backup_track_artist'")
-            if not cur.fetchone():
-                return {"ok": False, "error": "未发现曲目歌手备份表，无需或无法还原"}
+            cur.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                           AND name IN ('_fntools_align_journal', '_fntools_backup_track_artist')""")
+            tables = {r[0] for r in cur.fetchall()}
+            if "_fntools_align_journal" not in tables:
+                if "_fntools_backup_track_artist" in tables:
+                    return {
+                        "ok": False,
+                        "error": "检测到旧版全表快照。它无法区分对齐后新增的数据，已拒绝自动覆盖；请先备份 music.db 并人工核对。",
+                    }
+                return {"ok": False, "error": "未发现待还原的歌手对齐记录"}
 
-            # 还原 artist 表
-            cur.execute("DELETE FROM artist")
-            cur.execute("INSERT INTO artist SELECT * FROM _fntools_backup_artist")
+            conn.execute("BEGIN IMMEDIATE")
+            cur.execute("SELECT kind, row_key, before_json, after_json FROM _fntools_align_journal")
+            entries = [(r["kind"], r["row_key"], json.loads(r["before_json"]),
+                        json.loads(r["after_json"])) for r in cur.fetchall()]
+            restored = 0
+            skipped: list[dict[str, str]] = []
+            # 先恢复可能被删的歌手，再恢复曲目关联，最后清理新补的专辑关联。
+            for kind in ("artist", "track_artist", "album_artist"):
+                for entry_kind, key, before, after in entries:
+                    if entry_kind != kind:
+                        continue
+                    cur.execute("SAVEPOINT fntools_revert_row")
+                    try:
+                        if kind == "artist":
+                            current = self._db_rows(cur, "artist", "WHERE id = ?", (int(key),))
+                            if not current:
+                                self._insert_db_row(cur, "artist", before)
+                            elif current != [before]:
+                                raise ValueError("歌手 ID 已由其他数据占用")
+                        elif kind == "track_artist":
+                            cur.execute("SELECT 1 FROM track WHERE id = ?", (int(key),))
+                            if not cur.fetchone():
+                                raise ValueError("曲目已被删除")
+                            current = self._db_rows(cur, "track_artist",
+                                                    "WHERE track_id = ?", (int(key),))
+                            if current == after:
+                                cur.execute("DELETE FROM track_artist WHERE track_id = ?", (int(key),))
+                                for row in before:
+                                    self._insert_db_row(cur, "track_artist", row)
+                            elif current != before:
+                                raise ValueError("曲目歌手关联在对齐后又被修改")
+                        else:
+                            album_id, artist_id = (int(part) for part in key.split(":"))
+                            current = self._db_rows(cur, "album_artist",
+                                                    "WHERE album_id = ? AND artist_id = ?",
+                                                    (album_id, artist_id))
+                            if current == [after]:
+                                cur.execute("SELECT id FROM track WHERE album_id = ? ORDER BY id",
+                                            (album_id,))
+                                track_ids = [r[0] for r in cur.fetchall()]
+                                if track_ids != before["track_ids"]:
+                                    raise ValueError("专辑在对齐后新增或删除了曲目")
+                                if track_ids:
+                                    placeholders = ",".join("?" for _ in track_ids)
+                                    cur.execute(
+                                        "SELECT 1 FROM _fntools_align_journal "
+                                        "WHERE kind = 'track_artist' AND row_key IN ("
+                                        + placeholders + ") LIMIT 1",
+                                        tuple(str(tid) for tid in track_ids),
+                                    )
+                                    if cur.fetchone():
+                                        raise ValueError("关联曲目的歌手还原尚未完成")
+                                cur.execute("DELETE FROM album_artist WHERE album_id = ? AND artist_id = ?",
+                                            (album_id, artist_id))
+                            elif current:
+                                raise ValueError("专辑艺术家关联在对齐后又被修改")
 
-            # 还原 track_artist 表
-            cur.execute("DELETE FROM track_artist")
-            cur.execute("INSERT INTO track_artist SELECT * FROM _fntools_backup_track_artist")
+                        cur.execute("DELETE FROM _fntools_align_journal WHERE kind = ? AND row_key = ?",
+                                    (kind, key))
+                        cur.execute("RELEASE SAVEPOINT fntools_revert_row")
+                        restored += 1
+                    except (ValueError, sqlite3.Error) as exc:
+                        cur.execute("ROLLBACK TO SAVEPOINT fntools_revert_row")
+                        cur.execute("RELEASE SAVEPOINT fntools_revert_row")
+                        skipped.append({"kind": kind, "id": key, "reason": str(exc)})
 
-            # 删除备份表
-            cur.execute("DROP TABLE IF EXISTS _fntools_backup_artist")
-            cur.execute("DROP TABLE IF EXISTS _fntools_backup_track_artist")
-
+            cur.execute("SELECT COUNT(*) FROM _fntools_align_journal")
+            pending = cur.fetchone()[0]
+            if pending == 0:
+                cur.execute("DROP TABLE _fntools_align_journal")
             conn.commit()
-
             cur.execute("SELECT COUNT(*) FROM artist")
-            total_artists_now = cur.fetchone()[0]
-
             return {
-                "ok": True,
-                "message": "已成功还原原始曲目歌手关联与全部歌手列表",
-                "total_artists_now": total_artists_now,
+                "ok": pending == 0,
+                "message": "歌手对齐已还原" if pending == 0 else "部分条目有后续改动，已保留待还原记录",
+                "restored_count": restored,
+                "pending_count": pending,
+                "skipped": skipped,
+                "total_artists_now": cur.fetchone()[0],
             }
 
     # -----------------------------------------------------------------------
@@ -1432,20 +1591,17 @@ class MusicArtistEnhancer(Patch):
                 continue
 
             def merge_guids(file_names, guid_map, current_items):
-                """按名字解析 GUID，并与库中现有列表**合并**。
-
-                合并而不是整体替换：文件里写了 3 位艺术家、其中 1 位在库里时，
-                整体替换会把另外 2 位静默删掉（用户视角是「刷新后合唱歌手消失」），
-                而它们只是「库里还没有」、并不是「文件里没有」。
-                未命中的名字照旧回报给用户。
-                """
+                """标签能完整解析时替换旧关联；缺失名称时保留旧项防止误删。"""
                 resolved, missing = [], []
                 for name in file_names:
                     hit = guid_map.get(name.lower())
-                    if hit:
+                    if hit and hit not in resolved:
                         resolved.append(hit)
                     else:
-                        missing.append(name)
+                        if not hit:
+                            missing.append(name)
+                if file_names and not missing:
+                    return resolved, missing
                 merged = list(resolved)
                 for item in current_items or []:
                     g = item.get("guid")
@@ -1464,7 +1620,7 @@ class MusicArtistEnhancer(Patch):
                 "guid": guid,
                 "title": tags.get("title") or row["title"],
                 "album": tags.get("album") or None,
-                # merge_guids 已保证：库里已有的项不会因为「文件里没写」而丢失
+                # 标签缺失或不能完整解析时保留旧项；完整解析则精确替换
                 "artistGUIDs": artist_guids,
                 "genreGUIDs": genre_guids,
                 # 封面必须传原值：更新接口的字段名是 coverGUID（大写），
@@ -1750,6 +1906,8 @@ class MusicArtistEnhancer(Patch):
                 "ok": True,
                 "stats": stats,
                 "album_stats": album_stats,
+                "save_local_artist_jpg": _setting_enabled(
+                    _store.CONFIG.get("save_local_artist_jpg", True)),
             }
 
         # GET /align-status: 专辑艺术家对齐与客串歌手统计
@@ -1765,7 +1923,7 @@ class MusicArtistEnhancer(Patch):
         if path == "/align-album-artists" and method == "POST":
             try:
                 res = self.align_album_artists()
-                return 200, {"ok": True, "data": res}
+                return 200, {"ok": bool(res.get("ok")), "data": res}
             except Exception as e:
                 return 500, {"error": str(e)}
 
@@ -1773,7 +1931,7 @@ class MusicArtistEnhancer(Patch):
         if path == "/revert-album-artists" and method == "POST":
             try:
                 res = self.revert_album_artists()
-                return 200, {"ok": True, "data": res}
+                return 200, {"ok": bool(res.get("ok")), "data": res}
             except Exception as e:
                 return 500, {"error": str(e)}
 
@@ -1812,13 +1970,19 @@ class MusicArtistEnhancer(Patch):
                 "results": results,
             }
 
-        # POST /scan-import-local: 一键扫描并导入所有本地 artist.jpg
-        # body 可选 {"force": true} —— 忽略时间戳全量重导（强制刷新）
+        # POST /scan-import-local: 默认全库；指定 artist_id 时只处理该歌手。
+        # body 可选 {"force": true} —— 忽略时间戳重导。
         if path == "/scan-import-local" and method == "POST":
             try:
                 force = bool((body or {}).get("force"))
-                res = self.scan_and_import_local_covers(force=force)
+                raw_artist_id = (body or {}).get("artist_id")
+                artist_id = int(raw_artist_id) if raw_artist_id is not None else None
+                if artist_id is not None and artist_id <= 0:
+                    raise ValueError("歌手 ID 必须为正整数")
+                res = self.scan_and_import_local_covers(force=force, artist_id=artist_id)
                 return 200, {"ok": True, "data": res}
+            except ValueError as e:
+                return 400, {"error": str(e)}
             except Exception as e:
                 return 500, {"error": str(e)}
 
@@ -1856,4 +2020,3 @@ class MusicArtistEnhancer(Patch):
 
 
 register(MusicArtistEnhancer)
-

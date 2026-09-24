@@ -153,7 +153,7 @@ def _fetch_call(route: str, body: str, *, proxy_url: str = "", port: int = 18080
     base = _proxy_base(proxy_url, port)
     return ("(async()=>{let c=new AbortController,t=setTimeout(()=>c.abort(),90000);"
             f"try{{let r=await fetch({base}+{json.dumps(route)},"
-            '{method:"POST",headers:{"Content-Type":"application/json"},'
+            '{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},'
             f"body:JSON.stringify({body}),signal:c.signal}});let j=await r.json();"
             'if(!r.ok||!j.ok)throw Error(j.error||j.data?.error||"图片请求失败");return j;'
             '}finally{clearTimeout(t)}})()')

@@ -218,32 +218,19 @@ class HideNoAvatarActorsTests(unittest.TestCase):
             self.assertTrue(res_rev.ok)
             self.assertEqual(tmppath.read_text(), FIXTURE_TEXT)
 
-    def test_cleanup_db_placeholders(self):
+    def test_apply_never_connects_to_media_database(self):
         import tempfile
-        import sqlite3
         with tempfile.TemporaryDirectory() as tmpdir:
-            fake_db = Path(tmpdir) / "trimmedia.db"
-            conn = sqlite3.connect(str(fake_db))
-            c = conn.cursor()
-            c.execute("CREATE TABLE person (guid TEXT, name TEXT, profile_path TEXT)")
-            c.execute("INSERT INTO person VALUES ('g1', 'P1', '/b6/19/13aMSYBX...webp')")
-            c.execute("INSERT INTO person VALUES ('g2', 'P2', '/72/17/Aqon0a2...webp')")
-            c.execute("INSERT INTO person VALUES ('g3', 'P3', '/good/avatar.webp')")
-            conn.commit()
-            conn.close()
-
-            with patch.object(self.patch, "_cleanup_db_placeholders") as mock_cleanup:
-                # Test real logic on fake_db
-                conn = sqlite3.connect(str(fake_db))
-                c = conn.cursor()
-                c.execute("UPDATE person SET profile_path = '' WHERE profile_path LIKE '%13aMSYBX%' OR profile_path LIKE '%Aqon0a2%'")
-                updated = c.rowcount
-                conn.commit()
-                self.assertEqual(updated, 2)
-                c.execute("SELECT profile_path FROM person ORDER BY guid")
-                rows = [r[0] for r in c.fetchall()]
-                self.assertEqual(rows, ["", "", "/good/avatar.webp"])
-                conn.close()
+            target = Path(tmpdir) / "bundle.js"
+            target.write_text(FIXTURE_TEXT, encoding="utf-8")
+            for dry_run in (True, False):
+                ctx = PatchContext(dry_run=dry_run, settings={"assets_dir": tmpdir})
+                ctx.backup = Mock()
+                ctx.write = lambda path, data: path.write_bytes(data)
+                with patch("sqlite3.connect", side_effect=AssertionError("不应修改影视数据库")):
+                    result = self.patch.apply(ctx)
+                self.assertTrue(result.ok)
+            self.assertIn(MARKER, target.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

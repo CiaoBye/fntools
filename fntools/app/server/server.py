@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
+import re
+import secrets
+import ssl
 import subprocess
 import threading
 import time
@@ -43,6 +48,49 @@ CONFIG_WHITELIST = {
 }
 
 SECRET_KEYS = {"emby_token", "media_token", "tmdb_token", "fanart_token"}
+ADMIN_TOKEN_FILE = env.DATA_ROOT / "admin_token"
+SESSION_COOKIE = "fntools_session"
+_ADMIN_TOKEN_LOCK = threading.Lock()
+
+
+def _admin_token() -> str:
+    """Read or create the local admin credential; never expose it through HTTP."""
+    with _ADMIN_TOKEN_LOCK:
+        try:
+            token = ADMIN_TOKEN_FILE.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            ADMIN_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fresh = secrets.token_urlsafe(32)
+            try:
+                fd = os.open(ADMIN_TOKEN_FILE,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                token = ADMIN_TOKEN_FILE.read_text(encoding="ascii").strip()
+            else:
+                with os.fdopen(fd, "w", encoding="ascii") as output:
+                    output.write(fresh + "\n")
+                token = fresh
+        if len(token) < 32:
+            raise RuntimeError("管理员令牌无效，请检查本地 admin_token 文件")
+        return token
+
+
+def _session_value(token: str, issued_at: int | None = None) -> str:
+    issued_at = int(time.time()) if issued_at is None else issued_at
+    digest = hmac.new(token.encode("ascii"),
+                      f"fntools-session-v1:{issued_at}".encode("ascii"),
+                      hashlib.sha256).hexdigest()
+    return f"{issued_at}.{digest}"
+
+
+def _valid_session(token: str, value: str) -> bool:
+    timestamp, sep, _ = value.partition(".")
+    if not sep or len(timestamp) > 12 or not timestamp.isascii() or not timestamp.isdecimal():
+        return False
+    issued_at = int(timestamp)
+    if not 0 <= time.time() - issued_at <= 86400:
+        return False
+    return hmac.compare_digest(value, _session_value(token, issued_at))
 
 
 def _mask(value: str) -> str:
@@ -66,6 +114,13 @@ def public_config() -> dict:
 
 
 def patch_view(p: _patch.Patch) -> dict:
+    if os.environ.get("FNTOOLS_TEST_MODE") == "1":
+        # 生命周期测试只需确认注册成功；真实 check 可能探测 NAS 服务，
+        # 甚至把发现的凭据写进测试实例的配置文件。
+        return {"meta": p.meta.to_dict(),
+                "status": _patch.PatchStatus(available=False,
+                    message="生命周期测试模式，不检查现网服务").to_dict(),
+                "state": {}}
     try:
         st = _patch.status_of(p)
     except Exception as exc:
@@ -90,6 +145,22 @@ def is_poster_search_enabled() -> bool:
     return False
 
 
+def _film_browser_port() -> int:
+    """影视网页使用自身端口；API 则常经 fnOS 的 5666 网关访问。"""
+    for manifest in (Path("/var/apps/trim.media/manifest"),
+                     Path("/usr/local/apps/@appcenter/trim.media/manifest")):
+        try:
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                key, sep, value = line.partition("=")
+                if sep and key.strip() == "service_port":
+                    port = int(value.strip().strip("\"'`"))
+                    if 1 <= port <= 65535:
+                        return port
+        except (OSError, ValueError):
+            continue
+    return 8005
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"FnTools/{env.APP_VERSION}"
     protocol_version = "HTTP/1.1"
@@ -102,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
         "/api/fanart-preview",
     }
     POSTER_IMAGES_PATHS = CORS_ALLOWED_PATHS
+    PUBLIC_API_PATHS = {"/api/health", "/api/auth/status", "/api/auth/session",
+                        "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview"}
 
     @classmethod
     def _is_cors_allowed(cls, path: str) -> bool:
@@ -111,18 +184,21 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _poster_origin(self) -> str | None:
-        """只允许配置的影视来源，或同一 NAS 主机上的影视端口。"""
+    def _poster_origin(self, *, music: bool = False) -> str | None:
+        """按功能限定同机来源；音乐管理只接受 fnOS 音乐网关。"""
         origin = self.headers.get("Origin", "")
         try:
             parsed = urllib.parse.urlsplit(origin)
             media = urllib.parse.urlsplit(_store.CONFIG.get("media_base") or
                                            "http://127.0.0.1:5666")
             request_host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname
+            allowed_ports = {media.port or (443 if media.scheme == "https" else 80)}
+            if not music:
+                allowed_ports.add(_film_browser_port())
             if (parsed.scheme == media.scheme and parsed.hostname in
                     {media.hostname, request_host} and
-                    (parsed.port or (443 if parsed.scheme == "https" else 80)) ==
-                    (media.port or (443 if media.scheme == "https" else 80)) and
+                    (parsed.port or (443 if parsed.scheme == "https" else 80)) in
+                    allowed_ports and
                     not parsed.username and not parsed.password and not parsed.path and
                     not parsed.query and not parsed.fragment):
                 return origin
@@ -132,24 +208,53 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cors_origin(self, path: str = "") -> str | None:
         """根据路径返回允许的跨域来源。"""
-        if path in self.POSTER_IMAGES_PATHS:
-            return self._poster_origin()
+        return (self._poster_origin(
+            music=path.startswith("/api/patch-custom/music-artist-enhancer/"))
+            if self._is_cors_allowed(path) else None)
+
+    def _same_origin(self) -> bool:
         origin = self.headers.get("Origin", "")
-        if not origin:
-            return None
+        host = self.headers.get("Host", "")
         try:
             parsed = urllib.parse.urlsplit(origin)
-            media = urllib.parse.urlsplit(_store.CONFIG.get("media_base") or
-                                           "http://127.0.0.1:5666")
-            request_host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname
-            allowed_hosts = {media.hostname, request_host, "localhost", "127.0.0.1"}
-            if (parsed.scheme in {"http", "https"} and parsed.hostname in allowed_hosts and
-                    not parsed.username and not parsed.password and not parsed.path and
-                    not parsed.query and not parsed.fragment):
-                return origin
+            requested = urllib.parse.urlsplit("//" + host)
+            return (parsed.scheme in {"http", "https"} and
+                    parsed.hostname == requested.hostname and
+                    parsed.port == requested.port and
+                    not parsed.username and not parsed.password and
+                    not parsed.path and not parsed.query and not parsed.fragment)
         except ValueError:
-            pass
-        return None
+            return False
+
+    def _auth_kind(self) -> str:
+        token = _admin_token()
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), token):
+            return "bearer"
+        cookie_header = self.headers.get("Cookie", "")
+        for part in cookie_header.split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name == SESSION_COOKIE and _valid_session(token, value):
+                return "cookie"
+        return ""
+
+    def _authorize_api(self, method: str, path: str) -> bool:
+        if path in self.PUBLIC_API_PATHS or path in {
+                "/api/patch-custom/music-artist-enhancer/script.js",
+                "/api/patch-custom/music-artist-enhancer/fnmusic_enhancer.js"}:
+            return True
+        kind = self._auth_kind()
+        if not kind:
+            self.json(401, {"error": "需要管理员授权"})
+            return False
+        if kind == "cookie" and method in {"POST", "DELETE"}:
+            # SameSite cookie is host-scoped (not port-scoped). A second service
+            # on the NAS must not be able to use it for arbitrary admin writes.
+            cross_origin = bool(self._cors_origin(path))
+            if not (self._same_origin() or cross_origin):
+                self.json(403, {"error": "不允许此来源执行写入"})
+                return False
+        return True
 
     def do_OPTIONS(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
@@ -178,6 +283,7 @@ class Handler(BaseHTTPRequestHandler):
             origin = self._cors_origin(path)
             if origin:
                 self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
                 self.send_header("Vary", "Origin")
         for k, v in extra.items():
             self.send_header(k, v)
@@ -213,6 +319,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args) -> None:  # 收敛默认 stderr 噪音
         text = fmt % args
+        text = re.sub(r"(/hook/emby/)[^ ?\"/]+", r"\1<redacted>", text)
         # 形如 `"GET /api/health HTTP/1.1" 200 -`
         if any(f'"{m} {p}' in text for p in self.QUIET_PATHS for m in ("GET", "POST")):
             if " 200 " in text or " 304 " in text:
@@ -237,10 +344,17 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         query = dict(urllib.parse.parse_qsl(parsed.query))
         try:
+            if os.environ.get("FNTOOLS_TEST_MODE") == "1" and (
+                    (path.startswith("/api/") and path not in {
+                        "/api/health", "/api/patches", "/api/auth/status",
+                        "/api/auth/session"}) or path.startswith("/hook/")):
+                return self.json(403, {"error": "生命周期测试模式不执行此操作"})
             if (path in self.POSTER_IMAGES_PATHS and self.headers.get("Origin") and
                     not self._poster_origin()):
                 return self.json(403, {"error": "不允许此来源"})
             if path.startswith("/api/"):
+                if not self._authorize_api(method, path):
+                    return
                 self._api(method, path, query)
             elif path.startswith("/hook/"):
                 self._hook(method, path)
@@ -256,6 +370,26 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- REST API -----------------------------------------------------------
     def _api(self, method: str, path: str, query: dict) -> None:
+        if path == "/api/auth/status" and method == "GET":
+            return self.json(200, {"authenticated": bool(self._auth_kind()),
+                                   "token_file": str(ADMIN_TOKEN_FILE)})
+
+        if path == "/api/auth/session" and method == "POST":
+            auth = self.headers.get("Authorization", "")
+            token = _admin_token()
+            if not (auth.startswith("Bearer ") and
+                    hmac.compare_digest(auth[7:].strip(), token)):
+                return self.json(401, {"error": "管理员令牌无效"})
+            cookie = (f"{SESSION_COOKIE}={_session_value(token)}; Path=/api/; "
+                      "HttpOnly; SameSite=Strict; Max-Age=86400")
+            if isinstance(self.connection, ssl.SSLSocket):
+                cookie += "; Secure"
+            return self._send(200, b'{"ok":true}', extra={"Set-Cookie": cookie})
+
+        if path == "/api/auth/logout" and method == "POST":
+            return self._send(200, b'{"ok":true}', extra={"Set-Cookie":
+                f"{SESSION_COOKIE}=; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=0"})
+
         # 仅代理固定 TMDB CDN 的图片路径，不接受任意 URL。
         if path == "/api/tmdb-preview" and method == "GET":
             from clients.tmdb import TmdbClient, TmdbError
@@ -461,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
             mgr._counter = 0
             body = self.read_json()
             res = mgr.rollback(force=bool(body.get("force")))
-            return self.json(200, {"ok": not res["errors"], **res})
+            return self.json(200, {"ok": not (res["errors"] or res["skipped"]), **res})
 
         if ((path.startswith("/api/backups/") and method == "DELETE") or
                 (path.startswith("/api/backups/") and path.endswith("/delete") and method == "POST")):
@@ -478,16 +612,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/rollback-all" and method == "POST":
             body = self.read_json()
             force = bool(body.get("force"))
+            disable_results = []
             for p in _patch.all_patches():
                 try:
                     sp = _store.patch_state(p.meta.id)
                     st = _patch.status_of(p)
                     if sp.get("enabled") or st.enabled:
-                        _patch.disable(p)
+                        outcome = _patch.disable(p, force=force)
+                        disable_results.append({"id": p.meta.id, **outcome.to_dict()})
                 except Exception as exc:
                     _log.error(f"全部还原停用补丁 {p.meta.id} 失败：{exc}")
+                    disable_results.append({"id": p.meta.id, "ok": False,
+                                            "message": str(exc)})
             res = _backup.rollback_all(force=force)
-            return self.json(200, {"ok": True, "results": res})
+            complete = all(r.get("ok") for r in disable_results) and all(
+                not (r.get("skipped") or r.get("errors")) for r in res)
+            return self.json(200, {"ok": complete, "disabled": disable_results,
+                                   "results": res})
 
         # 日志
         if path == "/api/logs":
@@ -501,10 +642,14 @@ class Handler(BaseHTTPRequestHandler):
             from clients.emby import EmbyClient
             body = self.read_json()
             cfg = _store.CONFIG.all()
-            base = body.get("emby_url") or cfg.get("emby_url", "")
-            token = body.get("emby_token") or cfg.get("emby_token", "")
-            if token and "*" in token:
-                token = cfg.get("emby_token", "")
+            base = str(body.get("emby_url") or cfg.get("emby_url", "")).rstrip("/")
+            configured_base = str(cfg.get("emby_url") or "").rstrip("/")
+            supplied = str(body.get("emby_token") or "")
+            use_saved = not supplied or "*" in supplied
+            if use_saved and base != configured_base:
+                return self.json(400, {"ok": False,
+                                       "message": "测试其他 Emby 地址时必须提供新的 API Key"})
+            token = str(cfg.get("emby_token") or "") if use_saved else supplied
             ok, msg = EmbyClient(base, token).test()
             return self.json(200, {"ok": ok, "message": msg})
 
@@ -591,13 +736,16 @@ class Handler(BaseHTTPRequestHandler):
         if len(segs) >= 4 and segs[2] == "emby":
             token = segs[3]
             expected = _store.CONFIG.get("webhook_token")
-            if not expected or token != expected:
+            if not expected or not hmac.compare_digest(token, expected):
                 _log.warn("webhook token 不匹配，已拒绝", tag="hook")
                 return self.json(403, {"error": "token 无效"})
             payload = self.read_json()
             p = _patch.get("emby-poster-sync")
             if p is None:
                 return self.json(404, {"error": "海报同步补丁未加载"})
+            if (not _store.patch_state(p.meta.id).get("enabled") or
+                    _store.CONFIG.get("sync_enabled") is False):
+                return self.json(200, {"ok": False, "message": "海报同步补丁未启用，事件已忽略"})
             result = p.handle_webhook(payload)
             return self.json(200, result)
         return self.json(404, {"error": "未知 webhook 路径"})
@@ -635,12 +783,12 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
-def make_server(port: int | None = None) -> ThreadingHTTPServer:
+def make_server(port: int | None = None, host: str = "0.0.0.0") -> ThreadingHTTPServer:
     # 注意：端口 0 表示「交给系统分配随机端口」，不能因为 0 是假值就回退到默认端口，
     # 否则测试会去抢占正在运行的实例端口（曾经踩过）。
     if port is None:
         port = env.PORT
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     return httpd
 
@@ -774,25 +922,27 @@ def health_loop(interval: int = 300) -> None:
 
 def serve(port: int | None = None) -> None:
     env.ensure_dirs()
+    test_mode = os.environ.get("FNTOOLS_TEST_MODE") == "1"
     # 尝试自动从本地静默提取影视凭据（免前端配置）
-    try:
-        from clients.media import MediaClient, discover_local_token
-        m_base = _store.CONFIG.get("media_base", "http://127.0.0.1:5666")
-        cur_tok = _store.CONFIG.get("media_token")
-        client = MediaClient(m_base, cur_tok or "")
-        tok_valid = client.check_token()[0] if cur_tok else False
-        if not tok_valid:
-            detected = discover_local_token(m_base)
-            if detected:
-                _store.CONFIG.set("media_token", detected)
-                _log.info("已自动探测并载入本地飞牛影视凭据")
-    except Exception as exc:
-        _log.warn(f"自动探测飞牛影视凭据异常：{exc}")
+    if not test_mode:
+        try:
+            from clients.media import MediaClient, discover_local_token
+            m_base = _store.CONFIG.get("media_base", "http://127.0.0.1:5666")
+            cur_tok = _store.CONFIG.get("media_token")
+            client = MediaClient(m_base, cur_tok or "")
+            tok_valid = client.check_token()[0] if cur_tok else False
+            if not tok_valid:
+                detected = discover_local_token(m_base)
+                if detected:
+                    _store.CONFIG.set("media_token", detected)
+                    _log.info("已自动探测并载入本地飞牛影视凭据")
+        except Exception as exc:
+            _log.warn(f"自动探测飞牛影视凭据异常：{exc}")
 
     loaded = _patch.load_patches()
     _log.info(f"已加载补丁：{', '.join(loaded) or '无'}")
     # 首次启动自动应用推荐默认补丁（如影视前端 UI 增强）
-    if not _store.STATE.get("initialized"):
+    if not test_mode and not _store.STATE.get("initialized"):
         for p in _patch.all_patches():
             if getattr(p.meta, "default_enabled", False):
                 try:
@@ -804,37 +954,40 @@ def serve(port: int | None = None) -> None:
                     _log.warn(f"首次启动应用补丁 {p.meta.id} 异常：{exc}")
         _store.STATE.set("initialized", True)
     # 恢复已启用补丁的常驻任务，并对物理已生效的注入补丁自动对齐状态及平滑升级
-    for p in _patch.all_patches():
-        try:
-            st = _patch.status_of(p)
-            sp = _store.patch_state(p.meta.id)
-            if st.enabled and not sp.get("enabled"):
-                _log.info(f"补丁 {p.meta.id} 物理已生效，自动同步状态为已启用")
-                _store.set_patch_state(p.meta.id, enabled=True, message=st.message)
-            # 若补丁已开启（无论是在配置中开启还是物理已注入），但检测到处于 legacy 状态，自动平滑升级为最新注入
-            if (st.enabled or sp.get("enabled")) and st.available and getattr(st, "details", {}).get("version") == "legacy":
-                _log.info(f"检测到补丁 {p.meta.id} 为历史版本注入，自动执行平滑升级重写...")
-                up_res = _patch.enable(p)
-                _log.info(f"补丁 {p.meta.id} 平滑升级结果：{up_res.message}")
-            p.on_start(_patch.build_ctx(p, with_backup=False))
-        except Exception as exc:
-            _log.error(f"补丁 {p.meta.id} 启动同步失败：{exc}")
-    # 补丁健康校验（发现被升级覆盖等情况）
-    threading.Thread(target=health_loop, daemon=True, name="fntools-health").start()
-    # 版本漂移监视：装好新版本但本进程仍是旧代码时自愈（详见函数注释）
-    threading.Thread(target=version_watch_loop, daemon=True, name="fntools-version").start()
-    httpd = make_server(port)
-    _log.info(f"FnTools 服务已启动：http://0.0.0.0:{httpd.server_address[1]}")
+    if not test_mode:
+        for p in _patch.all_patches():
+            try:
+                st = _patch.status_of(p)
+                sp = _store.patch_state(p.meta.id)
+                if st.enabled and not sp.get("enabled"):
+                    _log.info(f"补丁 {p.meta.id} 物理已生效，自动同步状态为已启用")
+                    _store.set_patch_state(p.meta.id, enabled=True, message=st.message)
+                # 若补丁已开启（无论是在配置中开启还是物理已注入），但检测到处于 legacy 状态，自动平滑升级为最新注入
+                if (st.enabled or sp.get("enabled")) and st.available and getattr(st, "details", {}).get("version") == "legacy":
+                    _log.info(f"检测到补丁 {p.meta.id} 为历史版本注入，自动执行平滑升级重写...")
+                    up_res = _patch.enable(p)
+                    _log.info(f"补丁 {p.meta.id} 平滑升级结果：{up_res.message}")
+                p.on_start(_patch.build_ctx(p, with_backup=False))
+            except Exception as exc:
+                _log.error(f"补丁 {p.meta.id} 启动同步失败：{exc}")
+        # 补丁健康校验（发现被升级覆盖等情况）
+        threading.Thread(target=health_loop, daemon=True, name="fntools-health").start()
+        # 版本漂移监视：装好新版本但本进程仍是旧代码时自愈（详见函数注释）
+        threading.Thread(target=version_watch_loop, daemon=True, name="fntools-version").start()
+    host = "127.0.0.1" if test_mode else "0.0.0.0"
+    httpd = make_server(port, host=host)
+    _log.info(f"FnTools 服务已启动：http://{host}:{httpd.server_address[1]}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        for p in _patch.all_patches():
-            try:
-                p.on_stop(_patch.build_ctx(p, with_backup=False))
-            except Exception:
-                pass
+        if not test_mode:
+            for p in _patch.all_patches():
+                try:
+                    p.on_stop(_patch.build_ctx(p, with_backup=False))
+                except Exception:
+                    pass
         httpd.server_close()
 
 

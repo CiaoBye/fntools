@@ -343,7 +343,7 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     return result
 
 
-def disable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
+def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> ApplyResult:
     """停用补丁：常驻型仅停止；注入型执行回滚。"""
     t0 = time.time()
     st = _store.patch_state(patch.meta.id)
@@ -359,22 +359,33 @@ def disable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     # 若补丁在 apply 中登记过备份，则同时执行文件级回滚
     backup_id = st.get("backup_id")
     rolled_back: dict | None = None
+    rollback_pending = False
     if backup_id and not dry_run:
         rec = _backup.find_record(backup_id)
-        if rec and rec.applied and not rec.reverted:
+        if rec is None:
+            rollback_pending = True
+            result.ok = False
+            result.message += "；备份记录不存在，无法确认文件已恢复"
+        elif rec.applied and not rec.reverted:
             mgr = _backup.BackupManager.__new__(_backup.BackupManager)
             mgr.record = rec
             mgr._counter = 0
-            rolled_back = mgr.rollback()
+            rolled_back = mgr.rollback(force=force)
+            if rolled_back["skipped"] or rolled_back["errors"]:
+                rollback_pending = True
+                result.ok = False
+                result.message += "；文件回滚未完成，可从备份记录重试或强制还原"
 
     if not dry_run:
         _store.set_patch_state(patch.meta.id, enabled=False,
                                last_disable=time.strftime("%Y-%m-%d %H:%M:%S"),
+                               rollback_pending=rollback_pending,
                                message=result.message)
     detail = result.message
     if rolled_back:
         detail += (f" | 文件回滚 还原{len(rolled_back['restored'])} "
-                   f"删除{len(rolled_back['removed'])} 跳过{len(rolled_back['skipped'])}")
+                   f"删除{len(rolled_back['removed'])} 跳过{len(rolled_back['skipped'])} "
+                   f"错误{len(rolled_back['errors'])}")
     _log.audit("patch.disable.done", patch=patch.meta.id,
                result="ok" if result.ok else "fail",
                detail=f"{detail} ({time.time() - t0:.2f}s)")
