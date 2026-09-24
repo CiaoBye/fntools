@@ -305,9 +305,20 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
             result.ok = False
             result.message = f"备份提交失败：{exc}"
 
-    # 重复启用或配置变更重写时，保留首次启用建立的恢复点，避免被后续修改的快照冲掉。
+    # 同一版资源重写时保留首次恢复点；若应用升级已换掉被注入文件，
+    # 旧恢复点属于旧版官方资源，必须改用本次新资源的备份，避免回滚跨版本覆盖。
     if not dry_run and previous.get("backup_id"):
-        result.backup_id = previous.get("backup_id")
+        old_id = previous["backup_id"]
+        old = _backup.find_record(old_id)
+        if not result.ok or not result.backup_id:
+            result.backup_id = old_id
+        elif old and old.applied and not old.reverted:
+            old_items = {item.path: item for item in old.items}
+            new_items = {item.path: item for item in ctx.backup.record.items}
+            if (old_items.keys() == new_items.keys() and
+                    all(new_items[path].sha256 == item.after_sha256
+                        for path, item in old_items.items())):
+                result.backup_id = old_id
 
     rollback_ok = True
     if not result.ok and not dry_run and ctx.backup and ctx.backup.record.items:

@@ -20,6 +20,7 @@ from patches.poster_search_all_langs import (
     V5_IMAGE_MARKER,
     V6_IMAGE_MARKER,
     PosterSearchAllLanguages,
+    POSTER_VARIANTS,
     make_multilang_call,
     prepare_image_transform,
     restore_legacy_injections,
@@ -82,6 +83,20 @@ class PosterSearchRestoreAndUpgradeTests(unittest.TestCase):
         restored, rcount = restore_poster_search_injections(transformed)
         self.assertEqual(rcount, 6)
         self.assertEqual(restored, self.fixture)
+
+    def test_film_098_1_anchor_variant_roundtrip(self):
+        old, current = POSTER_VARIANTS
+        fixture = self.fixture
+        for key in ("source", "preview", "confirm", "state", "refresh", "content"):
+            self.assertEqual(fixture.count(old[key]), 1)
+            fixture = fixture.replace(old[key], current[key])
+        transformed, count = prepare_image_transform(fixture)
+        self.assertEqual(count, 6)
+        self.assertIn("R.image.getFromCloud(n)", transformed)
+        self.assertIn("(0,K.jsx)", transformed)
+        restored, restored_count = restore_poster_search_injections(transformed)
+        self.assertEqual(restored_count, 6)
+        self.assertEqual(restored, fixture)
 
     def test_seamless_upgrade_from_v4_injection(self):
         v4_text = self.fixture.replace(

@@ -89,6 +89,8 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "first_run_mode": "baseline",
     "save_local_artist_jpg": True,
     "inject_web_button": True,
+    # 个人 NAS 默认直接使用面板；需要共享访问控制时可在本机配置中启用。
+    "require_admin_token": False,
     "log_level": "info",
 })
 

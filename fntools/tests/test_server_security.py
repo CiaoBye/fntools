@@ -30,6 +30,21 @@ class ApiAuthTests(unittest.TestCase):
         active = patch.object(server, "_admin_token", return_value=TOKEN)
         active.start()
         self.addCleanup(active.stop)
+        required = patch.object(server._store.CONFIG, "get",
+            side_effect=lambda key, default=None: "true" if key == "require_admin_token" else default)
+        required.start()
+        self.addCleanup(required.stop)
+
+    def test_personal_mode_has_no_login_but_rejects_foreign_browser_writes(self):
+        with patch.object(server._store.CONFIG, "get", return_value=False), \
+             patch.object(server, "_admin_token", side_effect=AssertionError("不应读取令牌")):
+            self.assertTrue(handler()._authorize_api("GET", "/api/config"))
+            self.assertTrue(handler()._authorize_api("POST", "/api/config"))
+            self.assertTrue(handler(origin="http://nas.test:18080")._authorize_api(
+                "POST", "/api/config"))
+            foreign = handler(origin="http://evil.test:18080")
+            self.assertFalse(foreign._authorize_api("POST", "/api/config"))
+            self.assertEqual(foreign.json.call_args.args[0], 403)
 
     def test_admin_api_requires_credential(self):
         h = handler()

@@ -87,26 +87,62 @@ ORIGINAL_STATE = '[a,o]=(0,q.useState)(null),{loading:s,data:c,error:u,run:d}=nr
 ORIGINAL_REFRESH = 'f=z(()=>{d(Tt(2,5)*100)})'
 ORIGINAL_CONTENT = 'children:[h&&(0,J.jsx)(yV,{photoType:n.photo_type}),'
 
+# 影视 0.9.8-1 重新压缩了同一个海报组件。逐项核对六个唯一锚点，
+# 不按变量名做宽松正则，以免将刮削或其他图片弹窗误改。
+POSTER_VARIANTS = (
+    {"source": ORIGINAL_SOURCE, "preview": ORIGINAL_PREVIEW,
+     "confirm": ORIGINAL_CONFIRM, "state": ORIGINAL_STATE,
+     "refresh": ORIGINAL_REFRESH, "content": ORIGINAL_CONTENT,
+     "api": "B", "react": "q", "runner": "nr", "timer": "Tt",
+     "jsx": "J", "title": "yV", "toast": "Me", "preview_fn": "qE"},
+    {"source": '(await R.image.getFromCloud(n)).data):{images:[]}',
+     "preview": 'src:QE(d),loader:',
+     "confirm": 'm=z(()=>{if(p){Ne.info(i(`modals.searchImage.selectRequired`));return}r(a),e()})',
+     "state": '[a,o]=(0,G.useState)(null),{loading:s,data:c,error:u,run:d}=gr(async e=>',
+     "refresh": 'f=z(()=>{d(oee(2,5)*100)})',
+     "content": 'children:[h&&(0,K.jsx)(SV,{photoType:n.photo_type}),',
+     "api": "R", "react": "G", "runner": "gr", "timer": "oee",
+     "jsx": "K", "title": "SV", "toast": "Ne", "preview_fn": "QE"},
+)
+
+
+def _injected_variant(text: str) -> dict[str, str] | None:
+    """从仍保留在回退分支中的官方 API 确认注入资源版本。"""
+    matched = [v for v in POSTER_VARIANTS
+               if f'{v["api"]}.image.getFromCloud(n)' in text]
+    return matched[0] if len(matched) == 1 else None
+
 
 def restore_poster_search_injections(text: str) -> tuple[str, int]:
     """精确逆转所有版本（v2/v3/v4/v5/v6/v7）的海报弹窗注入，恢复为官方原生结构。"""
     clean = text
     count = 0
+    variant = _injected_variant(text)
+    if (IMAGE_MARKER in text or IMPORT_MARKER in text) and not variant:
+        raise ValueError("无法确认影视海报注入所基于的官方版本，拒绝不完整还原")
 
     # 1. 预览地址替换还原
-    if "src:n.fntools_preview||qE(d),loader:" in clean:
-        clean = clean.replace("src:n.fntools_preview||qE(d),loader:", ORIGINAL_PREVIEW)
-        count += 1
+    for current in POSTER_VARIANTS:
+        preview = f'src:n.fntools_preview||{current["preview_fn"]}(d),loader:'
+        if preview in clean:
+            clean = clean.replace(preview, current["preview"])
+            count += 1
 
     # 2. 刷新回调还原
-    if "f=z(()=>{o(null);d(Tt(2,5)*100,FNT_source)})" in clean:
-        clean = clean.replace("f=z(()=>{o(null);d(Tt(2,5)*100,FNT_source)})", ORIGINAL_REFRESH)
-        count += 1
+    for current in POSTER_VARIANTS:
+        refresh = f'f=z(()=>{{o(null);d({current["timer"]}(2,5)*100,FNT_source)}})'
+        if refresh in clean:
+            clean = clean.replace(refresh, current["refresh"])
+            count += 1
 
     # 3. 状态与参数定义还原
-    state_pat = r'\[a,o\]=\(0,q\.useState\)\(null\),\[FNT_source,FNT_setSource\]=\(0,q\.useState\)\("native"\),\{loading:s,data:c,error:u,run:d\}=nr\(async\(e,FNT_requested="native"\)=>'
-    clean, n = re.subn(state_pat, ORIGINAL_STATE, clean)
-    count += n
+    for current in POSTER_VARIANTS:
+        state = (f'[a,o]=(0,{current["react"]}.useState)(null),'
+                 f'[FNT_source,FNT_setSource]=(0,{current["react"]}.useState)("native"),'
+                 f'{{loading:s,data:c,error:u,run:d}}={current["runner"]}(async(e,FNT_requested="native")=>')
+        if state in clean:
+            clean = clean.replace(state, current["state"])
+            count += 1
 
     # 4. 数据获取三源/双源切换逻辑还原为原生云端调用
     p_start = clean.find('(await (FNT_requested===')
@@ -114,24 +150,34 @@ def restore_poster_search_injections(text: str) -> tuple[str, int]:
         p_end = clean.find('.data):{images:[]}', p_start)
         if p_end != -1:
             end_idx = p_end + len('.data):{images:[]}')
-            clean = clean[:p_start] + ORIGINAL_SOURCE + clean[end_idx:]
+            if not variant:
+                raise ValueError("无法确认影视海报原生查询接口，拒绝不完整还原")
+            clean = clean[:p_start] + variant["source"] + clean[end_idx:]
             count += 1
 
     # 5. 来源切换组件容器还原（兼容历史版本 v4/v5/v6 与 v7 分段胶囊选择器）
     legacy_button_pat = r'children:\[\(0,J\.jsxs\)\("div",\{className:"flex gap-2 mb-4",children:\[.*?\]\.map\(.*?key\)\)\}\),h&&\(0,J\.jsx\)\(yV,\{photoType:n\.photo_type\}\),'
-    v7_bar_pat = r'children:\[\(0,J\.jsxs\)\("div",\{className:"fntools-poster-bar",children:\[.*?\)\)\}\)\]\}\),'
     clean, n_legacy = re.subn(legacy_button_pat, ORIGINAL_CONTENT, clean, flags=re.DOTALL)
-    clean, n_v7 = re.subn(v7_bar_pat, ORIGINAL_CONTENT, clean, flags=re.DOTALL)
-    count += (n_legacy + n_v7)
+    count += n_legacy
+    for current in POSTER_VARIANTS:
+        v7_bar_pat = (rf'children:\[\(0,{current["jsx"]}\.jsxs\)\("div",'
+                      r'\{className:"fntools-poster-bar",children:\[.*?\)\)\}\)\]\}\),')
+        clean, n_v7 = re.subn(v7_bar_pat, current["content"], clean, flags=re.DOTALL)
+        count += n_v7
 
     # 6. 确认选中图片导入回调还原
     confirm_pat = r'm=z\(async\(\)=>\{/\*FnTools:poster-import:[^*]+\*/.*?r\(selected\),e\(\)\}\)'
-    clean, n = re.subn(confirm_pat, ORIGINAL_CONFIRM, clean, flags=re.DOTALL)
+    clean, n = re.subn(confirm_pat,
+                       variant["confirm"] if variant else ORIGINAL_CONFIRM,
+                       clean, flags=re.DOTALL)
     count += n
 
     # 7. 同时逆转早期误改的刮削搜索注入
     clean, n_legacy = restore_legacy_injections(clean)
     count += n_legacy
+
+    if any(marker in clean for marker in (IMAGE_MARKER, IMPORT_MARKER)):
+        raise ValueError("影视海报注入还原不完整，拒绝写入")
 
     return clean, count
 
@@ -175,44 +221,49 @@ def prepare_image_transform(text: str, *, proxy_url: str = "", port: int = 18080
     if IMAGE_MARKER in clean:
         raise ValueError("已有新版补丁，请先停用再修改代理配置")
 
-    for fragment in (ORIGINAL_SOURCE, ORIGINAL_PREVIEW, ORIGINAL_CONFIRM, ORIGINAL_STATE, ORIGINAL_REFRESH, ORIGINAL_CONTENT):
-        if clean.count(fragment) != 1:
-            raise ValueError("影视海报弹窗结构发生变化，拒绝不精确的替换")
-    result = clean.replace(ORIGINAL_STATE, '[a,o]=(0,q.useState)(null),[FNT_source,FNT_setSource]=(0,q.useState)("native"),{loading:s,data:c,error:u,run:d}=nr(async(e,FNT_requested="native")=>')
+    variants = [v for v in POSTER_VARIANTS if all(clean.count(v[k]) == 1
+                for k in ("source", "preview", "confirm", "state", "refresh", "content"))]
+    if len(variants) != 1:
+        raise ValueError("影视海报弹窗结构发生变化，拒绝不精确的替换")
+    variant = variants[0]
+    result = clean.replace(variant["state"],
+        f'[a,o]=(0,{variant["react"]}.useState)(null),[FNT_source,FNT_setSource]=(0,{variant["react"]}.useState)("native"),'
+        f'{{loading:s,data:c,error:u,run:d}}={variant["runner"]}(async(e,FNT_requested="native")=>')
     native_call = ("(async()=>{try{return await " + make_image_call('Object.assign({},n,{source:"native"})', proxy_url=proxy_url, port=port) +
-                   ';}catch(err){(typeof Me!=="undefined"&&Me.info)&&Me.info("中英文海报获取失败，已回退到飞牛默认结果");return B.image.getFromCloud(n)}})()')
+                   f';}}catch(err){{(typeof {variant["toast"]}!=="undefined"&&{variant["toast"]}.info)&&{variant["toast"]}.info("中英文海报获取失败，已回退到飞牛默认结果");return {variant["api"]}.image.getFromCloud(n)}}}})()')
     # The query marker occurs once per bundle.
     native_call = native_call.replace(IMAGE_MARKER, "")
     tmdb_call = make_image_call('Object.assign({},n,{source:"tmdb"})', proxy_url=proxy_url, port=port)
     fanart_call = make_image_call('Object.assign({},n,{source:"fanart"})', proxy_url=proxy_url, port=port).replace(IMAGE_MARKER, "")
-    result = result.replace(ORIGINAL_SOURCE, '(await (FNT_requested==="tmdb"?' + tmdb_call + ':(FNT_requested==="fanart"?' + fanart_call + ':' + native_call + '))).data):{images:[]}')
-    result = result.replace(ORIGINAL_REFRESH, 'f=z(()=>{o(null);d(Tt(2,5)*100,FNT_source)})')
-    bar = ('(0,J.jsxs)("div",{className:"fntools-poster-bar",children:['
-           f'(0,J.jsx)("style",{{children:{json.dumps(SEGMENTED_CSS)}}}),'
-           '(0,J.jsx)("div",{className:"fntools-poster-title",children:(0,J.jsx)(yV,{photoType:n.photo_type})}),'
-           '(0,J.jsx)("div",{className:"fntools-segmented",role:"tablist","aria-label":"海报来源",children:'
+    result = result.replace(variant["source"], '(await (FNT_requested==="tmdb"?' + tmdb_call + ':(FNT_requested==="fanart"?' + fanart_call + ':' + native_call + '))).data):{images:[]}')
+    result = result.replace(variant["refresh"], f'f=z(()=>{{o(null);d({variant["timer"]}(2,5)*100,FNT_source)}})')
+    jsx, title = variant["jsx"], variant["title"]
+    bar = (f'(0,{jsx}.jsxs)("div",{{className:"fntools-poster-bar",children:['
+           f'(0,{jsx}.jsx)("style",{{children:{json.dumps(SEGMENTED_CSS)}}}),'
+           f'(0,{jsx}.jsx)("div",{{className:"fntools-poster-title",children:(0,{jsx}.jsx)({title},{{photoType:n.photo_type}})}}),'
+           f'(0,{jsx}.jsx)("div",{{className:"fntools-segmented",role:"tablist","aria-label":"海报来源",children:'
            '[ ["native","飞牛"], ["tmdb","TMDB"], ["fanart","Fanart"] ].map(([key,label])=>'
-           '(0,J.jsx)("button",{type:"button",role:"tab",disabled:FNT_source===key,'
+           f'(0,{jsx}.jsx)("button",{{type:"button",role:"tab",disabled:FNT_source===key,'
            '"aria-selected":FNT_source===key,'
            'className:"fntools-seg-btn"+(FNT_source===key?" active":""),'
            'style:FNT_source===key?{backgroundColor:"var(--semi-color-primary, #0064ff)",color:"#ffffff",fontWeight:600,cursor:"default"}:'
            '{backgroundColor:"transparent",color:"var(--semi-color-text-2, rgba(255, 255, 255, 0.65))",cursor:"pointer"},'
            'onClick:()=>{o(null);FNT_setSource(key);d(0,key)},children:label},key))})'
            ']})')
-    result = result.replace(ORIGINAL_CONTENT, 'children:[' + bar + ',')
-    result = result.replace(ORIGINAL_PREVIEW, 'src:n.fntools_preview||qE(d),loader:')
+    result = result.replace(variant["content"], 'children:[' + bar + ',')
+    result = result.replace(variant["preview"], f'src:n.fntools_preview||{variant["preview_fn"]}(d),loader:')
     upload = _fetch_call(IMPORT_ROUTE,
                          'Object.assign({},n,{path:a.fntools_cloud_path||a.fntools_tmdb_path||a.fntools_fanart_path,'
                          'source:a.fntools_cloud_path?"native":(a.fntools_fanart_path?"fanart":"tmdb")})',
                          proxy_url=proxy_url, port=port)
     replacement = ('m=z(async()=>{' + IMPORT_MARKER +
-                   'if(p){(typeof Me!=="undefined"&&Me.info)&&Me.info(i(`modals.searchImage.selectRequired`));return}'
+                   f'if(p){{(typeof {variant["toast"]}!=="undefined"&&{variant["toast"]}.info)&&{variant["toast"]}.info(i(`modals.searchImage.selectRequired`));return}}'
                    'let selected=a;if(a.fntools_tmdb_path||a.fntools_cloud_path||a.fntools_fanart_path){o(null);try{'
                    f'let j=await {upload};'
                    'if(!j.data?.hash_path||!j.data?.filename)throw Error("图片上传响应无效");'
-                   'selected=j.data;}catch(err){o(a);(typeof Me!=="undefined"&&Me.error?Me.error:console.error)(err.message||"图片导入失败");return}}'
+                   f'selected=j.data;}}catch(err){{o(a);(typeof {variant["toast"]}!=="undefined"&&{variant["toast"]}.error?{variant["toast"]}.error:console.error)(err.message||"图片导入失败");return}}}}'
                    'r(selected),e()})')
-    return result.replace(ORIGINAL_CONFIRM, replacement), 6
+    return result.replace(variant["confirm"], replacement), 6
 
 
 def apply_transform(text: str) -> tuple[str, int, list[str]]:
@@ -232,7 +283,7 @@ class PosterSearchAllLanguages(Patch):
     meta = PatchMeta(
         id="poster-search-all-langs", name="海报搜索（飞牛 / TMDB / Fanart）",
         desc="飞牛原生海报默认合并中英文（自适应影视新版），保留中文元数据；另可切换 TMDB 所有语言与 Fanart 高清海报。",
-        version="0.4.1", mode="inject", risk="medium", needs_root=True,
+        version="0.4.2", mode="inject", risk="medium", needs_root=True,
         config_schema={
             "tmdb_token": {"type": "string", "title": "TMDB API Key / Read Access Token", "secret": True},
             "fanart_token": {"type": "string", "title": "Fanart API Key（Project API Key）", "secret": True,

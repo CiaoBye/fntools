@@ -53,6 +53,23 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             env_patch.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
+    def test_web_button_drift_only_when_requested(self):
+        settings = {"db_path": str(self.db_path), "cover_root": str(self.cover_root),
+                    "web_html": str(self.html_path), "inject_web_button": True}
+        with patch("patches.music_artist_enhancer._store.patch_state",
+                   return_value={"enabled": True}):
+            missing = self.patch.check(PatchContext(settings=settings))
+            self.assertTrue(missing.enabled)
+            self.assertFalse(missing.healthy)
+            self.assertFalse(missing.details["is_injected"])
+            settings["inject_web_button"] = False
+            disabled = self.patch.check(PatchContext(settings=settings))
+            self.assertTrue(disabled.healthy)
+            settings["inject_web_button"] = True
+            self.html_path.write_text(self.html_path.read_text() + HTML_MARKER_START)
+            restored = self.patch.check(PatchContext(settings=settings))
+            self.assertTrue(restored.healthy)
+
     def _init_mock_db(self):
         # 创建模拟媒体库目录与音频文件
         self.media_dir = Path(self.tmp_dir) / "media" / "Musiclink"

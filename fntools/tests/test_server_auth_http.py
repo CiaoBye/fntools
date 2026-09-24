@@ -22,6 +22,10 @@ class AuthHttpTests(unittest.TestCase):
         cls.token_patch = patch.object(server, "ADMIN_TOKEN_FILE",
                                        Path(cls.tempdir.name) / "admin_token")
         cls.token_patch.start()
+        cls.auth_patch = patch.object(server._store.CONFIG, "get",
+                                      side_effect=lambda key, default=None:
+                                      "true" if key == "require_admin_token" else default)
+        cls.auth_patch.start()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.httpd.daemon_threads = True
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -34,6 +38,7 @@ class AuthHttpTests(unittest.TestCase):
         cls.httpd.server_close()
         cls.thread.join(timeout=5)
         cls.token_patch.stop()
+        cls.auth_patch.stop()
         cls.tempdir.cleanup()
 
     def request(self, path, *, method="GET", headers=None, body=None):
@@ -74,6 +79,18 @@ class AuthHttpTests(unittest.TestCase):
                                                 "Origin": self.base}, body={})
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
+
+    def test_default_personal_mode_skips_token_and_keeps_origin_gate(self):
+        with patch.object(server._store.CONFIG, "get", return_value=False), \
+             patch.object(server, "_admin_token", side_effect=AssertionError("不应读取令牌")):
+            status, _, data = self.request("/api/auth/status")
+            self.assertEqual(status, 200)
+            self.assertFalse(data["required"])
+            self.assertTrue(data["authenticated"])
+            self.assertEqual(self.request("/api/config")[0], 200)
+            self.assertEqual(self.request("/api/config", method="POST", body={})[0], 200)
+            self.assertEqual(self.request("/api/config", method="POST",
+                                          headers={"Origin": "http://evil.test"}, body={})[0], 403)
 
 
 if __name__ == "__main__":

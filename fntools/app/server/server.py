@@ -53,6 +53,10 @@ SESSION_COOKIE = "fntools_session"
 _ADMIN_TOKEN_LOCK = threading.Lock()
 
 
+def _admin_auth_required() -> bool:
+    return str(_store.CONFIG.get("require_admin_token", False)).strip().lower() in {"true", "1"}
+
+
 def _admin_token() -> str:
     """Read or create the local admin credential; never expose it through HTTP."""
     with _ADMIN_TOKEN_LOCK:
@@ -243,15 +247,17 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/patch-custom/music-artist-enhancer/script.js",
                 "/api/patch-custom/music-artist-enhancer/fnmusic_enhancer.js"}:
             return True
-        kind = self._auth_kind()
+        token_required = _admin_auth_required()
+        kind = self._auth_kind() if token_required else "local"
         if not kind:
             self.json(401, {"error": "需要管理员授权"})
             return False
-        if kind == "cookie" and method in {"POST", "DELETE"}:
-            # SameSite cookie is host-scoped (not port-scoped). A second service
-            # on the NAS must not be able to use it for arbitrary admin writes.
-            cross_origin = bool(self._cors_origin(path))
-            if not (self._same_origin() or cross_origin):
+        if method in {"POST", "DELETE"} and kind != "bearer":
+            # 免令牌模式仍拒绝其他网页的写入。无 Origin 的本机脚本请求
+            # 只有在免令牌模式下放行；令牌模式的会话写入必须附带来源。
+            origin = self.headers.get("Origin", "")
+            if (origin or token_required) and not (
+                    self._same_origin() or self._cors_origin(path)):
                 self.json(403, {"error": "不允许此来源执行写入"})
                 return False
         return True
@@ -371,7 +377,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---- REST API -----------------------------------------------------------
     def _api(self, method: str, path: str, query: dict) -> None:
         if path == "/api/auth/status" and method == "GET":
-            return self.json(200, {"authenticated": bool(self._auth_kind()),
+            required = _admin_auth_required()
+            return self.json(200, {"required": required,
+                                   "authenticated": not required or bool(self._auth_kind()),
                                    "token_file": str(ADMIN_TOKEN_FILE)})
 
         if path == "/api/auth/session" and method == "POST":
@@ -903,7 +911,7 @@ def health_loop(interval: int = 300) -> None:
                 except Exception as exc:
                     _log.error(f"健康检查 {p.meta.id} 异常：{exc}")
                     continue
-                if st.enabled:
+                if st.enabled and st.healthy is not False:
                     if state.get("degraded"):
                         _store.set_patch_state(p.meta.id, degraded=False,
                                                degraded_reason="")

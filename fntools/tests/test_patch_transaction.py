@@ -70,6 +70,16 @@ class EnableTransactionTests(unittest.TestCase):
         self.assertTrue(lifecycle.disable(self.worker).ok)
         self.assertEqual(self.target.read_text(), "original")
 
+    def test_external_upgrade_gets_new_recovery_point(self):
+        first = lifecycle.enable(self.worker)
+        self.target.write_text("new official bundle")
+        second = lifecycle.enable(self.worker)
+        self.assertTrue(second.ok)
+        self.assertNotEqual(second.backup_id, first.backup_id)
+        self.assertEqual(self.state["backup_id"], second.backup_id)
+        self.assertTrue(lifecycle.disable(self.worker).ok)
+        self.assertEqual(self.target.read_text(), "new official bundle")
+
     def test_apply_false_restores_file(self):
         self.worker.apply_result = False
         result = lifecycle.enable(self.worker)

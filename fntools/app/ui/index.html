@@ -995,9 +995,7 @@
     align-items: center;
     justify-content: center;
     background: var(--bg);
-    transition: opacity 0.22s ease;
   }
-  #boot-mask.is-hiding { opacity: 0; pointer-events: none; }
   #boot-mask.is-hidden { display: none; }
   .boot-card { text-align: center; padding: 24px; max-width: 320px; }
   .boot-icon {
@@ -1011,11 +1009,6 @@
     animation: none;
     border-color: var(--warn);
     border-top-color: var(--warn);
-  }
-  #boot-mask.is-ready .boot-icon {
-    animation: none;
-    border-color: var(--ok);
-    border-top-color: var(--ok);
   }
   @keyframes boot-spin { to { transform: rotate(360deg); } }
   .boot-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
@@ -1400,8 +1393,12 @@ const api = async (path, opts = {}, retryAuth = true) => {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   if (res.status === 401 && retryAuth) {
-    await requestAdminSession();
-    return api(path, opts, false);
+    const auth = await fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then(response => response.ok ? response.json() : null).catch(() => null);
+    if (auth?.required) {
+      await requestAdminSession();
+      return api(path, opts, false);
+    }
   }
   const text = await res.text();
   let data;
@@ -2629,15 +2626,8 @@ function hideBootMask() {
   const mask = $('#boot-mask');
   if (!mask || mask.classList.contains('is-hidden')) return;
   clearTimeout(bootTimer);
-  mask.classList.remove('is-loading', 'is-error');
-  mask.classList.add('is-ready');
-  $('#boot-title').textContent = '已就绪';
-  $('#boot-desc').textContent = '';
-  $('#boot-retry').classList.add('hidden');
-  setTimeout(() => {
-    mask.classList.add('is-hiding');
-    setTimeout(() => mask.classList.add('is-hidden'), 260);
-  }, 160);
+  // 数据已渲染完整时一次性切换，避免「已就绪」闪一下又渐隐。
+  mask.classList.add('is-hidden');
 }
 
 /* ---------- 版本漂移监视：装好新版本但服务仍是旧代码 ----------

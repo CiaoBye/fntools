@@ -409,7 +409,7 @@ class MusicArtistEnhancer(Patch):
         id="music-artist-enhancer",
         name="飞牛音乐歌手封面增强",
         desc="自动提取音乐目录下的 artist.jpg 批量点亮歌手封面；支持网易云/QQ/酷狗免密在线搜图与全端同步。",
-        version="1.0.0",
+        version="1.0.1",
         mode="inject",
         risk="low",
         needs_root=True,
@@ -591,17 +591,21 @@ class MusicArtistEnhancer(Patch):
             msg = f"已启用：{msg}"
         else:
             msg = f"待启用：{msg}"
+        web_missing = enabled and inject_web and not is_injected
+        if web_missing:
+            msg += "；网页管理按钮未挂载，可能被音乐升级覆盖，请重新启用补丁"
 
         return PatchStatus(
             available=True,
             enabled=enabled,
-            healthy=True,
+            healthy=not web_missing,
             message=msg,
             details={
                 "db_path": str(db_path),
                 "cover_root": str(cover_root),
                 "web_html": str(web_html) if web_html else None,
                 "is_injected": is_injected,
+                "inject_web_button": inject_web,
                 "stats": stats,
             },
         )

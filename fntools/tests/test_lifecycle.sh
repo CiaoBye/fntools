@@ -122,9 +122,14 @@ run_main status
 ck "启动后 status 返回 0" test $? -eq 0
 ck "HTTP 服务可响应" bash -c "curl -sf -m 5 http://127.0.0.1:${PORT}/api/health >/dev/null"
 ck "健康检查返回 ok" bash -c "curl -s -m 5 http://127.0.0.1:${PORT}/api/health | grep -q '\"ok\": true'"
-ck "补丁接口拒绝匿名请求" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
+ck "默认免令牌可读取补丁清单" bash -c "curl -sf -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
+ck "默认模式不创建令牌" test ! -e "${WORK}/var/admin_token"
+printf '%s\n' '{"require_admin_token": true}' > "${WORK}/var/config.json"
+ck "开启令牌后拒绝匿名请求" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
 TOKEN="$(cat "${WORK}/var/admin_token")"
 ck "持令牌可读取补丁清单" bash -c "curl -sf -m 10 -H 'Authorization: Bearer ${TOKEN}' http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
+printf '%s\n' '{"require_admin_token": false}' > "${WORK}/var/config.json"
+ck "关闭令牌后恢复直接访问" bash -c "curl -sf -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
 
 # ---- 3. 幂等启动 ------------------------------------------------------------
 section "重复启动（幂等）"

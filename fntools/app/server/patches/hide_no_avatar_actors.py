@@ -10,13 +10,15 @@ from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
 
 MARKER = "/*FnTools:hide-no-avatar-actors:v2*/"
 BH_ANCHOR = "BH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
+UH_ANCHOR = "UH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
+ACTOR_ANCHORS = ((BH_ANCHOR, "q"), (UH_ANCHOR, "G"))
 MEDIA_ASSETS_DEFAULT = "/usr/local/apps/@appcenter/trim.media/static/assets"
 
 
-def make_filter_code(filter_crew: bool) -> str:
+def make_filter_code(filter_crew: bool, react: str = "q") -> str:
     fc = "true" if filter_crew else "false"
     return (
-        f";{MARKER}n=(0,q.useMemo)(()=>"
+        f";{MARKER}n=(0,{react}.useMemo)(()=>"
         f"{{let c={fc};return(n||[]).filter(p=>"
         f"{{let s=String(p?.profilePath||p?.profile_path||\"\").trim();"
         f"let f=s.includes(\"13aMSYBX\")||s.includes(\"Aqon0a2\");"
@@ -29,7 +31,7 @@ def make_filter_code(filter_crew: bool) -> str:
 
 def restore_hide_actors_injection(text: str) -> tuple[str, int]:
     pat = re.compile(
-        r";/\*FnTools:hide-no-avatar-actors:[^*]+\*/n=\(0,q\.useMemo\)\(\(\)=>\{let c=(?:true|false);return\(n\|\|\[\]\)\.filter\(p=>\{.*?\}\)\},\[n\]\);let ",
+        r";/\*FnTools:hide-no-avatar-actors:[^*]+\*/n=\(0,(?:q|G)\.useMemo\)\(\(\)=>\{let c=(?:true|false);return\(n\|\|\[\]\)\.filter\(p=>\{.*?\}\)\},\[n\]\);let ",
         re.DOTALL,
     )
     clean, count = pat.subn(",", text)
@@ -47,10 +49,13 @@ def restore_hide_actors_injection(text: str) -> tuple[str, int]:
 
 def prepare_hide_actors_transform(text: str, *, filter_crew: bool = False) -> tuple[str, int]:
     clean, _ = restore_hide_actors_injection(text)
-    if clean.count(BH_ANCHOR) != 1:
+    matches = [(anchor, react) for anchor, react in ACTOR_ANCHORS
+               if clean.count(anchor) == 1]
+    if len(matches) != 1:
         raise ValueError("影视详情页演职人员组件结构发生变化，拒绝不精确的替换")
-    replacement = BH_ANCHOR[:-1] + make_filter_code(filter_crew)
-    return clean.replace(BH_ANCHOR, replacement), 1
+    anchor, react = matches[0]
+    replacement = anchor[:-1] + make_filter_code(filter_crew, react)
+    return clean.replace(anchor, replacement), 1
 
 
 class HideNoAvatarActors(Patch):
@@ -58,7 +63,7 @@ class HideNoAvatarActors(Patch):
         id="hide-no-avatar-actors",
         name="隐藏无头像演员",
         desc="详情页演职人员列表默认仅隐藏无头像演员（保留无头像导演/编剧等主创）；可选「同时隐藏无头像幕后人员」。",
-        version="1.0.0",
+        version="1.0.1",
         mode="inject",
         risk="low",
         needs_root=True,
@@ -94,7 +99,7 @@ class HideNoAvatarActors(Patch):
         for p in sorted(directory.glob("*.js")):
             try:
                 body = self._read_text(p)
-                if BH_ANCHOR in body or MARKER in body:
+                if any(anchor in body for anchor, _ in ACTOR_ANCHORS) or MARKER in body:
                     candidates.append(p)
             except Exception:
                 continue

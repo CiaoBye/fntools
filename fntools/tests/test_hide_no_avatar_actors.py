@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "server"))
 
 from patches.hide_no_avatar_actors import (
     BH_ANCHOR,
+    UH_ANCHOR,
     MARKER,
     HideNoAvatarActors,
     make_filter_code,
@@ -72,6 +73,15 @@ class HideNoAvatarActorsTests(unittest.TestCase):
         # Restore from t2
         restored, _ = restore_hide_actors_injection(t2)
         self.assertEqual(restored, FIXTURE_TEXT)
+
+    def test_film_098_1_actor_anchor_roundtrip(self):
+        fixture = FIXTURE_TEXT.replace(BH_ANCHOR, UH_ANCHOR)
+        transformed, count = prepare_hide_actors_transform(fixture)
+        self.assertEqual(count, 1)
+        self.assertIn("n=(0,G.useMemo)", transformed)
+        restored, restored_count = restore_hide_actors_injection(transformed)
+        self.assertEqual(restored_count, 1)
+        self.assertEqual(restored, fixture)
 
     def test_invalid_structure_raises(self):
         with self.assertRaisesRegex(ValueError, "结构发生变化"):
