@@ -47,6 +47,16 @@ class MediaContractTests(unittest.TestCase):
         return self.patch._write_image(self.media, {'guid': 'g1'}, 'Primary',
                                        b'\xff\xd8EMBY-IMAGE', cfg)
 
+    def test_incomplete_or_failed_media_list_is_not_treated_as_unmatched(self):
+        self.media.libraries.return_value = response({'total': 2, 'list': [
+            {'guid': 'g1', 'title': '电影'}]})
+        with self.assertRaisesRegex(RuntimeError, '只返回 1/2'):
+            self.patch.fetch_media_entries(self.media)
+        self.media.libraries.return_value = ApiResponse(
+            ok=False, status=503, data={}, error='服务不可用')
+        with self.assertRaisesRegex(RuntimeError, '服务不可用'):
+            self.patch.fetch_media_entries(self.media)
+
     def test_upload_multipart_contains_type_and_original_file(self):
         client = MediaClient('http://localhost', 'token')
         client.request = Mock(return_value=response({'hash_path': 'h'}))

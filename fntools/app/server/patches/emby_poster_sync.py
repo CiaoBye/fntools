@@ -103,6 +103,7 @@ class EmbyPosterSync(Patch):
         enabled = bool(st.get("enabled"))
         details: dict[str, Any] = {}
         messages: list[str] = []
+        failures: list[dict] = []
 
         emby_ok, emby_msg = self._emby(cfg).test()
         details["emby"] = {"ok": emby_ok, "message": emby_msg}
@@ -135,15 +136,26 @@ class EmbyPosterSync(Patch):
         if enabled:
             stats = st.get("stats") or {}
             details["stats"] = stats
-            failures = (st.get("last_result") or {}).get("errors") or []
+            last_result = st.get("last_result") or {}
+            # 旧版把「影视库里不存在」也记作失败；它不代表已匹配影片的写入失败。
+            previous_errors = last_result.get("errors") or []
+            missing = lambda e: isinstance(e, dict) and e.get("error") == "飞牛影视中未找到对应条目"
+            failures = [e for e in previous_errors if not missing(e)]
+            unmatched = len(last_result.get("unmatched") or []) + sum(
+                missing(e) for e in previous_errors)
             if failures:
                 details["sync_errors"] = failures
                 messages.append(f"最近同步有 {len(failures)} 个条目失败，等待重试")
+            if unmatched:
+                details["unmatched_count"] = unmatched
+                messages.append(f"{unmatched} 个 Emby 条目不在飞牛影视库中，已跳过")
+            if int(cfg.get("poll_interval") or 0) <= 0:
+                messages.append("定时轮询已关闭，仅手动扫描或 Webhook 可触发同步")
 
         return PatchStatus(
             available=True,
             enabled=enabled,
-            healthy=emby_ok and media_ok and not messages,
+            healthy=emby_ok and media_ok and not failures,
             message="；".join(messages) if messages else "就绪",
             details=details,
         )
@@ -342,7 +354,7 @@ class EmbyPosterSync(Patch):
                 changed.append(it)
 
         result: dict[str, Any] = {"checked": len(items), "changed": len(changed),
-                                  "synced": [], "errors": []}
+                                  "synced": [], "unmatched": [], "errors": []}
 
         # 首次运行策略：避免"刚启用就把整个媒体库处理一遍"。
         #   baseline（默认）= 只记录当前基线，不主动同步
@@ -367,9 +379,20 @@ class EmbyPosterSync(Patch):
 
         if not changed:
             if not dry_run:
-                _store.set_patch_state(self.meta.id, emby_tags=new_seen, poll_pending=[])
+                _store.set_patch_state(self.meta.id, emby_tags=new_seen,
+                                       poll_pending=[], last_result=result)
             result["message"] = "无变化"
             return result
+
+        try:
+            media_entries = self.fetch_media_entries(media)
+            if not media_entries:
+                raise RuntimeError("飞牛影视媒体库为空")
+        except Exception as exc:
+            # 列表接口故障与真正的「条目未入库」不同，不能把所有条目误报为未匹配。
+            return {"ok": False, "checked": len(items), "changed": len(changed),
+                    "synced": [], "unmatched": [], "errors": [{"error": str(exc)}],
+                    "message": "读取飞牛影视媒体库失败，已保留同步基线"}
 
         # 扫描到的版本不等于已成功写入的版本。未处理/失败项必须保留
         # 原基线，否则之后的轮询会把失败图片误判成「无变化」。
@@ -380,10 +403,15 @@ class EmbyPosterSync(Patch):
         pending: list[str] = []
         for it in changed:
             try:
-                r = self.sync_item(it, cfg=cfg, emby=emby, media=media, dry_run=dry_run)
+                r = self.sync_item(it, cfg=cfg, emby=emby, media=media,
+                                   entries=media_entries, dry_run=dry_run)
                 if r.get("synced"):
                     result["synced"].append({"id": it.id, "name": it.name,
                                              "images": r["synced"]})
+                if r.get("unmatched"):
+                    pending.append(it.id)
+                    result["unmatched"].append({"id": it.id, "name": it.name})
+                    continue
                 expected = {kind for kind in (cfg.get("image_types") or ["Primary"])
                             if it.has_image(kind)}
                 completed = {str(kind).removesuffix("(dry-run)")
@@ -449,14 +477,19 @@ class EmbyPosterSync(Patch):
                 "item": item.name, "detail": r}
 
     def sync_item(self, item: EmbyItem, *, cfg: dict, emby: EmbyClient,
-                  media: MediaClient, dry_run: bool = False) -> dict:
+                  media: MediaClient, entries: list[dict] | None = None,
+                  dry_run: bool = False) -> dict:
         """把单个条目的图片从 Emby 同步到飞牛影视。"""
         if not any(item.has_image(kind) for kind in (cfg.get("image_types") or ["Primary"])):
             return {"synced": [], "message": "Emby 侧无图片"}
 
-        target = self._find_media_item(item, media)
+        try:
+            target = self._find_media_item(item, media, entries=entries)
+        except Exception as exc:
+            return {"synced": [], "errors": [f"读取飞牛影视媒体库失败：{exc}"]}
         if target is None:
-            return {"synced": [], "message": "飞牛影视中未找到对应条目"}
+            return {"synced": [], "unmatched": True,
+                    "message": "飞牛影视中未找到对应条目"}
 
         image_types = cfg.get("image_types") or ["Primary"]
         synced: list[str] = []
@@ -522,11 +555,19 @@ class EmbyPosterSync(Patch):
           * `/item/list`    —— 真实可用，返回 {data: {list: [...], total: N}}
         条目字段包含：guid / title / type / trim_id / poster / poster_width 等。
         """
-        entries = media.library_entries()
-        if not entries:
-            resp = media.libraries()
-            _log.warn(f"读取影视条目为空（ok={resp.ok} err={resp.error!r}）",
-                      tag=self.meta.id)
+        resp = media.libraries()
+        if not resp.ok:
+            raise RuntimeError(f"读取影视条目失败：{resp.error or '接口错误'}")
+        data = (resp.data or {}).get("data")
+        if isinstance(data, dict):
+            entries = data.get("list", data.get("items"))
+            total = data.get("total")
+        else:
+            entries, total = data, None
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            raise RuntimeError("影视条目列表格式异常")
+        if isinstance(total, int) and total > len(entries):
+            raise RuntimeError(f"影视条目只返回 {len(entries)}/{total} 条，拒绝按不完整列表匹配")
         return entries
 
     @staticmethod

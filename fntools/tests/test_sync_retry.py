@@ -7,14 +7,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app" / "server"))
-from clients.emby import EmbyItem
+from clients.emby import EmbyClient, EmbyItem
 from patches import emby_poster_sync as sync
 
 
 class PollRetryTests(unittest.TestCase):
     def setUp(self):
         self.worker = sync.EmbyPosterSync()
-        self.cfg = {"image_types": ["Primary"], "first_run_mode": "sync"}
+        self.cfg = {"image_types": ["Primary"], "first_run_mode": "sync",
+                    "media_token": "test-token", "poll_interval": 0}
         self.state = {}
         self.items = [EmbyItem(id=str(n), name=f"Movie {n}", item_type="Movie",
                                image_tags={"Primary": "new"}) for n in range(75)]
@@ -23,6 +24,7 @@ class PollRetryTests(unittest.TestCase):
         for target, kwargs in [
             ("_emby", {"return_value": self.emby}),
             ("_media", {"return_value": Mock()}),
+            ("fetch_media_entries", {"return_value": [{"guid": "target"}]}),
             ("sync_item", {"return_value": {"synced": ["Primary"]}}),
         ]:
             active = patch.object(self.worker, target, **kwargs)
@@ -49,6 +51,7 @@ class PollRetryTests(unittest.TestCase):
         result = self.worker.poll_once()
         self.assertEqual(len(result["synced"]), 75)
         self.assertEqual(len(self.state["emby_tags"]), 75)
+        self.worker.fetch_media_entries.assert_called_once()
         self.worker.sync_item.reset_mock()
         self.assertEqual(self.worker.poll_once()["changed"], 0)
         self.worker.sync_item.assert_not_called()
@@ -92,6 +95,43 @@ class PollRetryTests(unittest.TestCase):
         self.worker.poll_once()
         self.assertNotIn("0", self.state["emby_tags"])
         self.assertEqual(self.state["poll_pending"], ["0"])
+
+    def test_missing_media_item_is_skipped_but_kept_for_later_retry(self):
+        self.items = self.items[:1]
+        self.worker.sync_item.return_value = {"synced": [], "unmatched": True,
+                                              "message": "飞牛影视中未找到对应条目"}
+        result = self.worker.poll_once()
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["unmatched"]), 1)
+        self.assertEqual(self.state["poll_pending"], ["0"])
+        self.assertNotIn("0", self.state["emby_tags"])
+
+    def test_media_list_failure_preserves_baseline(self):
+        self.items = self.items[:1]
+        self.state["emby_tags"] = {"0": {"tags": {"Primary": "old"}}}
+        self.worker.fetch_media_entries.side_effect = RuntimeError("影视列表请求失败")
+        result = self.worker.poll_once()
+        self.assertFalse(result["ok"])
+        self.assertIn("影视列表请求失败", result["errors"][0]["error"])
+        self.assertEqual(self.state["emby_tags"]["0"]["tags"]["Primary"], "old")
+        self.worker.sync_item.assert_not_called()
+
+    def test_legacy_unmatched_does_not_mark_service_unhealthy(self):
+        self.state.update(enabled=True, last_result={"errors": [
+            {"id": "1", "error": "飞牛影视中未找到对应条目"}]})
+        self.emby.test.return_value = (True, "Emby")
+        self.worker._media.return_value.check_token.return_value = (True, "")
+        status = self.worker.check(Mock(settings={}))
+        self.assertTrue(status.healthy)
+        self.assertIn("1 个 Emby 条目不在飞牛影视库中", status.message)
+        self.assertIn("定时轮询已关闭", status.message)
+
+    def test_single_emby_item_falls_back_to_list_when_detail_returns_404(self):
+        client = EmbyClient("http://localhost:8096", "token")
+        with patch.object(client, "api", return_value=(False, None, "HTTP 404")), \
+                patch.object(client, "items", return_value=[self.items[0]]) as items:
+            self.assertEqual(client.item("0").id, "0")
+            items.assert_called_once()
 
     def test_initial_baseline_and_dry_run_are_preserved(self):
         self.cfg["first_run_mode"] = "baseline"

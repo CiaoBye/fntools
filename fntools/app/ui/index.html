@@ -1162,7 +1162,7 @@
             <label class="f">
               <span>轮询间隔（秒）</span>
               <input type="number" data-k="poll_interval" placeholder="60">
-              <div class="input-desc">定时检查 Emby 变更，默认 60 秒；填 0 表示关闭轮询</div>
+              <div class="input-desc">定时检查 Emby 变更，默认 300 秒；填 0 表示关闭轮询（仍可手动扫描）</div>
             </label>
             <label class="f">
               <span>隐藏无头像演员：同时隐藏幕后人员</span>
@@ -1552,8 +1552,10 @@ function patchCard(p) {
   let actionsHtml = '';
   if (m.id === 'emby-poster-sync' && isEnabled) {
     actionsHtml = `
+    <div class="patch-meta">${esc(st.message || '')}</div>
     <div class="patch-ops">
-      <button class="btn btn-sm" data-act="poll" data-id="${esc(m.id)}">立即扫描</button>
+      <button class="btn btn-sm" data-act="poll" data-id="${esc(m.id)}" title="仅同步 Emby 图片发生变化的条目">扫描变更</button>
+      <button class="btn btn-sm primary-ghost" data-act="poll-force" data-id="${esc(m.id)}" title="忽略图片版本标记，将已匹配影片的图片重新写入飞牛影视">全量重新同步</button>
       <button class="btn btn-sm ghost" data-act="diagnose" data-id="${esc(m.id)}">匹配诊断</button>
     </div>`;
   }
@@ -1867,16 +1869,17 @@ document.addEventListener('click', async (e) => {
   } else if (act === 'poll' || act === 'poll-force') {
     const force = act === 'poll-force';
     if (force && !await askConfirm({
-    title: '强制全量对齐',
-    desc: '将重新识别并同步所有条目，可能处理较多图片，耗时较长。',
-    confirmText: '开始对齐',
+    title: '全量重新同步 Emby 海报',
+    desc: '将忽略旧图片标记，重新处理全部 Emby 条目。已匹配影片的海报、背景和 Logo 会以 Emby 当前图片覆盖，耗时可能较长。',
+    confirmText: '开始重新同步',
   })) return;
     actBtn.disabled = true;
     try {
       const r = await api('/api/patch-custom/emby-poster-sync/poll', { method: 'POST', body: { dry_run: false, force } });
       const extra = r.message ? `　${r.message}` : '';
-      toast(`扫描完成：检查 ${r.checked}，变化 ${r.changed}，同步 ${r.synced?.length || 0}${extra}`,
-            r.errors?.length ? 'err' : 'ok');
+      toast(`扫描完成：检查 ${r.checked || 0}，变化 ${r.changed || 0}，同步 ${r.synced?.length || 0}，未匹配 ${r.unmatched?.length || 0}，失败 ${r.errors?.length || 0}${extra}`,
+            r.ok === false || r.errors?.length ? 'err' : 'ok');
+      await loadPatches();
     } finally {
       actBtn.disabled = false;
     }

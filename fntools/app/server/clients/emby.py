@@ -188,6 +188,15 @@ class EmbyClient:
             ok, data, _ = self.api(f"/Items/{item_id}", {"Fields": fields})
         if ok and isinstance(data, dict):
             return EmbyItem.from_api(data)
+        # 部分 Emby 实例允许列表查询，却对单条 /Items/<id> 返回 404。
+        # Webhook 和单条同步仍需按 ID 定位，沿用轮询已验证可用的完整列表。
+        try:
+            return next((item for item in self.items(
+                item_types="Movie,Series,BoxSet", limit=2000,
+                fields=fields, strict=True)
+                if item.id == str(item_id)), None)
+        except EmbyFetchError:
+            pass
         return None
 
     def items(self, *, recursive: bool = True, item_types: str = "",

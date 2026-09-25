@@ -131,12 +131,12 @@ POST /v/api/v2/user/loginByPassword
 **触发方式**
 - **Webhook（推荐）**：Emby 后台 → 插件 → Webhooks，地址填
   `http://<NAS_IP>:18080/hook/emby/<token>`（token 在面板「配置」页可见）
-- **定时兜底**：按 `poll_interval` 轮询 Emby 的图片版本标记，防漏事件
+- **定时兜底**：按 `poll_interval` 轮询 Emby 的图片版本标记，防漏事件；设为 `0` 会关闭定时轮询
 
 **首次运行策略**（`first_run_mode`，默认 `baseline`）
 - `baseline`：只记录当前基线，**不主动同步** —— 避免刚启用就把整个媒体库处理一遍
 - `sync`：首次即全量对齐
-- 想手动触发全量：面板点「**强制全量对齐**」，或用「立即扫描」看增量
+- 想手动触发全量：面板点「**全量重新同步**」；「扫描变更」仅处理 Emby 图片标记变化的条目
 
 **需要配置**：Emby API Key、飞牛影视凭据（面板「配置」页，点「测试」验证）
 
