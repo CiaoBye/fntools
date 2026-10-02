@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>飞牛工具箱</title>
+<link rel="icon" href="images/logo.svg" type="image/svg+xml">
 <style>
   :root {
     --bg: #121316;
@@ -66,91 +67,102 @@
   a { color: var(--acc); text-decoration: none; }
   a:hover { text-decoration: underline; }
 
-  /* Header */
-  header {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 12px 24px;
-    background: var(--bg2);
-    border-bottom: 1px solid var(--line);
+  /* ---------- 应用框架：左侧导航 + 内容区 ----------
+     两层结构：侧栏（功能分组 + 系统页）→ 内容区（一个功能一栏）。
+     飞牛窗口标题已显示应用名，所以不再有顶部品牌栏。 */
+  .app {
+    display: grid;
+    grid-template-columns: 216px minmax(0, 1fr);
+    min-height: 100vh;
+  }
+  .sidebar {
     position: sticky;
     top: 0;
-    z-index: 50;
-    box-shadow: var(--shadow-sm);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    background: var(--bg2);
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 10px;
+    padding: 2px 8px 14px;
   }
-  .brand-icon {
-    font-size: 20px;
-    line-height: 1;
+  .brand img { width: 30px; height: 30px; border-radius: 8px; display: block; }
+  .brand h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
+  .sidebar nav { display: flex; flex-direction: column; gap: 2px; }
+  #nav-groups { display: flex; flex-direction: column; gap: 2px; }
+  .nav-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fg3);
+    padding: 14px 10px 5px;
+  }
+  .nav-item {
     display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg2);
+    font: inherit;
+    font-size: 13.5px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color .15s ease, color .15s ease;
+  }
+  .nav-item:hover { background: var(--bg3); color: var(--fg); }
+  .nav-item[aria-current="page"] { background: var(--acc-subtle); color: var(--acc); font-weight: 600; }
+  .nav-item svg { flex-shrink: 0; }
+  .nav-count {
+    margin-left: auto;
+    font-size: 11px;
+    font-weight: 500;
+    font-family: ui-monospace, Menlo, monospace;
+    color: var(--fg3);
+  }
+  .nav-item[aria-current="page"] .nav-count { color: var(--acc); }
+  .sidebar-foot {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 8px 0;
+    border-top: 1px solid var(--line);
+  }
+  .sidebar-foot .ver { font-size: 12px; color: var(--fg3); font-family: ui-monospace, Menlo, monospace; }
+  .icon-btn {
+    margin-left: auto;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 8px;
-    background: var(--acc-subtle);
-    color: var(--acc);
-  }
-  .brand h1 {
-    font-size: 16px;
-    margin: 0;
-    font-weight: 700;
-    letter-spacing: -0.2px;
-  }
-  .brand .ver {
-    color: var(--fg3);
-    font-size: 12px;
-    padding: 2px 7px;
-    border-radius: 6px;
-    background: var(--bg3);
-    font-family: ui-monospace, Menlo, monospace;
-  }
-  .spacer { flex: 1; }
-
-  /* Navigation Tabs */
-  nav {
-    display: flex;
-    gap: 6px;
-    background: var(--bg3);
-    padding: 3px;
-    border-radius: 10px;
     border: 1px solid var(--line);
-  }
-  nav button {
     background: transparent;
-    border: none;
     color: var(--fg2);
-    padding: 6px 14px;
-    border-radius: 7px;
     cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    transition: all .15s ease;
   }
-  nav button:hover {
-    color: var(--fg);
-  }
-  nav button.active {
-    background: var(--bg2);
-    color: var(--acc);
-    font-weight: 600;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
-  }
+  .icon-btn:hover { color: var(--fg); background: var(--bg3); }
+  .spacer { flex: 1; }
 
   /* Layout */
   main {
-    padding: 24px;
-    max-width: 1180px;
-    margin: 0 auto;
+    padding: 28px 32px 48px;
+    width: 100%;
+    max-width: 1040px;
   }
+  .page-head { margin-bottom: 16px; }
+  .page-head h2 { font-size: 20px; margin: 0; font-weight: 700; letter-spacing: -0.2px; }
+  .page-sub { color: var(--fg3); font-size: 13px; margin-top: 3px; }
   .grid {
     display: grid;
     gap: 16px;
@@ -186,49 +198,6 @@
     30%, 70% { border-color: var(--acc); box-shadow: 0 0 14px var(--acc-subtle); }
   }
 
-  /* ---------- 功能卡片 ----------
-     布局：左侧语义色条 + 主体 + 右侧开关。
-     色条把「启用/停用/异常」编码成可整列扫读的颜色，比单点小圆点更醒目；
-     开关固定在最右列，多张卡片并排时垂直对齐。 */
-  .patch-card {
-    position: relative;
-    background: var(--bg2);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    padding: 16px 18px 16px 22px;
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 16px;
-    align-items: start;
-    transition: border-color .2s ease, box-shadow .2s ease;
-  }
-  .patch-card:hover {
-    border-color: color-mix(in srgb, var(--acc) 30%, var(--line));
-    box-shadow: var(--shadow-sm);
-  }
-  .state-bar {
-    position: absolute;
-    left: 8px;
-    top: 18px;
-    bottom: 18px;
-    width: 3px;
-    border-radius: 3px;
-    background: var(--line-light);
-  }
-  .patch-card[data-state="on"] .state-bar { background: var(--ok); }
-  .patch-card[data-state="off"] .state-bar { background: var(--line-light); }
-  .patch-card[data-state="error"] .state-bar { background: var(--err); }
-  /* 「环境不支持」用**实心**琥珀色，不再用虚线。
-     此前是 repeating-linear-gradient 画的 4px 黄 / 4px 透明：
-     在 3px 宽的细条上，虚线看起来像渲染断裂或边框破损
-     —— 用户反馈成「虚拟机上没装飞牛影视时卡片像出 bug」。
-     四种状态统一为实心条、只靠颜色区分：绿=已启用、灰=未启用、
-     红=异常、琥珀=环境不支持（颜色更淡，表示「非错误，只是缺条件」）。 */
-  .patch-card[data-state="unsupported"] .state-bar {
-    background: var(--warn);
-    opacity: .7;
-  }
-  .patch-body { min-width: 0; }
   .patch-head {
     display: flex;
     align-items: center;
@@ -356,40 +325,127 @@
     background: color-mix(in srgb, var(--acc) 18%, transparent);
     border-color: var(--acc);
   }
-  /* 网格行等高，卡片不再参差 */
-  .grid { align-items: stretch; }
-  .patch-card { height: 100%; }
-
-  /* Compact Summary Bar */
-  .summary-bar {
+  /* ---------- 功能列表：一个功能一栏 ----------
+     每栏：图标 · 名称与一句状态 · 常用操作 · 开关 · 展开。
+     具体操作与该功能的设置收在展开区里，影视与音乐完全同构。 */
+  .feature-list {
     background: var(--bg2);
     border: 1px solid var(--line);
     border-radius: var(--radius);
-    padding: 12px 18px;
-    margin-bottom: 18px;
+    overflow: hidden;
+  }
+  .feature-row + .feature-row { border-top: 1px solid var(--line); }
+  .feature-head {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 16px;
+    cursor: pointer;
+  }
+  .feature-head:hover { background: var(--bg-card-hover); }
+  .feature-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg3);
+    color: var(--fg2);
+    flex-shrink: 0;
+  }
+  .feature-row[data-state="on"] .feature-icon { background: var(--acc-subtle); color: var(--acc); }
+  .feature-row[data-state="error"] .feature-icon { background: var(--err-subtle); color: var(--err); }
+  .feature-main { flex: 1; min-width: 0; }
+  .feature-name { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+  .feature-status {
+    font-size: 12.5px;
+    color: var(--fg3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+  .feature-row[data-state="error"] .feature-status { color: var(--err); }
+  .feature-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 5px;
+    flex-shrink: 0;
+  }
+  .feature-tag.warn { color: var(--warn); background: var(--warn-subtle); }
+  .feature-tag.err { color: var(--err); background: var(--err-subtle); }
+  .feature-head .btn { flex-shrink: 0; }
+  .feature-chevron {
+    display: flex;
+    padding: 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--fg3);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: transform .2s ease;
+  }
+  .feature-chevron:hover { color: var(--fg); background: var(--bg3); }
+  .feature-row.is-open .feature-chevron { transform: rotate(180deg); }
+  .feature-detail { padding: 2px 16px 18px 66px; }
+  .feature-detail .patch-desc { margin: 0 0 10px; }
+  .detail-status {
+    font-size: 12.5px;
+    color: var(--fg2);
+    background: var(--bg3);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    margin-bottom: 14px;
+    line-height: 1.55;
+  }
+  .detail-section + .detail-section { margin-top: 16px; }
+  .detail-title { font-size: 12px; font-weight: 600; color: var(--fg3); margin-bottom: 8px; }
+  .detail-ops { display: flex; flex-wrap: wrap; gap: 8px; }
+  .detail-form { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+  .detail-foot { display: flex; justify-content: flex-end; margin-top: 10px; }
+  .recommend-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px;
     flex-wrap: wrap;
-    box-shadow: var(--shadow-sm);
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    border-radius: var(--radius);
+    background: var(--acc-subtle);
+    border: 1px solid color-mix(in srgb, var(--acc) 30%, var(--line));
+    font-size: 13px;
   }
-  .summary-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 600;
-    font-size: 15px;
-  }
-  .summary-badge {
-    background: var(--bg3);
-    border: 1px solid var(--line);
-    color: var(--acc);
-    padding: 2px 8px;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    font-family: ui-monospace, Menlo, monospace;
+
+  /* 窄屏（手机、飞牛 App 内嵌页）：侧栏变成顶部一行可横向滑动的导航 */
+  @media (max-width: 720px) {
+    .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    .sidebar {
+      position: static;
+      height: auto;
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 10px 12px;
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+      overflow: visible;
+    }
+    .brand { padding: 0; }
+    .sidebar nav { order: 3; width: 100%; flex-direction: row; overflow-x: auto; margin-top: 8px; scrollbar-width: none; }
+    .sidebar nav::-webkit-scrollbar { display: none; }
+    #nav-groups { display: contents; }
+    .nav-label { display: none; }
+    .nav-item { width: auto; white-space: nowrap; }
+    .nav-count { margin-left: 4px; }
+    .sidebar-foot { margin: 0 0 0 auto; padding: 0; border: 0; }
+    main { padding: 16px; }
+    .feature-head { gap: 10px; padding: 12px; }
+    .feature-head .btn { display: none; }
+    .feature-detail { padding: 2px 12px 16px; }
   }
 
   /* Toggle Switch */
@@ -1030,59 +1086,50 @@
   </div>
 </div>
 
-<header>
+<div class="app">
+<aside class="sidebar">
   <div class="brand">
-    <div class="brand-icon" aria-hidden="true"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAEpElEQVR42r2XW4iVVRTHf2t/l3PmgqNjOSIFUg1IKb7kpOi8REZQD1FNUGhgDvncU+DLMAS+9C4Igz74EDQQUT1EFEGOBVKRlwdNoUgUnEgdx5kz32Wv1cP3nTlz9JzxDKMt+ODsffbe67/+67LXFoCxMXPj46IjIxbUXucAsB/V7aasARFWJWbiuINzZ4GTXV9wYnJSfF2n1H+8fGxhS9RdmXAhu01BMzBTHoaIOFwE4kBzTmfzyei3h6oXx8bMCcBLx20wcjrlYrchncu8CALiBLDVKl88w9QMi3uiQFOdztTt+e59uSzPjl2IN20aPBX1xEPpXJqJSMQjFDPL4p44yubSM9evXx4OBwYG90klHqrNJN45iWzVNj9QotpM4qOeytDAwOC+UFVHfYqZqXiVFVHbZNkK49KnmKqOht7rNk1SwZBOj5FypVljzJJxB+I0STHVbaEZverzDpEXypK8GARFDOO10FwNBbUW9LSUHIHe0Httu0MA55bAFljIjOc2Bny0t0pftdg3mxiffJ9w7pqnGpUgSlFdjlcjVG+tPSigBnfnGmEZOJieNY68VuXqTeXwVALAwV0x7+2IeOtcyuO9gteGAb0VKYxogyL0ai0tV4M4hA92x/R3O6xkoJYZWwYc12aU4acDAPq7hc3rHR+/WqWrZECAWzVl8reMWmYEbSKsZKBZAgcz88a+oQofvlhtifyJdY4XNodNc4f2VO5bN58Yx39KWNctqK6AgSxX+rqKcZJD6BrpVremvtVJscdbI5pyhUoIa7uKs1Tdomua08Er935ZrnSF8M2FhEs3PHFQKAlcAUSkGIfl2EkxF7pijROIA7gy7fn6XEo1LEG00OVUjXu/3BuVwPj9as7RH+YRoSmyW+X70jkt0/XYjzV+/TOlGhRnttIVet86PHODECMKWheiTuaioGClUN4mC7TNPwJ4bywF6LWg+MiX8xz9qkbQUxaiOePgK12Mv9nd5Gf1Su4VVWkPoB0DWAHAlnBft3LHUxHvDhuuDHpNYOczYaNMW6MIea943zoASwasLQOqii5xbll52bs1Yu/W1re2kyIbyqt3ib/bAWjDgFiBvtVGNe6bd9JctgsGDM0NXS4GvLZvu7xayUKjBkhdWdDWc4tZoWp4VbyyjAuWYyC3Qpk0F5lO+oR6rfD+gQy0BmAK1RB+/mOBv//NebI/XMzvB13ZTuDaLc/UpQUqQZmGbWJdHjv0ly3XeCxksL7XsbEvWFEnOj3j+WdWqUbLNypFFljrQ8wgdnBz1nPjds5KJAqEOIA8L1lroyPMc70rLuilzRtAy6CrhivsfjFyvxxLDvP+bqhq58VFO/E1K54O/4eYElbEND8fquqEmNtlXrXQ/6jbcgFTk8A5U50QRi7ElSg+JXHfEMntjEf8MMEso7I2snTmTJKlwwIQv3Nl0CSYkqC6gey2x0QQXIftbWfttKGIGdHawPzCtJjfk376zGVhzBzjorzxyxYX90+Ii3ajOWgKD+lxijhwMbgQ0+y0pjdH+fz5i9Qfp4sgGAnc20cOmMl+NN8OuobV02Dg7uDCsyJ2Uj87fAImfV3nf2utu/XFwZ9UAAAAAElFTkSuQmCC" width="24" height="24" alt="" style="display:block;border-radius:6px"></div>
+    <img src="images/logo.svg" alt="">
     <h1>飞牛工具箱</h1>
-    <span class="ver" id="ver">加载中...</span>
   </div>
-  <div class="spacer"></div>
-  <nav>
-    <button data-tab="patches" class="active">⚡ 功能</button>
-    <button data-tab="config">⚙️ 后台设置</button>
-    <button data-tab="backups">🛡️ 备份</button>
-    <button data-tab="logs">📋 日志</button>
+  <nav aria-label="主导航">
+    <div class="nav-label">功能</div>
+    <div id="nav-groups"></div>
+    <div class="nav-label">系统</div>
+    <button type="button" class="nav-item" data-nav="backups" data-icon="shield">备份</button>
+    <button type="button" class="nav-item" data-nav="logs" data-icon="logs">日志</button>
+    <button type="button" class="nav-item" data-nav="config" data-icon="settings">设置</button>
   </nav>
-  <button class="btn ghost" id="refresh" title="重新获取状态">
-    <span>↻ 刷新</span>
-  </button>
-</header>
+  <div class="sidebar-foot">
+    <span class="ver" id="ver">加载中...</span>
+    <button type="button" class="icon-btn" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
+  </div>
+</aside>
 
 <main>
-  <!-- TAB 1: 功能列表 (清爽看板) -->
+  <!-- 功能页：当前分组（影视 / 音乐 …）的功能列表，一个功能一栏 -->
   <section id="tab-patches">
-    <div class="summary-bar">
-      <div class="summary-title">
-        <span style="font-size:18px">⚡</span>
-        <span>系统功能扩展</span>
-        <span class="summary-badge" id="stat-enabled">已开启 0 / 0</span>
-      </div>
-      <div class="row">
-        <button class="btn primary" id="btn-enable-recommended">
-          <span>🌟 一键开启推荐</span>
-        </button>
-        <button class="btn danger" id="rollback-all">
-          <span>全部还原</span>
-        </button>
-      </div>
+    <div class="page-head">
+      <h2 id="page-title">功能</h2>
+      <div class="page-sub" id="page-sub"></div>
     </div>
-
-    <!-- 补丁卡片网格 -->
-    <div class="grid" id="patch-list"></div>
+    <div class="recommend-banner hidden" id="recommend-banner">
+      <span>还没有开启任何功能。推荐功能都可以随时关闭并还原。</span>
+      <button class="btn btn-sm primary" id="btn-enable-recommended">开启推荐功能</button>
+    </div>
+    <div id="patch-list"></div>
   </section>
-
   <!-- TAB 2: 后台设置 (统一配置中心) -->
   <section id="tab-config" class="hidden">
-    <div class="settings-head">
-      <h2>⚙️ 后台设置</h2>
-      <p>集中管理外部服务连接与补丁行为。改动后点底部「保存全部设置」生效 ——
-         已启用的功能会自动热更新，不需要重装应用。</p>
+    <div class="page-head">
+      <h2>设置</h2>
+      <div class="page-sub">外部服务连接、图片源密钥与代理。各功能自己的选项在功能列表里展开该功能即可修改。</div>
     </div>
 
     <!-- 1. Emby 媒体服务 -->
     <div class="setting-card" id="setting-connection">
       <div class="setting-card__head">
-        <div class="setting-card__icon">🔄</div>
+        <div class="setting-card__icon" data-icon="refresh"></div>
         <div>
           <h3 class="setting-card__title">Emby 媒体服务</h3>
           <p class="setting-card__desc">填入地址与 API Key 后，开启「Emby 海报同步」即可在后台自动双向对齐海报，无需手动配置 Webhook。</p>
@@ -1109,72 +1156,17 @@
       </div>
     </div>
 
-    <!-- 2. 飞牛音乐歌手封面增强 -->
-    <div class="setting-card">
-      <div class="setting-card__head">
-        <div class="setting-card__icon">🎵</div>
-        <div>
-          <h3 class="setting-card__title">飞牛音乐歌手封面增强</h3>
-          <p class="setting-card__desc">控制封面写回范围，以及是否在飞牛音乐网页端的歌手页注入换图入口。</p>
-        </div>
-      </div>
-      <div class="setting-card__body">
-        <div class="form-grid">
-          <label class="f">
-            <span>在线选图时写回本地</span>
-            <select data-k="save_local_artist_jpg" data-bool="1">
-              <option value="true">开启：在歌手目录写入 artist.jpg</option>
-              <option value="false">关闭：仅写入飞牛官方封面库</option>
-            </select>
-            <div class="input-desc">开启后更换的封面会永久归档到媒体库，重装应用也不丢失</div>
-          </label>
-          <label class="f">
-            <span>网页端就地换图按钮</span>
-            <select data-k="inject_web_button" data-bool="1">
-              <option value="true">开启：歌手页注入相机按钮</option>
-              <option value="false">关闭：仅在工具箱里管理封面</option>
-            </select>
-            <div class="input-desc">关闭后不再修改飞牛音乐前端，已注入的按钮会在保存时清除</div>
-          </label>
-        </div>
-      </div>
-    </div>
-
     <!-- 3. 高级与扩展（折叠收纳，按需修改） -->
     <details class="setting-card" id="setting-advanced">
       <summary class="setting-card__head">
-        <div class="setting-card__icon">🧩</div>
+        <div class="setting-card__icon" data-icon="image"></div>
         <div>
-          <h3 class="setting-card__title">高级与扩展配置 <span class="badge off">按需修改</span></h3>
-          <p class="setting-card__desc">海报同步行为、图片源密钥与内部服务地址。不清楚作用时保持默认即可。</p>
+          <h3 class="setting-card__title">图片源与内部服务 <span class="badge off">按需修改</span></h3>
+          <p class="setting-card__desc">海报搜索使用的 TMDB / Fanart 密钥、出站代理与飞牛影视服务地址。不清楚作用时保持默认即可。</p>
         </div>
         <span class="setting-card__chevron">▼</span>
       </summary>
       <div class="setting-card__body">
-        <div class="form-section">
-          <div class="form-section__title">海报同步</div>
-          <div class="form-grid">
-            <label class="f">
-              <span>同步的图片类型</span>
-              <input data-k="image_types" data-array="1" placeholder="Primary,Backdrop,Logo">
-              <div class="input-desc">逗号分隔，支持 Primary（海报）、Backdrop（背景）、Logo</div>
-            </label>
-            <label class="f">
-              <span>轮询间隔（秒）</span>
-              <input type="number" data-k="poll_interval" placeholder="60">
-              <div class="input-desc">定时检查 Emby 变更，默认 300 秒；填 0 表示关闭轮询（仍可手动扫描）</div>
-            </label>
-            <label class="f">
-              <span>隐藏无头像演员：同时隐藏幕后人员</span>
-              <select data-k="filter_crew" data-bool="1">
-                <option value="false">否（保留主创，仅隐藏无头像演员）</option>
-                <option value="true">是（彻底隐藏所有无头像演职及幕后人员）</option>
-              </select>
-              <div class="input-desc">影响飞牛影视详情页的演职人员区块</div>
-            </label>
-          </div>
-        </div>
-
         <div class="form-section">
           <div class="form-section__title">图片源与出站代理</div>
           <div class="form-grid">
@@ -1226,7 +1218,7 @@
         <div class="muted">已启用的功能会立即热更新，无需重装应用。</div>
       </div>
       <button class="btn primary" id="save-config" style="padding:9px 26px;font-size:14px;min-width:150px">
-        <span>💾 保存全部设置</span>
+        <span>保存全部设置</span>
       </button>
     </div>
   </section>
@@ -1235,10 +1227,15 @@
   <section id="tab-backups" class="hidden">
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <h2 style="margin:0"><span class="icon">🛡️</span> 备份与回滚记录</h2>
-        <button class="btn btn-sm ghost" id="btn-prune-reverted" title="一键清理所有状态为「已回滚」的历史备份记录">
-          <span>🗑️ 清理已回滚记录</span>
-        </button>
+        <h2 style="margin:0">备份与回滚记录</h2>
+        <div class="row" style="gap:8px">
+          <button class="btn btn-sm ghost" id="btn-prune-reverted" title="一键清理所有状态为「已回滚」的历史备份记录">
+            <span>清理已回滚记录</span>
+          </button>
+          <button class="btn btn-sm danger" id="rollback-all" title="停用全部功能并还原所有被修改的文件">
+            <span>全部还原</span>
+          </button>
+        </div>
       </div>
       <div class="desc">每次修改系统文件或前端资源前都会自动留下精确快照。可按需单独还原或删除无用记录。</div>
       <table>
@@ -1260,7 +1257,7 @@
   <!-- TAB 4: 日志 -->
   <section id="tab-logs" class="hidden">
     <div class="card">
-      <h2><span class="icon">📋</span> 运行日志</h2>
+      <h2>运行日志</h2>
       <div class="row" style="margin-bottom:12px;justify-content:space-between">
         <div class="row">
           <select id="log-type" style="width:auto">
@@ -1283,6 +1280,7 @@
 
 
 </main>
+</div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -1519,112 +1517,329 @@ const safeRemoteImageUrl = (value) => {
 let PATCHES = [], CONFIG = {};
 const configEnabled = (key) => CONFIG[key] === true || CONFIG[key] === 'true';
 
-/* ---------- 补丁分类与图标 ---------- */
-const PATCH_ICONS = {
-  'hide-no-avatar-actors': '🎭',
-  'poster-search-all-langs': '🖼️',
-  'emby-poster-sync': '🔄',
-  'music-artist-enhancer': '🎵',
+/* ---------- 图标 ----------
+   统一的线条图标（内联 SVG，不依赖外网字体；也不用 emoji —— 不同系统上 emoji 长得不一样）。 */
+const ICONS = {
+  film: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+  logs: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>',
+  settings: '<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  userX: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="m17 8 5 5M22 8l-5 5"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>',
+  portrait: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="10" r="3"/><path d="M7 21v-1a5 5 0 0 1 10 0v1"/>',
+  tag: '<path d="M12.59 2.59A2 2 0 0 0 11.17 2H4a2 2 0 0 0-2 2v7.17a2 2 0 0 0 .59 1.41l8.83 8.83a2 2 0 0 0 2.83 0l7.17-7.17a2 2 0 0 0 0-2.83z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+  docker: '<path d="M4 13h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/><path d="M7 13V9h3v4M11 13V9h3v4M15 13V9h3v4M11 8V5h3v3"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+};
+const icon = (name, size = 18) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.box}</svg>`;
+
+/* 静态元素上的 data-icon 占位（侧栏系统入口、设置卡片、刷新按钮） */
+function hydrateIcons(root = document) {
+  root.querySelectorAll('[data-icon]').forEach(el => {
+    if (el.dataset.iconDone) return;
+    el.dataset.iconDone = '1';
+    el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon, el.classList.contains('icon-btn') ? 16 : 18));
+  });
+}
+hydrateIcons();
+
+/* ---------- 功能分组与导航 ----------
+   分组来自后端 meta.group；内部补丁（meta.hidden，如音乐网页加载器）不在面板出现。
+   未声明分组的功能归入「其他」，不会被漏掉。 */
+const NAV_GROUPS = [
+  { id: 'media', icon: 'film', label: '影视' },
+  { id: 'music', icon: 'music', label: '音乐' },
+  { id: 'docker', icon: 'docker', label: '图标' },
+];
+// 后端未返回分组时（例如面板页面比后端先更新）按已知功能兜底，不让分组退化
+const KNOWN_GROUPS = {
+  'hide-no-avatar-actors': 'media',
+  'emby-poster-sync': 'media',
+  'poster-search-all-langs': 'media',
+  'music-artist-cover': 'music',
+  'music-metadata-sync': 'music',
+  'music-artist-align': 'music',
+  'music-auto-refresh': 'music',
+  'docker-icon-manager': 'docker',
+  'fnos-app-icons': 'docker',
+  'compose-icons': 'docker',
+};
+const patchGroupOf = (p) => p.meta.group || KNOWN_GROUPS[p.meta.id] || 'other';
+const visiblePatches = () => PATCHES.filter(p => !p.meta.hidden);
+let NAV = [];
+const VIEW_KEY = 'fntools.view';
+let currentView = (() => {
+  try { return localStorage.getItem(VIEW_KEY) || 'group:media'; } catch (_) { return 'group:media'; }
+})();
+const openRows = new Set();     // 已展开的功能栏
+
+function groupItems(id) {
+  return visiblePatches().filter(p => patchGroupOf(p) === id ||
+    (id === 'other' && !NAV_GROUPS.some(g => g.id === patchGroupOf(p))));
+}
+
+/* ---------- 各功能的界面定义 ----------
+   primary：栏上的常用操作；ops：展开区里的全部操作；settings：该功能自己的选项；
+   needsEnabled：操作需要功能处于开启状态；confirmToggle：开关前需要确认（会改数据库）。 */
+const FEATURE_UI = {
+  'hide-no-avatar-actors': {
+    icon: 'userX',
+    settings: [{ k: 'filter_crew', label: '无头像的幕后人员', type: 'bool', on: '同时隐藏', off: '保留（只隐藏演员）' }],
+  },
+  'emby-poster-sync': {
+    icon: 'refresh',
+    needsEnabled: true,
+    primary: { act: 'poll', label: '扫描变更' },
+    ops: [
+      { act: 'poll', label: '扫描变更' },
+      { act: 'poll-force', label: '全量重新同步' },
+      { act: 'diagnose', label: '匹配诊断' },
+    ],
+    settings: [
+      { k: 'poll_interval', label: '轮询间隔（秒，0 为关闭）', type: 'number' },
+      { k: 'image_types', label: '同步的图片类型', type: 'array', placeholder: 'Primary,Backdrop,Logo' },
+    ],
+    note: 'Emby 地址与 API Key 在「设置」中配置。',
+  },
+  'poster-search-all-langs': {
+    icon: 'image',
+    note: 'TMDB / Fanart 的 API Key 与出站代理在「设置」中配置。',
+  },
+  'music-artist-cover': {
+    icon: 'portrait',
+    primary: (p) => {
+      const n = p.status?.details?.stats?.has_local || 0;
+      return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面` } : null;
+    },
+    ops: [
+      { act: 'music-import-local', label: '导入本地封面' },
+      { act: 'music-force-refresh', label: '重导本地封面' },
+      { act: 'music-manage', label: '管理歌手封面' },
+      { act: 'music-open-web', label: '打开飞牛音乐' },
+    ],
+    settings: [
+      { k: 'inject_web_button', label: '飞牛音乐歌手页的换封面按钮', type: 'bool', on: '显示', off: '不显示' },
+      { k: 'save_local_artist_jpg', label: '在线换图时写回本地 artist.jpg', type: 'bool', on: '写回歌手目录', off: '只写入飞牛封面库' },
+    ],
+  },
+  'music-metadata-sync': {
+    icon: 'tag',
+    primary: { act: 'music-metadata-drift', label: '检测差异' },
+    ops: [
+      { act: 'music-metadata-drift', label: '检测元数据差异' },
+      { act: 'music-fill-missing-years', label: '补齐空缺年份' },
+    ],
+    note: '开关控制飞牛音乐扫描完成后是否自动补齐空缺年份；检测差异与手动补齐随时可用。',
+  },
+  'music-auto-refresh': {
+    icon: 'tag',
+    note: '默认关闭。开启时只建立基线，之后每 30 秒检测新的音频 / 同名歌词文件变更，稳定后自动刷新。无需保持浏览器打开；音乐管理员会话失效后需重新登录。关闭停止监听，已刷新的内容与歌词备份保留。',
+  },
+  'music-artist-align': {
+    icon: 'users',
+    tag: { cls: 'warn', text: '改数据库' },
+    confirmToggle: true,
+    note: '开启即净化：合唱曲目归入专辑艺术家，移除没有独立专辑的客串歌手；关闭即按净化时的逐行记录还原。开关前会再次确认。',
+  },
+  'docker-icon-manager': {
+    icon: 'docker',
+    primary: (p) => {
+      const n = p.status?.details?.images || 0;
+      const assigned = p.status?.details?.assigned || 0;
+      return { act: 'docker-manage', label: n ? `管理 ${n} 个镜像图标${assigned ? `（已换 ${assigned}）` : ''}` : '管理镜像图标' };
+    },
+    ops: [
+      { act: 'docker-manage', label: '管理镜像图标' },
+      { act: 'docker-auto', label: '一键自动匹配图标' },
+      { act: 'docker-cache-all', label: '下载图标库到本地' },
+    ],
+    settings: [
+      { k: 'icon_local_dir', label: '自备图标目录', type: 'text', placeholder: '留空则用数据目录下的 icons-local' },
+      { k: 'icon_cache_dir', label: '下载缓存目录', type: 'text', placeholder: '留空则用数据目录下的 icon-cache' },
+    ],
+    note: '图标是**按镜像**设置的（飞牛读 /docker/images/<镜像名>.png）：给一个镜像换好图标，'
+        + '用它建的所有容器、以及「本地镜像」页里同一个镜像都会一起生效——所以没有容器的镜像也能先配好图。'
+        + '图标写入 /usr/trim/var/dockermgr/resources/images/，刷新飞牛 Docker 页面即可看到'
+        + '（该目录有 1 小时浏览器缓存，必要时强刷）。'
+        + '图标可以点「下载图标库到本地」让 NAS 自己抓，也可以自己用下载工具抓好后把 PNG 放进'
+        + '「自备图标目录」（保持图标名即可，例如 emby-1.png）；命中本地后完全不联网。',
+  },
+  'fnos-app-icons': {
+    icon: 'image',
+    primary: (p) => {
+      const n = p.status?.details?.apps || 0;
+      const assigned = p.status?.details?.assigned || 0;
+      return { act: 'appicon-manage', label: n ? `管理 ${n} 个应用图标${assigned ? `（已换 ${assigned}）` : ''}` : '管理系统应用图标' };
+    },
+    ops: [
+      { act: 'appicon-manage', label: '管理系统应用图标' },
+    ],
+    note: '⚠️ 应用图标位于 /usr/trim/www 目录下，而当前飞牛版本对该目录有秒级还原保护'
+        + '（写入后约 10 秒即从 www.zip 还原，实测验证），因此这里替换的图标无法保留——**建议保持关闭**。'
+        + '镜像/容器图标写在 /usr/trim/var/dockermgr/ 下，不受此限制。',
+  },
+  'compose-icons': {
+    icon: 'box',
+    primary: (p) => {
+      const n = p.status?.details?.projects || 0;
+      const assigned = p.status?.details?.assigned || 0;
+      return { act: 'compose-manage', label: n ? `管理 ${n} 个项目图标${assigned ? `（已换 ${assigned}）` : ''}` : '管理项目图标' };
+    },
+    ops: [
+      { act: 'compose-manage', label: '管理 Compose 项目图标' },
+    ],
+    note: '⚠️ 项目图标字段由 dockermgr 下发、外部写不到，只能注入 Docker 页面；但当前飞牛版本对 '
+        + '/usr/trim/www 有秒级还原保护（写入后约 10 秒即从 www.zip 还原，实测验证），'
+        + '注入无法持久生效，且每次注入都会触发一次 www 重建（前端会短暂「连接已断开」）。'
+        + '**建议保持关闭**。要真正做，只能改写 www.zip 归档本身（约 68 MB，风险较高，暂未实现）。',
+  },
 };
 
-const PATCH_DESCS = {
-  'hide-no-avatar-actors': '详情页自动过滤无头像占位图的演职人员，排版更整洁美观。',
-  'poster-search-all-langs': '海报换图支持选择外语及原版高清封面，告别单一中文刮削。',
-  'emby-poster-sync': '自动将 Emby 的精选海报与背景图写回飞牛影视，无缝对齐双端封面。',
-  'music-artist-enhancer': '自动探测音乐目录下的 artist.jpg 批量导入官方封面库；支持网易云/QQ/酷狗多源在线搜图与全端同步。',
-};
+function rowState(st) {
+  const available = Boolean(st.available), enabled = Boolean(st.enabled);
+  if (!available) return enabled ? 'error' : 'unsupported';
+  if (!enabled) return 'off';
+  return st.healthy === false ? 'error' : 'on';
+}
 
-/* ---------- 补丁卡片 (极简设计) ---------- */
-function patchCard(p) {
-  const m = p.meta, st = p.status;
-  const icon = PATCH_ICONS[m.id] || '🧩';
-  const isEnabled = Boolean(st.enabled);
-  const isAvailable = Boolean(st.available);
-  const isHealthy = st.healthy !== false;
-  const isRecommended = Boolean(m.default_enabled);
-
-  const dotCls = !isAvailable ? (isEnabled ? 'err' : 'off') : (isEnabled ? (isHealthy ? 'on' : 'err') : 'off');
-  const dotTitle = st.message || (!isAvailable ? (isEnabled ? '服务异常且不可用' : '环境不支持') : (isEnabled ? (isHealthy ? '运行正常' : '运行异常') : '未开启'));
-  const desc = PATCH_DESCS[m.id] || m.desc;
-  const canToggle = isAvailable || isEnabled;
-
-  // 动作按钮（仅在特定功能启用时展示关键操作）
-  let actionsHtml = '';
-  if (m.id === 'emby-poster-sync' && isEnabled) {
-    actionsHtml = `
-    <div class="patch-meta">${esc(st.message || '')}</div>
-    <div class="patch-ops">
-      <button class="btn btn-sm" data-act="poll" data-id="${esc(m.id)}" title="仅同步 Emby 图片发生变化的条目">扫描变更</button>
-      <button class="btn btn-sm primary-ghost" data-act="poll-force" data-id="${esc(m.id)}" title="忽略图片版本标记，将已匹配影片的图片重新写入飞牛影视">全量重新同步</button>
-      <button class="btn btn-sm ghost" data-act="diagnose" data-id="${esc(m.id)}">匹配诊断</button>
-    </div>`;
+function settingField(f) {
+  const v = CONFIG[f.k];
+  const label = `<span>${esc(f.label)}</span>`;
+  if (f.type === 'bool') {
+    const on = v === true || v === 'true';
+    return `<label class="f">${label}<select data-fk="${esc(f.k)}" data-bool="1">
+      <option value="true"${on ? ' selected' : ''}>${esc(f.on)}</option>
+      <option value="false"${on ? '' : ' selected'}>${esc(f.off)}</option></select></label>`;
   }
-  if (m.id === 'music-artist-enhancer') {
-    const stats = st.details?.stats || {};
-    const total = stats.total || 0;
-    const hasCover = stats.has_cover || 0;
-    const hasLocal = stats.has_local || 0;
-    actionsHtml = `
-    <div class="patch-meta">
-      <span><b>${esc(total)}</b> 位歌手</span>
-      <span class="sep"></span>
-      <span><b>${esc(hasCover)}</b> 位已有封面</span>
-      ${hasLocal ? `<span class="sep"></span><span class="accent">${esc(hasLocal)} 位可导入</span>` : ''}
-    </div>
-    <div class="patch-ops">
-      <button class="btn btn-sm primary-ghost" data-act="music-import-local" data-id="${esc(m.id)}" ${hasLocal === 0 ? 'disabled' : ''} title="扫描音乐目录下的 artist.jpg 导入封面库，已是最新的会自动跳过">
-        导入本地封面${hasLocal ? ` (${esc(hasLocal)})` : ''}
-      </button>
-      <button class="btn btn-sm" data-act="music-force-refresh" data-id="${esc(m.id)}" title="忽略时间戳，把本地 artist.jpg 全部重新导入一遍（只影响歌手封面，不动曲目信息）">
-        重导本地封面
-      </button>
-      <button class="btn btn-sm" data-act="music-metadata-drift" data-id="${esc(m.id)}" title="对比文件内嵌标签与飞牛库里的值，找出被外部软件改过、但飞牛没同步的曲目">
-        检测元数据差异
-      </button>
-      <button class="btn btn-sm ghost" data-act="${configEnabled('inject_web_button') ? 'music-open-web' : 'music-manage'}" data-id="${esc(m.id)}" title="${configEnabled('inject_web_button') ? '前往飞牛音乐 Web 端使用原生管理中心' : '在 FnTools 中管理歌手封面'}">
-        ${configEnabled('inject_web_button') ? '打开音乐管理' : '在工具箱管理歌手'}
-      </button>
-      <button class="btn btn-sm ghost" data-act="music-align-artists" data-id="${esc(m.id)}" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手">
-        净化歌手列表
-      </button>
-    </div>`;
+  if (f.type === 'array') {
+    return `<label class="f">${label}<input data-fk="${esc(f.k)}" data-array="1"
+      value="${esc(Array.isArray(v) ? v.join(',') : (v ?? ''))}" placeholder="${esc(f.placeholder || '')}"></label>`;
   }
-  if (isEnabled && st.details?.version === 'legacy') {
-    actionsHtml += `
-    <div class="patch-actions">
-      <button class="btn btn-sm" data-act="upgrade-patch" data-id="${esc(m.id)}">⚡ 立即平滑升级到新版</button>
-    </div>`;
-  }
+  return `<label class="f">${label}<input data-fk="${esc(f.k)}" type="${f.type === 'number' ? 'number' : 'text'}"
+    value="${esc(v ?? '')}" placeholder="${esc(f.placeholder || '')}"></label>`;
+}
 
-  // 状态语义化：用左侧色条表达，比单个小圆点更醒目，也便于整列扫读
-  const state = !isAvailable ? (isEnabled ? 'error' : 'unsupported')
-    : isEnabled ? (isHealthy ? 'on' : 'error') : 'off';
-
-  return `
-  <div class="card patch-card" data-patch="${esc(m.id)}" data-state="${state}">
-    <span class="state-bar" title="${esc(dotTitle)}"></span>
-    <div class="patch-body">
-      <div class="patch-head">
-        <span class="patch-icon">${icon}</span>
-        <h3 class="patch-title">${esc(m.name)}</h3>
-        ${isRecommended ? '<span class="badge recommend">推荐</span>' : ''}
-      </div>
-      <div class="patch-desc">${esc(desc)}</div>
-      ${actionsHtml}
-    </div>
-    <label class="switch" title="${isEnabled ? '点击关闭此功能' : (canToggle ? '点击开启此功能' : '环境不支持此功能')}">
-      <input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" ${isEnabled ? 'checked' : ''} ${!canToggle ? 'disabled' : ''}>
-      <span class="slider"></span>
-    </label>
+function featureDetail(p, ui, usable) {
+  const m = p.meta, st = p.status || {};
+  const ops = usable ? (ui.ops || []) : [];
+  const settings = ui.settings || [];
+  return `<div class="feature-detail">
+    <div class="patch-desc">${esc(m.desc)}</div>
+    ${(st.message || '').length > 40 ? `<div class="detail-status">${esc(st.message)}</div>` : ''}
+    ${ops.length ? `<div class="detail-section"><div class="detail-title">操作</div><div class="detail-ops">
+      ${ops.map(o => `<button class="btn btn-sm" data-act="${esc(o.act)}" data-id="${esc(m.id)}">${esc(o.label)}</button>`).join('')}
+    </div></div>` : ''}
+    ${settings.length ? `<div class="detail-section"><div class="detail-title">设置</div>
+      <div class="detail-form">${settings.map(settingField).join('')}</div>
+      <div class="detail-foot"><button class="btn btn-sm primary-ghost" data-act="save-feature" data-id="${esc(m.id)}">保存设置</button></div>
+    </div>` : ''}
+    ${ui.note ? `<div class="detail-section muted">${esc(ui.note)}${ui.note.includes('「设置」')
+      ? ' <a href="#" data-nav-link="config">前往设置</a>' : ''}</div>` : ''}
   </div>`;
 }
 
+function featureRow(p) {
+  const m = p.meta, st = p.status || {}, ui = FEATURE_UI[m.id] || {};
+  const state = rowState(st);
+  const enabled = Boolean(st.enabled), available = Boolean(st.available);
+  const canToggle = available || enabled;
+  const usable = available && (!ui.needsEnabled || enabled);
+  const primary = usable ? (typeof ui.primary === 'function' ? ui.primary(p) : ui.primary) : null;
+  const open = openRows.has(m.id);
+  const tags = [];
+  if (ui.tag) tags.push(`<span class="feature-tag ${ui.tag.cls}">${esc(ui.tag.text)}</span>`);
+  if (state === 'error') tags.push('<span class="feature-tag err">需处理</span>');
+  if (state === 'unsupported') tags.push('<span class="feature-tag warn">环境不支持</span>');
+  const status = st.message || (enabled ? '已开启' : '未开启');
+  return `
+  <div class="feature-row${open ? ' is-open' : ''}" data-feature="${esc(m.id)}" data-state="${state}">
+    <div class="feature-head">
+      <span class="feature-icon">${icon(ui.icon)}</span>
+      <div class="feature-main">
+        <div class="feature-name">${esc(m.name)}${tags.join('')}</div>
+        <div class="feature-status" title="${esc(status)}">${esc(status)}</div>
+      </div>
+      ${primary ? `<button class="btn btn-sm" data-act="${esc(primary.act)}" data-id="${esc(m.id)}">${esc(primary.label)}</button>` : ''}
+      <label class="switch" title="${enabled ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}">
+        <input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" aria-label="${esc(m.name)}"${enabled ? ' checked' : ''}${canToggle ? '' : ' disabled'}>
+        <span class="slider"></span>
+      </label>
+      <button type="button" class="feature-chevron" data-expand="${esc(m.id)}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}${esc(m.name)}">${icon('chevron', 16)}</button>
+    </div>
+    ${open ? featureDetail(p, ui, usable) : ''}
+  </div>`;
+}
+
+function renderNav() {
+  const vis = visiblePatches();
+  NAV = NAV_GROUPS.filter(g => vis.some(p => patchGroupOf(p) === g.id));
+  if (vis.some(p => !NAV_GROUPS.some(g => g.id === patchGroupOf(p)))) {
+    NAV.push({ id: 'other', icon: 'box', label: '其他' });
+  }
+  $('#nav-groups').innerHTML = NAV.map(g => {
+    const items = groupItems(g.id);
+    const on = items.filter(p => p.status?.enabled).length;
+    const view = 'group:' + g.id;
+    return `<button type="button" class="nav-item" data-nav="${esc(view)}"${currentView === view ? ' aria-current="page"' : ''}>
+      ${icon(g.icon)}<span>${esc(g.label)}</span><span class="nav-count">${on}/${items.length}</span></button>`;
+  }).join('');
+}
+
+function renderPatchGroup() {
+  const id = currentView.startsWith('group:') ? currentView.slice(6) : '';
+  const g = NAV.find(x => x.id === id) || NAV[0];
+  if (!g) {
+    $('#page-title').textContent = '功能';
+    $('#page-sub').textContent = '';
+    $('#patch-list').innerHTML = '<div class="card">暂无可用功能</div>';
+    return;
+  }
+  const items = groupItems(g.id);
+  const on = items.filter(p => p.status?.enabled).length;
+  $('#page-title').textContent = g.label;
+  $('#page-sub').textContent = `${items.length} 项功能 · ${on} 项已开启`;
+  // 「一键开启推荐」只在首次使用（还没有开启任何功能）时出现
+  const vis = visiblePatches();
+  const firstUse = !vis.some(p => p.status?.enabled) &&
+    vis.some(p => p.meta.default_enabled && p.status?.available);
+  $('#recommend-banner').classList.toggle('hidden', !firstUse);
+  $('#patch-list').innerHTML = `<div class="feature-list">${items.map(featureRow).join('')}</div>`;
+}
+
+function navigate(view) {
+  if (view.startsWith('group:') && NAV.length && !NAV.some(g => 'group:' + g.id === view)) {
+    view = 'group:' + NAV[0].id;
+  }
+  currentView = view;
+  try { localStorage.setItem(VIEW_KEY, view); } catch (_) {}
+  const tab = view.startsWith('group:') ? 'patches' : view;
+  ['patches', 'config', 'backups', 'logs'].forEach(t =>
+    $('#tab-' + t).classList.toggle('hidden', t !== tab));
+  document.querySelectorAll('.nav-item[data-nav]').forEach(b => {
+    if (b.dataset.nav === view) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
+  if (tab === 'patches') renderPatchGroup();
+  if (tab === 'backups') loadBackups();
+  if (tab === 'logs') loadLogs();
+}
+
+let navBooted = false;
 async function loadPatches() {
   const res = await api('/api/patches');
   PATCHES = res.patches || [];
-  $('#patch-list').innerHTML = PATCHES.map(patchCard).join('') || '<div class="card">无补丁</div>';
-  const enabledCount = PATCHES.filter(p => p.status?.enabled).length;
-  $('#stat-enabled').textContent = `${enabledCount} / ${PATCHES.length} 项已开启`;
+  renderNav();
+  if (!navBooted) {
+    navBooted = true;
+    navigate(currentView);        // 恢复上次打开的页面
+  } else if (currentView.startsWith('group:')) {
+    renderPatchGroup();
+  }
 }
 
 /* ---------- 后台设置表单绑定 ---------- */
@@ -1739,21 +1954,31 @@ async function loadEnv() {
   $('#ver').textContent = 'v' + env.app_version;
 }
 
-/* ---------- Tab 切换辅助 ---------- */
-function switchTab(tabName) {
-  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
-  ['patches', 'config', 'backups', 'logs'].forEach(t =>
-    $('#tab-' + t).classList.toggle('hidden', t !== tabName));
-  if (tabName === 'backups') loadBackups();
-  if (tabName === 'logs') loadLogs();
-}
 
 /* ---------- 统一事件处理 ---------- */
 document.addEventListener('click', async (e) => {
-  // Tab 点击
-  const tab = e.target.closest('nav button');
-  if (tab) {
-    switchTab(tab.dataset.tab);
+  // 侧栏导航与正文里的「前往设置」链接
+  const navBtn = e.target.closest('[data-nav], [data-nav-link]');
+  if (navBtn) {
+    e.preventDefault();
+    navigate(navBtn.dataset.nav || navBtn.dataset.navLink);
+    return;
+  }
+
+  // 展开 / 收起功能栏：点展开按钮，或点栏上除开关与操作按钮以外的区域
+  const head = e.target.closest('.feature-head');
+  if (head && (e.target.closest('[data-expand]') ||
+      !e.target.closest('button, label, input, select, a'))) {
+    const id = head.closest('.feature-row').dataset.feature;
+    if (openRows.has(id)) openRows.delete(id); else openRows.add(id);
+    renderPatchGroup();
+    return;
+  }
+
+  // 首次使用：开启推荐功能
+  const recBtn = e.target.closest('#btn-enable-recommended');
+  if (recBtn) {
+    enableRecommended(recBtn);
     return;
   }
 
@@ -1909,6 +2134,54 @@ document.addEventListener('click', async (e) => {
       actBtn.disabled = false;
       actBtn.textContent = label;
     }
+  } else if (act === 'music-fill-missing-years') {
+    actBtn.disabled = true;
+    const label = actBtn.textContent;
+    actBtn.textContent = '读取歌曲时间…';
+    try {
+      const token = readMusicToken();
+      if (!token) throw new Error('请先在当前浏览器登录飞牛音乐，再回来补全年份');
+      const preview = await api('/api/patch-custom/music-artist-enhancer/missing-years');
+      if (!preview.ok) throw new Error(preview.error || '扫描失败');
+      const items = preview.data?.items || [];
+      if (!items.length) {
+        const checked = preview.data?.checked || 0;
+        toast(checked ? `检查了 ${checked} 首年份为空的歌曲，内嵌时间字段没有可补年份` : '曲库里没有空缺年份', '');
+        return;
+      }
+      const samples = items.slice(0, 6).map(i => `${i.title || '未命名歌曲'}：${i.year}`).join('；');
+      if (!await askConfirm({
+        title: '补齐空缺年份',
+        desc: `从歌曲内嵌的时间字段找到 ${items.length} 首可补年份的曲目。${samples ? `示例：${samples}${items.length > 6 ? '……' : ''}` : ''}`,
+        list: [
+          '只补飞牛音乐里目前为空的年份，不覆盖已有年份',
+          '年份只读取歌曲自身的 YEAR / DATE / RELEASEDATE 等时间字段',
+          '标题、专辑、歌手、封面、收藏、播放历史和歌单均不改动',
+        ],
+        confirmText: '补全年份',
+      })) return;
+
+      let refreshed = 0, failed = 0, alreadySet = 0;
+      const batchSize = 100;
+      for (let i = 0; i < items.length; i += batchSize) {
+        actBtn.textContent = `补齐中 ${Math.min(i + batchSize, items.length)} / ${items.length}`;
+        const r = await api('/api/patch-custom/music-artist-enhancer/refresh-missing-years', {
+          method: 'POST',
+          body: { guids: items.slice(i, i + batchSize).map(x => x.guid), token },
+        });
+        if (!r.ok) throw new Error(r.error || r.data?.error || '写入失败');
+        refreshed += r.data?.refreshed || 0;
+        failed += r.data?.failed_count || 0;
+        alreadySet += r.data?.already_set || 0;
+      }
+      toast(`年份补齐完成：写入 ${refreshed} 首${alreadySet ? `，跳过已有年份 ${alreadySet} 首` : ''}${failed ? `，失败 ${failed} 首` : ''}`, failed ? 'err' : 'ok');
+      await loadPatches();
+    } catch (err) {
+      toast('补全年份失败：' + (err.message || err), 'err');
+    } finally {
+      actBtn.disabled = false;
+      actBtn.textContent = label;
+    }
   } else if (act === 'music-import-local' || act === 'music-force-refresh') {
     const force = act === 'music-force-refresh';
     if (force && !await askConfirm({
@@ -1943,30 +2216,32 @@ document.addEventListener('click', async (e) => {
     } finally {
       actBtn.disabled = false;
     }
-  } else if (act === 'music-align-artists') {
-    if (!await askConfirm({
-    title: '仅保留专辑艺术家',
-    desc: '将全库曲目歌手对齐为专辑艺术家，重写歌手关联。',
-    list: [
-      '合唱 / 客串歌手 → 统一归入对应专辑的主艺术家',
-      '无独立专辑的客串歌手 → 从歌手列表移除',
-    ],
-    note: '执行前会自动备份原始歌手关联，随时可用「还原原始歌手」恢复。',
-    danger: true,
-    confirmText: '执行对齐',
-  })) return;
+  } else if (act === 'save-feature') {
+    const row = actBtn.closest('.feature-row');
+    const body = {};
+    row.querySelectorAll('[data-fk]').forEach(el => {
+      let v = el.value.trim();
+      if (el.dataset.bool) v = v === 'true';
+      else if (el.dataset.array) v = v ? v.split(',').map(x => x.trim()).filter(Boolean) : [];
+      else if (el.type === 'number') v = v === '' ? 0 : Number(v);
+      body[el.dataset.fk] = v;
+    });
     actBtn.disabled = true;
-    toast('正在执行曲目歌手对齐与客串艺人净化...', '');
     try {
-      const r = await api('/api/patch-custom/music-artist-enhancer/align-album-artists', { method: 'POST', body: {} });
-      if (r.ok && r.data) {
-        toast(`🎉 净化完成！已对齐 ${r.data.aligned_tracks_count || 0} 首合唱曲目，清理 ${r.data.removed_artists_count || 0} 位冗余客串歌手，当前歌手列表收敛至 ${r.data.total_artists_now || 0} 位专辑艺术家！`, 'ok');
-      } else {
-        toast('对齐未完成：' + (r.error || '未知原因'), 'err');
+      const r = await api('/api/config', { method: 'POST', body });
+      if (!r.ok) throw new Error(r.error || '保存失败');
+      CONFIG = r.config || { ...CONFIG, ...body };
+      renderConfigForm();
+      // 已开启的功能重新应用一次，让新设置立即生效（如网页按钮的显示、演职人员过滤范围）
+      const p = PATCHES.find(x => x.meta.id === pid);
+      if (p?.status?.enabled) {
+        const res = await api(`/api/patches/${pid}/enable`, { method: 'POST', body: {} });
+        if (!res.ok) throw new Error(res.message || '重新应用失败');
       }
+      toast('设置已保存', 'ok');
       await loadPatches();
     } catch (err) {
-      toast('执行失败：' + err, 'err');
+      toast('保存失败：' + (err.message || err), 'err');
     } finally {
       actBtn.disabled = false;
     }
@@ -1976,6 +2251,16 @@ document.addEventListener('click', async (e) => {
     window.open(webUrl, '_blank');
   } else if (act === 'music-manage') {
     showMusicManageModal().catch(err => toast('打开歌手管理失败：' + err.message, 'err'));
+  } else if (act === 'docker-manage') {
+    showDockerIconModal().catch(err => toast('打开容器图标管理失败：' + err.message, 'err'));
+  } else if (act === 'docker-auto') {
+    dockerAutoMatch().catch(err => toast('自动匹配失败：' + err.message, 'err'));
+  } else if (act === 'docker-cache-all') {
+    dockerCacheAll().catch(err => toast('图标库下载失败：' + err.message, 'err'));
+  } else if (act === 'appicon-manage') {
+    showAppIconModal().catch(err => toast('打开应用图标管理失败：' + err.message, 'err'));
+  } else if (act === 'compose-manage') {
+    showComposeIconModal().catch(err => toast('打开 Compose 图标管理失败：' + err.message, 'err'));
   }
 });
 
@@ -1985,6 +2270,26 @@ document.addEventListener('change', async (e) => {
   if (!toggle) return;
   const pid = toggle.dataset.id;
   const wantEnable = toggle.checked;
+
+  if (FEATURE_UI[pid]?.confirmToggle) {
+    const ok = await askConfirm(wantEnable ? {
+      title: '净化歌手列表',
+      desc: '将全库曲目的歌手对齐为专辑艺术家，重写歌手关联。',
+      list: ['合唱 / 客串歌手 → 统一归入对应专辑的主艺术家', '没有独立专辑的客串歌手 → 从歌手列表移除'],
+      note: '执行前会逐行记录原始关联，关闭开关即可还原。',
+      danger: true,
+      confirmText: '开始净化',
+    } : {
+      title: '还原原始歌手',
+      desc: '按净化时的逐行记录还原曲目与歌手的关联。',
+      note: '净化后又被修改过的数据会保留并提示，不会强行覆盖。',
+      confirmText: '还原',
+    });
+    if (!ok) {
+      toggle.checked = !wantEnable;
+      return;
+    }
+  }
 
   toggle.disabled = true;
   try {
@@ -2007,8 +2312,7 @@ document.addEventListener('change', async (e) => {
 });
 
 /* ---------- 一键开启推荐 (含 UI 优化) ---------- */
-$('#btn-enable-recommended').onclick = async () => {
-  const btn = $('#btn-enable-recommended');
+async function enableRecommended(btn) {
   btn.disabled = true;
   try {
     const res = await api('/api/patches/enable-recommended', { method: 'POST', body: {} });
@@ -2032,7 +2336,7 @@ $('#btn-enable-recommended').onclick = async () => {
   } finally {
     btn.disabled = false;
   }
-};
+}
 
 /* ---------- 刷新 / 保存 / 回滚全部 ---------- */
 $('#refresh').onclick = async () => {
@@ -2169,22 +2473,19 @@ function readMusicToken() {
   return m ? decodeURIComponent(m[1]) : '';
 }
 
-/* 把选中的曲目刷成文件里的标签值。
-   走飞牛自己的「更新曲目元数据」接口 —— 更新的是同一条 track 记录，
-   所以收藏（favorite_track）、播放历史（play_history）、歌单引用都不受影响；
-   封面与碟号/曲号也是原值回传，不会被顺手清掉。 */
+/* 基本标签走官方接口；已有本地歌词只更新内容，保留曲目与歌词身份。 */
 async function refreshDriftedMetadata(items, btn) {
   const guids = items.map(i => i.guid).filter(Boolean);
   if (!guids.length) return;
   if (!await askConfirm({
     title: '刷新元数据',
-    desc: `把选中的 ${guids.length} 个曲目刷成文件里的内嵌信息。`,
+    desc: `重新读取选中的 ${guids.length} 个曲目的标签和本地歌词。`,
     list: [
-      '只更新标题 / 专辑 / 艺术家 / 风格',
+      '更新标题 / 专辑 / 艺术家 / 风格 / 年份，以及已有的内嵌和同名外置歌词',
       '收藏、播放历史、自建歌单都不受影响（曲目记录本身不变）',
-      '封面不会被改动',
+      '保留封面、歌词选择和时间偏移；在线和手动关联歌词不改动',
     ],
-    note: '文件里写了、但飞牛库里还没有的艺术家或风格不会自动创建，会在结果里列出来。',
+    note: '当前支持更新已有歌词；新增、移除或存在歧义的歌词会保留原值并提示。库中没有的艺术家或风格会在结果里列出来。',
     confirmText: '开始刷新',
   })) return;
 
@@ -2206,14 +2507,34 @@ async function refreshDriftedMetadata(items, btn) {
     const missed = (d.missing_names || []).length
       ? `；库中还没有：${d.missing_names.slice(0, 6).join('、')}${d.missing_names.length > 6 ? ' 等' : ''}`
       : '';
-    toast(`已刷新 ${d.refreshed || 0} / ${d.requested || 0} 个曲目${missed}`,
-          (d.failed && d.failed.length) ? 'err' : 'ok');
+    const problems = [
+      ...(d.failed || []).map(i => `${i.title || i.guid}：${i.error}`),
+      ...(d.lyric_issues || []).map(i => `${i.title || i.guid}：${(i.errors || []).join('；')}`),
+    ];
+    const summary = `基本标签已刷新 ${d.metadata_refreshed ?? d.refreshed ?? 0} / ${d.requested || 0} 个曲目，已更新 ${d.lyrics_updated || 0} 份歌词`;
+    toast(summary + missed, problems.length ? 'err' : 'ok');
+    const panel = btn.closest('.card');
+    panel.querySelector('[data-metadata-result]')?.remove();
+    const result = document.createElement('div');
+    result.dataset.metadataResult = '';
+    result.setAttribute('role', 'status');
+    result.style.cssText = 'font-size:12.5px;line-height:1.6;max-height:180px;overflow:auto';
+    result.innerHTML = `<div>${esc(summary + missed)}</div>`
+      + (problems.length ? `<details open><summary>有 ${esc(problems.length)} 个曲目未完整刷新</summary>`
+        + problems.map(p => `<div style="color:var(--warn)">${esc(p)}</div>`).join('') + '</details>' : '')
+      + ((d.metadata_refreshed ?? d.refreshed ?? 0) ? `<div class="muted">${d.lyrics_updated
+          ? '刷新飞牛音乐页面并重新打开歌曲，可载入更新后的信息和歌词。'
+          : '刷新飞牛音乐页面，可载入已更新的基本标签。'}</div>` : '');
+    panel.insertBefore(result, btn.parentElement);
     if (d.failed && d.failed.length) {
       console.warn('[FnTools] 刷新失败的曲目：', d.failed);
     }
-    btn.textContent = '刷新完成';
-    setTimeout(() => { btn.disabled = false; btn.textContent = label; }, 2500);
-    toast('刷新飞牛音乐页面（F5）即可看到新信息', 'ok');
+    btn.textContent = problems.length ? '部分刷新完成' : '刷新完成';
+    setTimeout(() => {
+      btn.disabled = false;
+      btn.textContent = label;
+      btn.dispatchEvent(new Event('metadata-refresh-idle'));
+    }, 2500);
   } catch (err) {
     toast('刷新失败：' + (err.message || err), 'err');
     btn.disabled = false;
@@ -2229,23 +2550,30 @@ async function refreshDriftedMetadata(items, btn) {
    差异只能自己比出来：读文件标签 → 与库里的值对照 → 列给用户看。 */
 function showMetadataDrift(data) {
   const items = data.items || [];
-  const stats = `检查 ${esc(data.checked)} 个文件（跳过 ${esc(data.skipped)} 个未改动的），`
+  const stats = `检查 ${esc(data.checked)} 个文件（另有 ${esc(data.skipped)} 个未参与检查），`
     + `发现 <b>${esc(data.drifted)}</b> 个与库中不一致 · 耗时 ${esc((Number(data.elapsed_ms || 0) / 1000).toFixed(1))}s`;
   // 读不出标签的文件数必须显示：否则 ffprobe 缺失/全部读取失败时，
   // 界面会显示「未发现差异 🎉」，把「工具没工作」伪装成「标签没问题」。
   const unreadable = data.unreadable || 0;
-  const warn = unreadable
+  const lyricIssues = data.lyric_issues || [];
+  const lyricWarn = data.lyrics_available === false
+    ? '<div class="muted">未找到歌词存储，本次仅检查基本标签。</div>'
+    : (lyricIssues.length ? `<details open><summary>有 ${esc(lyricIssues.length)} 项歌词未完成检查</summary>`
+      + lyricIssues.map(i => `<div class="muted">${esc(i.title || i.guid)}：${esc(i.error)}</div>`).join('') + '</details>' : '');
+  const warn = (unreadable
     ? `<div style="padding:10px 12px;border-radius:8px;background:var(--warn-subtle);border:1px solid var(--warn);color:var(--fg);font-size:12.5px">
          有 <b>${esc(unreadable)}</b> 个文件读不出内嵌标签（格式不支持 / 权限不足 / 文件损坏），
          它们<b>未参与比对</b>，所以「未发现差异」不代表这些文件没问题。
        </div>`
-    : '';
-  const rows = items.map(it => {
+    : '') + lyricWarn;
+  const rows = items.map((it, index) => {
     const first = it.diffs[0];
     const extra = it.diffs.slice(1)
       .map(d => `<div class="muted" style="font-size:12px;margin-top:2px">${esc(d.field)}：「${esc(d.db)}」→「${esc(d.file)}」</div>`)
       .join('');
     return `<tr>
+      <td style="width:32px"><input type="checkbox" data-drift-index="${index}"
+        aria-label="${esc('选择：' + it.title + '，' + it.path)}"></td>
       <td>
         <div style="font-weight:600">${esc(it.title)}</div>
         <div class="muted" style="font-size:11.5px;word-break:break-all">${esc(it.path)}</div>
@@ -2260,15 +2588,15 @@ function showMetadataDrift(data) {
   const body = items.length
     ? `<div style="overflow:auto;flex:1;border:1px solid var(--line);border-radius:8px">
          <table style="margin:0">
-           <thead><tr><th style="width:auto">曲目</th><th>字段</th><th>飞牛库里的值</th><th>文件内嵌标签</th></tr></thead>
+           <thead><tr><th><input type="checkbox" id="drift-select-all" aria-label="选择全部曲目"></th><th style="width:auto">曲目</th><th>字段</th><th>飞牛库里的值</th><th>文件里的值</th></tr></thead>
            <tbody>${rows}</tbody>
          </table>
        </div>`
     : `<div style="padding:28px;text-align:center;color:var(--fg2)">
          <div style="font-size:15px;margin-bottom:6px">未发现差异 🎉</div>
          <div class="muted">${data.full
-            ? '已全库逐个读取内嵌标签，库里都是最新的。'
-            : '默认只检查了「文件比库记录更新」的曲目。如果确定改过标签却没有检出，可以点下方「全量检查」逐个比对全部文件（约需几分钟）。'}</div>
+            ? '在本次成功读取的标签与已有本地歌词中未发现差异；未完成的检查见上方提示。'
+            : '默认检查音频或同名歌词文件比库记录更新的曲目。若外部工具保留了修改时间，可以点「全量检查」逐个比对全部文件（约需几分钟）。'}</div>
        </div>`;
 
   const mask = document.createElement('div');
@@ -2280,7 +2608,7 @@ function showMetadataDrift(data) {
          onclick="event.stopPropagation()">
       <div>
         <h2 style="margin:0 0 4px"><span class="icon">🔍</span> 元数据差异检测</h2>
-        <div class="desc" style="margin:0">对比「文件内嵌标签」与「飞牛音乐库里的值」。</div>
+        <div class="desc" style="margin:0">对比文件标签、已有内嵌及外置歌词与飞牛音乐库里的值。</div>
       </div>
       <div class="muted">${stats}${data.full ? ' · 全量模式' : ''}</div>
       ${warn}
@@ -2289,7 +2617,7 @@ function showMetadataDrift(data) {
         飞牛的「扫描音乐库」不会重新解析已入库的文件，所以这些差异<b>点多少次扫描都不会消失</b>。
       </div>
       <div class="row" style="justify-content:flex-end">
-        ${items.length ? '<button class="btn primary" id="drift-refresh">刷新这些曲目</button>' : ''}
+        ${items.length ? '<button class="btn primary" id="drift-refresh" disabled>刷新选中曲目（0）</button>' : ''}
         ${data.full ? '' : '<button class="btn ghost" id="drift-full">全量检查</button>'}
         <button class="btn ghost" id="drift-close">关闭</button>
       </div>
@@ -2298,7 +2626,28 @@ function showMetadataDrift(data) {
   mask.querySelector('#drift-close').onclick = () => mask.remove();
 
   const refreshBtn = mask.querySelector('#drift-refresh');
-  if (refreshBtn) refreshBtn.onclick = () => refreshDriftedMetadata(items, refreshBtn);
+  if (refreshBtn) {
+    const checks = [...mask.querySelectorAll('[data-drift-index]')];
+    const selectAll = mask.querySelector('#drift-select-all');
+    const selected = () => checks.filter(c => c.checked).map(c => items[Number(c.dataset.driftIndex)]);
+    const updateSelection = () => {
+      const count = selected().length;
+      refreshBtn.disabled = !count;
+      refreshBtn.textContent = `刷新选中曲目（${count}）`;
+      selectAll.checked = count === checks.length;
+      selectAll.indeterminate = count > 0 && count < checks.length;
+    };
+    checks.forEach(c => { c.onchange = updateSelection; });
+    refreshBtn.addEventListener('metadata-refresh-idle', updateSelection);
+    selectAll.onchange = () => { checks.forEach(c => { c.checked = selectAll.checked; }); updateSelection(); };
+    refreshBtn.onclick = async () => {
+      checks.forEach(c => { c.disabled = true; });
+      selectAll.disabled = true;
+      await refreshDriftedMetadata(selected(), refreshBtn);
+      checks.forEach(c => { c.disabled = false; });
+      selectAll.disabled = false;
+    };
+  }
 
   const fullBtn = mask.querySelector('#drift-full');
   if (fullBtn) {
@@ -2317,6 +2666,720 @@ function showMetadataDrift(data) {
       }
     };
   }
+}
+
+/* ---------- Docker 容器图标 ----------
+   飞牛的 Docker 界面按「镜像 slug」请求 /docker/images/<slug>.png，nginx 把该
+   路径 alias 到 /usr/trim/var/dockermgr/resources/images/。后端补丁负责写文件、
+   留恢复点；这里只做「选图 -> 替换」的交互。缩略图走后端代理（/api/docker-icon），
+   浏览器不需要能直连 GitHub。 */
+const DOCKER_PATCH = '/api/patch-custom/docker-icon-manager';
+const dockerIconUrl = (source, name) =>
+  `/api/docker-icon?source=${encodeURIComponent(source)}&name=${encodeURIComponent(name)}`;
+
+/* 图标库本地化：冷启动时每张图标都要现下（单张 0.6~3 秒，一页 60 张很慢）。
+   一次性抓到本地后，浏览和替换全部命中缓存（毫秒级）。下载在后台线程进行，
+   已缓存的会跳过，所以随时可以再点一次继续。 */
+let dockerCacheTimer = null;
+
+function renderDockerCacheProgress(st) {
+  const el = document.getElementById('docker-cache-progress');
+  if (!el) return;
+  const cached = st.cached_by_source?.hd ?? st.cached_total ?? 0;
+  const total = st.library?.hd || 0;
+  if (st.running) {
+    const pct = st.total ? Math.round(st.done * 100 / st.total) : 0;
+    el.textContent = `正在下载 ${st.done}/${st.total}（${pct}%，失败 ${st.failed}）`;
+    el.style.color = 'var(--acc)';
+  } else {
+    el.textContent = `本地已缓存 ${cached}/${total} 个图标${st.message ? ' · ' + st.message : ''}`;
+    el.style.color = 'var(--text-dim)';
+  }
+}
+
+function watchDockerCache() {
+  clearInterval(dockerCacheTimer);
+  dockerCacheTimer = setInterval(async () => {
+    try {
+      const st = await api(`${DOCKER_PATCH}/cache-status`);
+      renderDockerCacheProgress(st);
+      if (!st.running) {
+        clearInterval(dockerCacheTimer);
+        dockerCacheTimer = null;
+        toast(st.message || '图标库下载完成', st.failed ? 'warn' : 'ok');
+      }
+    } catch (_) {
+      clearInterval(dockerCacheTimer);
+      dockerCacheTimer = null;
+    }
+  }, 2000);
+}
+
+async function dockerCacheAll() {
+  const st = await api(`${DOCKER_PATCH}/cache-status`);
+  if (st.running) {
+    toast(`正在下载图标库：${st.done}/${st.total}`, '');
+    watchDockerCache();
+    return;
+  }
+  const total = st.library?.hd || 0;
+  const cached = st.cached_by_source?.hd || 0;
+  if (total && cached >= total) {
+    toast(`图标库已全部在本地（${cached} 个），无需重复下载`, 'ok');
+    return;
+  }
+  const ok = await askConfirm({
+    title: '下载图标库到本地',
+    desc: `把 ${total} 个高清图标下载到 NAS 本地缓存（当前已有 ${cached} 个）。已缓存的会跳过。`,
+    note: `缓存目录：${st.cache_dir || '（数据目录下的 icon-cache）'}。`
+        + '下载在后台进行、可随时关闭面板，完成后浏览图标基本瞬时；'
+        + '中途失败可再次点击继续。',
+    confirmText: '开始下载',
+  });
+  if (!ok) return;
+  const started = await api(`${DOCKER_PATCH}/cache-all`, { method: 'POST', body: {} });
+  renderDockerCacheProgress(started);
+  toast(`已开始后台下载（${started.total} 个图标）`, 'ok');
+  watchDockerCache();
+}
+
+async function dockerAutoMatch() {
+  const plan = await api(`${DOCKER_PATCH}/auto-plan`, { method: 'POST', body: { only_missing: true } });
+  const matched = (plan.plan || []).filter(p => p.match);
+  if (!matched.length) {
+    toast('没有可自动匹配的镜像：可能都已经换过图标，或图标库里没有相近的名字', 'warn');
+    return;
+  }
+  const ok = await askConfirm({
+    title: '一键自动匹配图标',
+    desc: `按镜像名从图标库为 ${matched.length} 个镜像挑选图标并立即替换（使用这些镜像的容器会一起生效）。`,
+    list: matched.slice(0, 12).map(p => `${p.image} → ${p.match.label}`),
+    note: (matched.length > 12 ? `仅列出前 12 项，共 ${matched.length} 项。` : '')
+        + '替换后刷新飞牛 Docker 页面即可看到（该目录有 1 小时浏览器缓存）。',
+    confirmText: '开始替换',
+  });
+  if (!ok) return;
+  let done = 0, failed = 0;
+  for (const item of matched) {
+    try {
+      await api(`${DOCKER_PATCH}/assign`, {
+        method: 'POST',
+        body: { slug: item.slug, source: item.match.source, name: item.match.name },
+      });
+      done++;
+    } catch (_) { failed++; }
+  }
+  toast(`自动匹配完成：成功 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'warn' : 'ok');
+  if (currentView.startsWith('group:')) loadPatches().catch(() => {});
+}
+
+async function showDockerIconModal() {
+  const overlay = document.createElement('div');
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:999;display:flex;align-items:center;justify-content:center;';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'Docker 容器图标管理');
+  overlay.dataset.fnModal = 'docker-icons';
+  const previousFocus = document.activeElement;
+  const closeModal = () => {
+    overlay.remove();
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
+  overlay.onkeydown = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } };
+
+  overlay.innerHTML = `
+    <div class="card" style="max-width:1060px;width:94%;height:88vh;margin:0;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;padding:0;">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--bg-card)">
+        <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px">
+          ${icon('docker', 18)} Docker 容器图标</h2>
+        <div style="display:flex;align-items:center;gap:10px">
+          <button class="btn btn-sm ghost" id="docker-modal-auto" type="button">一键自动匹配</button>
+          <button class="btn btn-sm ghost" id="docker-modal-close" type="button" aria-label="关闭" style="padding:4px 8px;font-size:18px">✕</button>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:290px 1fr;flex:1;overflow:hidden">
+        <div style="border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--bg)">
+          <div style="padding:10px;border-bottom:1px solid var(--border)">
+            <input type="text" id="docker-modal-search" placeholder="搜索镜像（名称 / 标签）" style="width:100%;box-sizing:border-box;padding:7px 10px;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;color:var(--fg);font-size:13px">
+          </div>
+          <div id="docker-modal-list" style="flex:1;overflow-y:auto;padding:6px">
+            <div style="text-align:center;padding:20px;color:var(--text-dim)">加载镜像中…</div>
+          </div>
+        </div>
+        <div id="docker-modal-panel" style="display:flex;flex-direction:column;overflow:hidden;background:var(--bg-card)">
+          <div style="text-align:center;padding:60px 20px;color:var(--text-dim)">请在左侧选择一项</div>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.querySelector('#docker-modal-close').onclick = closeModal;
+  overlay.querySelector('#docker-modal-auto').onclick = () => {
+    dockerAutoMatch().then(() => loadList()).catch(err => toast('自动匹配失败：' + err.message, 'err'));
+  };
+
+  const listEl = overlay.querySelector('#docker-modal-list');
+  const panelEl = overlay.querySelector('#docker-modal-panel');
+  const searchEl = overlay.querySelector('#docker-modal-search');
+  let items = [];            // 本地镜像列表（图标就是按镜像存的）
+  let current = null;
+  let lib = { q: '', source: 'hd', page: 1, pages: 1, total: 0, items: [] };
+  let listFilter = '';
+
+  const renderList = () => {
+    const needle = listFilter.trim().toLowerCase();
+    const rows = items.filter(it => !needle ||
+      it.title.toLowerCase().includes(needle) || (it.subtitle || '').toLowerCase().includes(needle));
+    if (!rows.length) {
+      listEl.innerHTML = '<div style="text-align:center;padding:20px;color:var(--text-dim)">没有匹配的镜像</div>';
+      return;
+    }
+    listEl.innerHTML = rows.map(it => {
+      const active = current && current.key === it.key;
+      const badge = it.icon?.assigned
+        ? `<span style="font-size:11px;color:var(--acc)">已换</span>`
+        : it.icon?.external
+          ? `<span style="font-size:11px;color:var(--text-dim)" title="该图标文件存在，但不是本工具写入的（可能是手动放入或更早版本留下）">外部</span>`
+          : `<span style="font-size:11px;color:var(--text-dim)">默认</span>`;
+      // 没有自定义图标时不留空 src（空 src 会让部分浏览器重新请求当前页面）；
+      // 「外部」图标没有记录，也就无从拼出预览地址，只显示占位块。
+      const thumb = (it.icon?.assigned && it.icon.exists)
+        ? `<img src="${dockerIconUrl(it.icon.source || 'hd', it.icon.name || '')}" alt="" style="width:30px;height:30px;border-radius:7px;object-fit:contain;background:var(--bg3);flex-shrink:0">`
+        : `<div style="width:30px;height:30px;border-radius:7px;background:var(--bg3);flex-shrink:0${it.icon?.external ? ';outline:1px dashed var(--border)' : ''}"></div>`;
+      return `<div data-key="${esc(it.key)}" style="display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:8px;cursor:pointer;margin-bottom:2px;${active ? 'background:var(--acc-subtle)' : ''}">
+        ${thumb}
+        <div style="min-width:0;flex:1">
+          <div style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title)}</div>
+          <div style="font-size:11px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.subtitle || '')}</div>
+        </div>${badge}</div>`;
+    }).join('');
+    listEl.querySelectorAll('[data-key]').forEach(el => {
+      el.onclick = () => {
+        current = items.find(x => x.key === el.dataset.key) || null;
+        renderList();
+        renderPanel();
+      };
+    });
+  };
+
+  const applyIcon = async (payload, label) => {
+    if (!current) return;
+    try {
+      const body = { slug: current.slug, ...payload };
+      if (current.kind === 'container') body.container = current.key;
+      const res = await api(`${DOCKER_PATCH}/assign`, { method: 'POST', body });
+      const shared = res.shared_with?.length;
+      toast(res.message || `已替换为 ${label}`, shared ? 'warn' : 'ok');
+      await loadList();
+      current = items.find(x => x.key === current.key) || null;
+      renderList();
+      renderPanel();
+    } catch (err) {
+      toast('替换失败：' + err.message, 'err');
+    }
+  };
+
+  const renderLibrary = () => {
+    const grid = panelEl.querySelector('#docker-lib-grid');
+    if (!grid) return;
+    if (!lib.items.length) {
+      grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-dim)">没有找到图标</div>';
+    } else {
+      grid.innerHTML = lib.items.map(it => `
+        <button type="button" data-icon-item="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"
+          style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 4px;border:1px solid var(--border);border-radius:10px;background:var(--bg);cursor:pointer">
+          <img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy" style="width:42px;height:42px;object-fit:contain">
+          <span style="font-size:10px;color:var(--text-dim);max-width:76px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.label)}</span>
+        </button>`).join('');
+      grid.querySelectorAll('[data-icon-item]').forEach(btn => {
+        btn.onclick = () => {
+          const [source, name] = btn.dataset.iconItem.split('|');
+          const label = lib.items.find(i => i.source === source && i.name === name)?.label || name;
+          applyIcon({ source, name }, label);
+        };
+      });
+    }
+    const pageEl = panelEl.querySelector('#docker-lib-page');
+    if (pageEl) pageEl.textContent = `第 ${lib.page} / ${lib.pages} 页 · 共 ${lib.total} 个`;
+  };
+
+  const loadLibrary = async (page = lib.page) => {
+    const grid = panelEl.querySelector('#docker-lib-grid');
+    if (grid) grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-dim)">加载图标库…</div>';
+    try {
+      const res = await api(`${DOCKER_PATCH}/library?q=${encodeURIComponent(lib.q)}&source=${encodeURIComponent(lib.source)}&page=${page}&limit=60`);
+      lib = { ...lib, page: res.page, pages: res.pages, total: res.total, items: res.items || [] };
+    } catch (err) {
+      lib = { ...lib, items: [], total: 0, pages: 1 };
+      toast('图标库加载失败：' + err.message, 'err');
+    }
+    renderLibrary();
+  };
+
+  const renderPanel = () => {
+    if (!current) {
+      panelEl.innerHTML = '<div style="text-align:center;padding:60px 20px;color:var(--text-dim)">请在左侧选择一项</div>';
+      return;
+    }
+    const assigned = current.icon?.assigned;
+    const isImage = current.kind === 'image';
+    // 镜像的图标就是它所有容器的图标（同一份文件），必须讲清楚
+    const affected = isImage ? (current.raw?.used_by || []) : (current.raw?.shared_with || []);
+    const currentThumb = (assigned && current.icon.exists)
+      ? `<img src="${dockerIconUrl(current.icon.source || 'hd', current.icon.name || '')}" alt="" style="width:48px;height:48px;border-radius:10px;object-fit:contain;background:var(--bg3)">`
+      : '<div style="width:48px;height:48px;border-radius:10px;background:var(--bg3)"></div>';
+    panelEl.innerHTML = `
+      <div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;gap:14px;align-items:center">
+        ${currentThumb}
+        <div style="min-width:0">
+          <div style="font-size:14px;font-weight:600">${esc(current.title)}</div>
+          <div style="font-size:12px;color:var(--text-dim)">${esc(current.subtitle || '')}</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:2px">
+            图标文件：<code>${esc(current.slug)}.png</code>
+            ${assigned ? `· 已换为 ${esc(current.icon.name || '')}`
+              : current.icon?.external ? '· 该文件由外部写入（非本工具），换图标时会先备份它'
+              : '· 当前为飞牛默认图标'}
+          </div>
+          ${affected.length ? `<div style="font-size:11px;color:var(--warn,#e5a50a);margin-top:4px">⚠ ${isImage ? `被 ${affected.length} 个容器使用` : `与 ${affected.map(esc).join('、')} 共用同一镜像`}，换图标会一起生效</div>`
+            : isImage ? '<div style="font-size:11px;color:var(--text-dim);margin-top:4px">该镜像暂无容器使用，换好图标后新建容器即可直接看到</div>' : ''}
+        </div>
+      </div>
+      <div style="padding:12px 18px 8px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);flex-wrap:wrap">
+        <input type="text" id="docker-lib-search" placeholder="搜索图标（支持中文，如 下载 / 相册 / 影音）" value="${esc(lib.q)}"
+               style="flex:1;min-width:220px;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);font-size:13px">
+        <button class="btn btn-sm ghost" id="docker-lib-cache" type="button">下载图标库</button>
+        <label class="btn btn-sm ghost" style="cursor:pointer">上传图片
+          <input type="file" id="docker-lib-upload" accept="image/png" style="display:none">
+        </label>
+      </div>
+      <div id="docker-cache-progress" style="padding:0 18px 8px;font-size:11px;color:var(--text-dim)"></div>
+      <div id="docker-lib-grid" style="flex:1;overflow-y:auto;padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px"></div>
+      <div style="padding:10px 18px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button class="btn btn-sm ghost" id="docker-lib-prev" type="button">上一页</button>
+        <button class="btn btn-sm ghost" id="docker-lib-next" type="button">下一页</button>
+        <span id="docker-lib-page" style="font-size:12px;color:var(--text-dim)"></span>
+        <span style="flex:1"></span>
+        <input type="text" id="docker-lib-url" placeholder="或粘贴 PNG 直链（https）" style="width:230px;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);font-size:13px">
+        <button class="btn btn-sm" id="docker-lib-url-apply" type="button">用直链替换</button>
+      </div>`;
+
+    panelEl.querySelector('#docker-lib-prev').onclick = () => { if (lib.page > 1) loadLibrary(lib.page - 1); };
+    panelEl.querySelector('#docker-lib-next').onclick = () => { if (lib.page < lib.pages) loadLibrary(lib.page + 1); };
+    panelEl.querySelector('#docker-lib-cache').onclick = () => {
+      dockerCacheAll().catch(err => toast('图标库下载失败：' + err.message, 'err'));
+    };
+    api(`${DOCKER_PATCH}/cache-status`).then(renderDockerCacheProgress).catch(() => {});
+    if (dockerCacheTimer) api(`${DOCKER_PATCH}/cache-status`).then(renderDockerCacheProgress).catch(() => {});
+    let timer = null;
+    panelEl.querySelector('#docker-lib-search').oninput = (e) => {
+      clearTimeout(timer);
+      const value = e.target.value;
+      timer = setTimeout(() => { lib.q = value; loadLibrary(1); }, 300);
+    };
+    panelEl.querySelector('#docker-lib-upload').onchange = (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (file.type !== 'image/png') { toast('只支持 PNG 图片', 'warn'); return; }
+      if (file.size > 5 * 1024 * 1024) { toast('图片不能超过 5 MB', 'warn'); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result).split(',')[1] || '';
+        applyIcon({ image_base64: raw, name: file.name }, file.name);
+      };
+      reader.readAsDataURL(file);
+    };
+    panelEl.querySelector('#docker-lib-url-apply').onclick = () => {
+      const url = panelEl.querySelector('#docker-lib-url').value.trim();
+      if (!url) { toast('请先填写图片直链', 'warn'); return; }
+      applyIcon({ url }, '直链图片');
+    };
+    // 图标库与容器无关：已有结果就直接复用，避免每次切换容器都重新请求
+    if (lib.items.length) renderLibrary(); else loadLibrary(lib.page);
+  };
+
+  const loadList = async () => {
+    const res = await api(`${DOCKER_PATCH}/images`);
+    items = (res.images || []).map(img => ({
+      key: img.tag || img.slug,
+      title: img.tag || img.slug,
+      subtitle: `${(img.size / 1048576).toFixed(0)} MB`
+        + (img.used_by?.length ? ` · 被 ${img.used_by.length} 个容器使用` : ' · 暂无容器使用'),
+      slug: img.slug,
+      icon: img.icon,
+      kind: 'image',
+      raw: img,
+    }));
+    if (current) current = items.find(x => x.key === current.key) || null;
+    renderList();
+  };
+
+  let searchTimer = null;
+  searchEl.oninput = (e) => {
+    clearTimeout(searchTimer);
+    const value = e.target.value;
+    searchTimer = setTimeout(() => { listFilter = value; renderList(); }, 200);
+  };
+  searchEl.focus();
+
+  await loadList();
+}
+
+/* ---------- 系统应用图标管理弹窗 ----------
+   应用图标位：/usr/trim/www/static/app/icons/<appid>/icon.png。
+   先用顶部横条选中一个应用，再从下方图标库点图替换；图标库与容器图标共用一份缓存。 */
+const APPICON_PATCH = '/api/patch-custom/fnos-app-icons';
+const appIconUrl = (appid) =>
+  `/api/docker-icon?source=app&name=${encodeURIComponent(appid)}&v=${Date.now()}`;
+
+async function showAppIconModal() {
+  const overlay = document.createElement('div');
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:999;display:flex;align-items:center;justify-content:center;';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', '系统应用图标管理');
+  overlay.dataset.fnModal = 'app-icons';
+  const previousFocus = document.activeElement;
+  const closeModal = () => {
+    clearInterval(dockerCacheTimer); dockerCacheTimer = null;
+    overlay.remove();
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
+  overlay.onkeydown = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } };
+
+  overlay.innerHTML = `
+    <div class="card" style="max-width:1000px;width:94%;height:88vh;margin:0;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;padding:0;">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--bg-card)">
+        <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px">${icon('image', 18)} 系统应用图标</h2>
+        <div style="display:flex;align-items:center;gap:10px">
+          <button class="btn btn-sm ghost" id="appicon-cache" type="button">下载图标库</button>
+          <button class="btn btn-sm ghost" id="appicon-close" type="button" aria-label="关闭" style="padding:4px 8px;font-size:18px">✕</button>
+        </div>
+      </div>
+      <div id="appicon-strip" style="display:flex;gap:8px;overflow-x:auto;padding:12px 18px;border-bottom:1px solid var(--border);background:var(--bg)">
+        <div style="color:var(--text-dim);font-size:13px">加载应用中…</div>
+      </div>
+      <div style="padding:12px 18px 8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="text" id="appicon-search" placeholder="搜索图标（支持中文，如 下载 / 相册 / 影音）"
+               style="flex:1;min-width:220px;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);font-size:13px">
+        <label class="btn btn-sm ghost" style="cursor:pointer">上传图片
+          <input type="file" id="appicon-upload" accept="image/png" style="display:none">
+        </label>
+      </div>
+      <div id="docker-cache-progress" style="padding:0 18px 8px;font-size:11px;color:var(--text-dim)"></div>
+      <div id="appicon-grid" style="flex:1;overflow-y:auto;padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px"></div>
+      <div style="padding:10px 18px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button class="btn btn-sm ghost" id="appicon-prev" type="button">上一页</button>
+        <button class="btn btn-sm ghost" id="appicon-next" type="button">下一页</button>
+        <span id="appicon-page" style="font-size:12px;color:var(--text-dim)"></span>
+        <span style="flex:1"></span>
+        <span id="appicon-current" style="font-size:12px;color:var(--text-dim)">请先在上方选择一个应用</span>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.querySelector('#appicon-close').onclick = closeModal;
+  overlay.querySelector('#appicon-cache').onclick = () =>
+    dockerCacheAll().catch(err => toast('图标库下载失败：' + err.message, 'err'));
+
+  const stripEl = overlay.querySelector('#appicon-strip');
+  const gridEl = overlay.querySelector('#appicon-grid');
+  const pageEl = overlay.querySelector('#appicon-page');
+  const currentEl = overlay.querySelector('#appicon-current');
+  let apps = [];
+  let current = null;
+  let lib = { q: '', source: 'hd', page: 1, pages: 1, total: 0, items: [] };
+
+  const renderStrip = () => {
+    if (!apps.length) {
+      stripEl.innerHTML = '<div style="color:var(--text-dim);font-size:13px">没有找到应用图标目录</div>';
+      return;
+    }
+    stripEl.innerHTML = apps.map(a => `
+      <button type="button" data-app="${esc(a.id)}" title="${esc(a.path || a.id)}"
+        style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:6px;min-width:78px;border:1px solid ${current && current.id === a.id ? 'var(--acc)' : 'var(--border)'};border-radius:10px;background:var(--bg-card);cursor:pointer">
+        <img src="${appIconUrl(a.id)}" alt="" style="width:36px;height:36px;border-radius:8px;object-fit:contain">
+        <span style="font-size:11px;color:var(--text-dim);max-width:74px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.title)}</span>
+        ${a.overridden ? '<span style="font-size:10px;color:var(--warn,#e5a50a)">已被覆盖</span>'
+          : a.assigned ? '<span style="font-size:10px;color:var(--acc)">已换</span>' : ''}
+      </button>`).join('');
+    stripEl.querySelectorAll('[data-app]').forEach(btn => {
+      btn.onclick = () => {
+        current = apps.find(a => a.id === btn.dataset.app) || null;
+        renderStrip();
+        currentEl.innerHTML = current
+          ? `将替换：<b>${esc(current.title)}</b> <code style="font-size:11px">${esc(current.id)}</code>`
+          : '请先在上方选择一个应用';
+      };
+    });
+  };
+
+  const renderGrid = () => {
+    if (!lib.items.length) {
+      gridEl.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-dim)">没有找到图标</div>';
+    } else {
+      gridEl.innerHTML = lib.items.map(it => `
+        <button type="button" data-icon-item="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"
+          style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 4px;border:1px solid var(--border);border-radius:10px;background:var(--bg);cursor:pointer">
+          <img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy" style="width:42px;height:42px;object-fit:contain">
+          <span style="font-size:10px;color:var(--text-dim);max-width:76px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.label)}</span>
+        </button>`).join('');
+      gridEl.querySelectorAll('[data-icon-item]').forEach(btn => {
+        btn.onclick = () => {
+          const [source, name] = btn.dataset.iconItem.split('|');
+          const label = lib.items.find(i => i.source === source && i.name === name)?.label || name;
+          applyToApp({ source, name }, label);
+        };
+      });
+    }
+    pageEl.textContent = `第 ${lib.page} / ${lib.pages} 页 · 共 ${lib.total} 个`;
+  };
+
+  const applyToApp = async (payload, label) => {
+    if (!current) { toast('请先在上方选择一个应用', 'warn'); return; }
+    try {
+      const res = await api(`${APPICON_PATCH}/assign`, {
+        method: 'POST', body: { app: current.id, ...payload },
+      });
+      toast(res.message || `已将「${current.title}」换成 ${label}`, 'ok');
+      await loadApps();
+      renderStrip();
+    } catch (err) {
+      toast('替换失败：' + err.message, 'err');
+    }
+  };
+
+  const loadApps = async () => {
+    const res = await api(`${APPICON_PATCH}/apps`);
+    apps = res.apps || [];
+    if (current) current = apps.find(a => a.id === current.id) || null;
+  };
+
+  const loadLibrary = async (page = lib.page) => {
+    gridEl.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-dim)">加载图标库…</div>';
+    try {
+      const res = await api(`${DOCKER_PATCH}/library?q=${encodeURIComponent(lib.q)}&source=${lib.source}&page=${page}&limit=60`);
+      lib = { ...lib, page: res.page, pages: res.pages, total: res.total, items: res.items || [] };
+      // library 接口只回带缓存计数，这里适配成进度条要的结构
+      const c = res.cache || {};
+      renderDockerCacheProgress({
+        running: false,
+        cached_by_source: { hd: c.cached || 0 },
+        library: { hd: c.total || 0 },
+      });
+    } catch (err) {
+      lib = { ...lib, items: [], total: 0, pages: 1 };
+      toast('图标库加载失败：' + err.message, 'err');
+    }
+    renderGrid();
+  };
+
+  overlay.querySelector('#appicon-prev').onclick = () => { if (lib.page > 1) loadLibrary(lib.page - 1); };
+  overlay.querySelector('#appicon-next').onclick = () => { if (lib.page < lib.pages) loadLibrary(lib.page + 1); };
+  let timer = null;
+  overlay.querySelector('#appicon-search').oninput = (e) => {
+    clearTimeout(timer);
+    const value = e.target.value;
+    timer = setTimeout(() => { lib.q = value; loadLibrary(1); }, 300);
+  };
+  overlay.querySelector('#appicon-upload').onchange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.type !== 'image/png') { toast('只支持 PNG 图片', 'warn'); return; }
+    if (file.size > 5 * 1024 * 1024) { toast('图片不能超过 5 MB', 'warn'); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result).split(',')[1] || '';
+      applyToApp({ image_base64: raw, name: file.name }, file.name);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  await loadApps();
+  renderStrip();
+  await loadLibrary(1);
+}
+
+/* ---------- Compose 项目图标管理弹窗 ----------
+   飞牛前端本来就支持项目图标字段（src: i?.icon || 默认图），但该字段由 dockermgr
+   下发、外部改不到，所以本功能往 Docker 页面注入脚本，在页面里按项目名替换卡片图标。
+   图标存在 FnTools 数据目录，由 /api/docker-icon?source=compose 提供。 */
+const COMPOSE_PATCH = '/api/patch-custom/compose-icons';
+const composeIconUrl = (project) =>
+  `/api/docker-icon?source=compose&name=${encodeURIComponent(project)}&v=${Date.now()}`;
+
+async function showComposeIconModal() {
+  const overlay = document.createElement('div');
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:999;display:flex;align-items:center;justify-content:center;';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'Compose 项目图标管理');
+  overlay.dataset.fnModal = 'compose-icons';
+  const previousFocus = document.activeElement;
+  const closeModal = () => {
+    overlay.remove();
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
+  overlay.onkeydown = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } };
+
+  overlay.innerHTML = `
+    <div class="card" style="max-width:1020px;width:94%;height:88vh;margin:0;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;padding:0;">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--bg-card)">
+        <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px">${icon('box', 18)} Compose 项目图标</h2>
+        <button class="btn btn-sm ghost" id="compose-close" type="button" aria-label="关闭" style="padding:4px 8px;font-size:18px">✕</button>
+      </div>
+      <div id="compose-hint" style="padding:10px 18px;font-size:12px;color:var(--text-dim);border-bottom:1px solid var(--border)"></div>
+      <div style="display:grid;grid-template-columns:280px 1fr;flex:1;overflow:hidden">
+        <div style="border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--bg)">
+          <div id="compose-list" style="flex:1;overflow-y:auto;padding:6px">
+            <div style="text-align:center;padding:20px;color:var(--text-dim)">加载项目…</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;overflow:hidden;background:var(--bg-card)">
+          <div style="padding:12px 18px 8px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);flex-wrap:wrap">
+            <input type="text" id="compose-lib-search" placeholder="搜索图标（支持中文，如 下载 / 相册 / 影音）"
+                   style="flex:1;min-width:220px;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);font-size:13px">
+            <label class="btn btn-sm ghost" style="cursor:pointer">上传图片
+              <input type="file" id="compose-lib-upload" accept="image/png" style="display:none">
+            </label>
+          </div>
+          <div id="compose-current" style="padding:8px 18px;font-size:12px;color:var(--text-dim)">请先在左侧选择一个项目</div>
+          <div id="compose-grid" style="flex:1;overflow-y:auto;padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px"></div>
+          <div style="padding:10px 18px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px">
+            <button class="btn btn-sm ghost" id="compose-prev" type="button">上一页</button>
+            <button class="btn btn-sm ghost" id="compose-next" type="button">下一页</button>
+            <span id="compose-page" style="font-size:12px;color:var(--text-dim)"></span>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.querySelector('#compose-close').onclick = closeModal;
+
+  const listEl = overlay.querySelector('#compose-list');
+  const gridEl = overlay.querySelector('#compose-grid');
+  const pageEl = overlay.querySelector('#compose-page');
+  const currentEl = overlay.querySelector('#compose-current');
+  const hintEl = overlay.querySelector('#compose-hint');
+  let projects = [];
+  let current = null;
+  let lib = { q: '', source: 'hd', page: 1, pages: 1, total: 0, items: [] };
+
+  const renderHint = (injected) => {
+    hintEl.innerHTML = injected
+      ? '页面脚本已挂载：换好图标后刷新飞牛 Docker 页面即可看到。'
+      : '<span style="color:var(--warn,#e5a50a)">页面脚本未挂载——图标不会生效。请在上一个功能里保持本功能处于「开启」状态（系统升级后可能需要重新开启）。</span>';
+  };
+
+  const renderList = () => {
+    if (!projects.length) {
+      listEl.innerHTML = '<div style="text-align:center;padding:20px;color:var(--text-dim)">没有读到 Compose 项目</div>';
+      return;
+    }
+    listEl.innerHTML = projects.map(p => {
+      const active = current && current.name === p.name;
+      const badge = p.icon?.assigned
+        ? '<span style="font-size:11px;color:var(--acc)">已换</span>'
+        : '<span style="font-size:11px;color:var(--text-dim)">默认</span>';
+      const thumb = (p.icon?.assigned && p.icon.exists)
+        ? `<img src="${composeIconUrl(p.name)}" alt="" style="width:30px;height:30px;border-radius:7px;object-fit:contain;background:var(--bg3);flex-shrink:0">`
+        : '<div style="width:30px;height:30px;border-radius:7px;background:var(--bg3);flex-shrink:0"></div>';
+      return `<div data-project="${esc(p.name)}" style="display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:8px;cursor:pointer;margin-bottom:2px;${active ? 'background:var(--acc-subtle)' : ''}">
+        ${thumb}
+        <div style="min-width:0;flex:1">
+          <div style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</div>
+          <div style="font-size:11px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((p.folder || '').split('/').pop() || '')}</div>
+        </div>${badge}</div>`;
+    }).join('');
+    listEl.querySelectorAll('[data-project]').forEach(el => {
+      el.onclick = () => {
+        current = projects.find(p => p.name === el.dataset.project) || null;
+        renderList();
+        currentEl.innerHTML = current
+          ? `将替换：<b>${esc(current.name)}</b> <code style="font-size:11px">${esc(current.folder || '')}</code>`
+          : '请先在左侧选择一个项目';
+      };
+    });
+  };
+
+  const renderGrid = () => {
+    if (!lib.items.length) {
+      gridEl.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-dim)">没有找到图标</div>';
+    } else {
+      gridEl.innerHTML = lib.items.map(it => `
+        <button type="button" data-icon-item="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"
+          style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 4px;border:1px solid var(--border);border-radius:10px;background:var(--bg);cursor:pointer">
+          <img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy" style="width:42px;height:42px;object-fit:contain">
+          <span style="font-size:10px;color:var(--text-dim);max-width:76px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.label)}</span>
+        </button>`).join('');
+      gridEl.querySelectorAll('[data-icon-item]').forEach(btn => {
+        btn.onclick = () => {
+          const [source, name] = btn.dataset.iconItem.split('|');
+          const label = lib.items.find(i => i.source === source && i.name === name)?.label || name;
+          applyIcon({ source, name }, label);
+        };
+      });
+    }
+    pageEl.textContent = `第 ${lib.page} / ${lib.pages} 页 · 共 ${lib.total} 个`;
+  };
+
+  const applyIcon = async (payload, label) => {
+    if (!current) { toast('请先在左侧选择一个项目', 'warn'); return; }
+    try {
+      const res = await api(`${COMPOSE_PATCH}/assign`, {
+        method: 'POST', body: { project: current.name, ...payload },
+      });
+      toast(res.message || `已替换为 ${label}`, 'ok');
+      await loadProjects();
+      renderList();
+    } catch (err) {
+      toast('替换失败：' + err.message, 'err');
+    }
+  };
+
+  const loadProjects = async () => {
+    const res = await api(`${COMPOSE_PATCH}/projects`);
+    projects = res.projects || [];
+    renderHint(res.injected);
+    if (current) current = projects.find(p => p.name === current.name) || null;
+  };
+
+  const loadLibrary = async (page = lib.page) => {
+    gridEl.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-dim)">加载图标库…</div>';
+    try {
+      const res = await api(`${DOCKER_PATCH}/library?q=${encodeURIComponent(lib.q)}&source=${lib.source}&page=${page}&limit=60`);
+      lib = { ...lib, page: res.page, pages: res.pages, total: res.total, items: res.items || [] };
+    } catch (err) {
+      lib = { ...lib, items: [], total: 0, pages: 1 };
+      toast('图标库加载失败：' + err.message, 'err');
+    }
+    renderGrid();
+  };
+
+  overlay.querySelector('#compose-prev').onclick = () => { if (lib.page > 1) loadLibrary(lib.page - 1); };
+  overlay.querySelector('#compose-next').onclick = () => { if (lib.page < lib.pages) loadLibrary(lib.page + 1); };
+  let timer = null;
+  overlay.querySelector('#compose-lib-search').oninput = (e) => {
+    clearTimeout(timer);
+    const value = e.target.value;
+    timer = setTimeout(() => { lib.q = value; loadLibrary(1); }, 300);
+  };
+  overlay.querySelector('#compose-lib-upload').onchange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.type !== 'image/png') { toast('只支持 PNG 图片', 'warn'); return; }
+    if (file.size > 5 * 1024 * 1024) { toast('图片不能超过 5 MB', 'warn'); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result).split(',')[1] || '';
+      applyIcon({ image_base64: raw, name: file.name }, file.name);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  await loadProjects();
+  renderList();
+  await loadLibrary(1);
 }
 
 /* ---------- 飞牛音乐歌手封面管理弹窗 ---------- */

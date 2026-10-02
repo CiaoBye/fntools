@@ -8,6 +8,7 @@
 """
 
 import os
+import json
 import shutil
 import sqlite3
 import sys
@@ -15,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "server"))
@@ -53,7 +55,7 @@ class TestMetadataDrift(unittest.TestCase):
                 CREATE TABLE audio_file (id INTEGER PRIMARY KEY, path TEXT, size INTEGER);
                 CREATE TABLE track (
                     id INTEGER PRIMARY KEY, guid TEXT, audio_file_id INTEGER, album_id INTEGER,
-                    title TEXT, is_cue INTEGER DEFAULT 0, updated_at TIMESTAMP
+                    title TEXT, year INTEGER, is_cue INTEGER DEFAULT 0, updated_at TIMESTAMP
                 );
                 CREATE TABLE track_artist (id INTEGER PRIMARY KEY AUTOINCREMENT,
                     track_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
@@ -107,6 +109,63 @@ class TestMetadataDrift(unittest.TestCase):
         self.assertEqual(fields_b, {"标题", "风格"})
         fields_c = {d["field"] for d in by_title["某曲"]["diffs"]}
         self.assertEqual(fields_c, {"艺术家"})
+
+    def test_能发现年份标签与曲库年份差异(self):
+        res = self._run({
+            "a.flac": {"title": "失语", "artist": "腰", "album": "明日小城",
+                       "genre": "摇滚", "year": "2021"},
+        }, full=True)
+        self.assertEqual(res["drifted"], 1)
+        self.assertEqual(res["items"][0]["title"], "失语")
+        self.assertEqual(res["items"][0]["diffs"], [
+            {"field": "年份", "db": "", "file": "2021"},
+        ])
+
+    def test_评论后文提及歌手旧专辑时不误判为当前发行年(self):
+        """当前专辑标签有 2006，评论后文虽提到 1978 年发行旧作，也不能覆盖它。"""
+        tags = {
+            "date": "2006-03-06",
+            "comment": (
+                "★ 2006年第三张个人专辑\n\n"
+                "David分别在1978年推出《David Gilmour》和1984年的《About Face》，"
+                "睽违22年后第三张专辑《On An Island》终告问世。"
+            ),
+        }
+        self.assertEqual(MusicArtistEnhancer._extract_audio_year(tags), "2006")
+
+    def test_FLAC_DATE时间标签可解析年份而评论版权不参与(self):
+        tags = {
+            "DATE": "2008-09-25",
+            "COMMENT": "2021年8月18日出版",
+            "COPYRIGHT": "© 2021 某唱片公司",
+        }
+        self.assertEqual(MusicArtistEnhancer._extract_audio_year(tags), "2008")
+        self.assertEqual(
+            MusicArtistEnhancer._extract_audio_year({"comment": "2021年出版", "copyright": "2021"}),
+            "",
+        )
+
+    def test_YEAR优先于ORIGINALYEAR且支持紧凑日期(self):
+        """再版专辑同时带 YEAR 与 ORIGINALYEAR 时，与飞牛入库口径一致取 YEAR。"""
+        self.assertEqual(MusicArtistEnhancer._extract_audio_year(
+            {"YEAR": "2015", "ORIGINALYEAR": "1987"}), "2015")
+        self.assertEqual(MusicArtistEnhancer._extract_audio_year(
+            {"DATE": "2015", "ORIGINALDATE": "1987"}), "1987")
+        self.assertEqual(MusicArtistEnhancer._extract_audio_year({"date": "20190301"}), "2019")
+        self.assertEqual(MusicArtistEnhancer._extract_audio_year({"date": "201903"}), "")
+
+    def test_缺失年份扫描只查空年份且支持入库水位(self):
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_year",
+                          side_effect=lambda path: "2008" if Path(path).name == "b.flac" else ""):
+            res = self.patch.scan_missing_years(after_id=1)
+        self.assertEqual(res["checked"], 2)
+        self.assertEqual(res["with_time_year"], 1)
+        self.assertEqual(res["items"], [{"guid": "tr-2", "title": "旧标题", "year": "2008"}])
+
+    def test_入库水位返回现存曲目最大ID(self):
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path):
+            self.assertEqual(self.patch.get_track_ingest_watermark(), {"max_track_id": 3})
 
     def test_艺术家顺序不同不算差异(self):
         """库里 group_concat 不保证顺序，顺序差异属展示细节，误报会淹没真实差异。"""
@@ -168,7 +227,8 @@ class TestMetadataRefresh(unittest.TestCase):
                 CREATE TABLE audio_file (id INTEGER PRIMARY KEY, path TEXT);
                 CREATE TABLE track (
                     id INTEGER PRIMARY KEY, guid TEXT, audio_file_id INTEGER,
-                    title TEXT, cover_guid TEXT, is_cue INTEGER DEFAULT 0, updated_at TIMESTAMP
+                    title TEXT, cover_guid TEXT, year INTEGER,
+                    is_cue INTEGER DEFAULT 0, updated_at TIMESTAMP
                 );
             """)
             conn.execute("INSERT INTO artist (guid, name) VALUES ('AG-摇滚人', '腰')")
@@ -215,6 +275,80 @@ class TestMetadataRefresh(unittest.TestCase):
         self.assertEqual(body["album"], "新专辑")
         self.assertEqual(body["artistGUIDs"], ["AG-摇滚人"])
         self.assertEqual(body["genreGUIDs"], ["GG-摇滚"])
+
+    def test_只按歌曲DATE时间标签读取年份并写回(self):
+        """DATE 是本歌曲的时间字段；评论和版权中的年份必须忽略。"""
+        payload = {
+            "format": {"tags": {
+                "title": "无嫫歌",
+                "artist": "腰",
+                "album": "新专辑",
+                "genre": "摇滚",
+                "date": "2008-09-25",
+                "copyright": "© 2021 北京摩登天空文化发展有限公司",
+                "comment": "2021年8月18日，专辑正式出版。",
+            }}
+        }
+        calls = []
+
+        def fake_api(path, token, body=None):
+            calls.append({"path": path, "body": body})
+            if body is None:
+                return True, {"track": {
+                    "guid": "TG-1", "coverId": "track_abc", "discNo": 1,
+                    "trackNo": 3, "year": None, "artists": [], "genres": [],
+                }}
+            return True, None
+
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch("patches.music_artist_enhancer.subprocess.run",
+                   return_value=SimpleNamespace(stdout=json.dumps(payload), returncode=0)), \
+             patch.object(MusicArtistEnhancer, "_music_api", side_effect=fake_api):
+            res = self.patch.refresh_metadata(["TG-1"], "tok")
+
+        post = next(c["body"] for c in calls if c["body"] is not None)
+        self.assertEqual(res["metadata_refreshed"], 1)
+        self.assertEqual(post["year"], 2008)
+
+    def test_缺失年份修复只补空年份并保留曲目其他字段(self):
+        calls = []
+
+        def fake_api(path, token, body=None):
+            calls.append({"path": path, "body": body})
+            if body is None:
+                return True, {"track": {
+                    "guid": "TG-1", "title": "旧标题", "album": "专辑",
+                    "coverId": "cover-id", "discNo": 2, "trackNo": 4,
+                    "year": None, "artists": [{"guid": "AG-摇滚人"}],
+                    "genres": [{"guid": "GG-摇滚"}],
+                }}
+            return True, None
+
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_year", return_value="2008"), \
+             patch.object(MusicArtistEnhancer, "_music_api", side_effect=fake_api):
+            result = self.patch.refresh_missing_years(["TG-1"], "tok")
+
+        post = next(c["body"] for c in calls if c["body"] is not None)
+        self.assertEqual(result["refreshed"], 1)
+        self.assertEqual(post["year"], 2008)
+        self.assertEqual(post["title"], "旧标题")
+        self.assertEqual(post["artistGUIDs"], ["AG-摇滚人"])
+        self.assertEqual(post["genreGUIDs"], ["GG-摇滚"])
+        self.assertEqual(post["coverId"], "cover-id")
+        self.assertEqual(post["discNo"], 2)
+        self.assertEqual(post["trackNo"], 4)
+
+    def test_已有年份不被缺失年份修复覆盖(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("UPDATE track SET year = 2021 WHERE guid = 'TG-1'")
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_year", return_value="2008"), \
+             patch.object(MusicArtistEnhancer, "_music_api") as music_api:
+            result = self.patch.refresh_missing_years(["TG-1"], "tok")
+        music_api.assert_not_called()
+        self.assertEqual(result["found"], 0)
+        self.assertEqual(result["refreshed"], 0)
 
     def test_库里没有的艺术家不清空原值(self):
         """文件里写了库里不存在的艺术家时，应保留原有艺术家并回报该名字。"""
@@ -266,6 +400,24 @@ class TestMetadataDriftRoute(unittest.TestCase):
             p.handle_request("GET", "/metadata-drift", {"full": "1", "limit": "5"})
         self.assertTrue(seen.get("full"), "full=1 未生效（参数被丢弃）")
         self.assertEqual(seen.get("limit"), 5)
+
+    def test_缺失年份路由把扫描水位传给只读扫描(self):
+        p = MusicArtistEnhancer()
+        seen = {}
+        with patch.object(MusicArtistEnhancer, "scan_missing_years",
+                          side_effect=lambda after_id=None: seen.update(after_id=after_id) or {"items": []}):
+            status, result = p.handle_request("GET", "/missing-years", {"after_id": "42"})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        self.assertEqual(seen["after_id"], 42)
+
+    def test_入库水位路由返回曲目ID上界(self):
+        p = MusicArtistEnhancer()
+        with patch.object(MusicArtistEnhancer, "get_track_ingest_watermark",
+                          return_value={"max_track_id": 17}):
+            status, result = p.handle_request("GET", "/ingest-watermark", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["data"]["max_track_id"], 17)
 
     def test_full_缺省时为增量模式(self):
         p = MusicArtistEnhancer()

@@ -1,8 +1,11 @@
+import atexit
+import shutil
 import os,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app/server'))
 os.environ['TRIM_PKGVAR']=tempfile.mkdtemp(prefix='fntools-cors-')
+atexit.register(shutil.rmtree, os.environ['TRIM_PKGVAR'], ignore_errors=True)
 from server import Handler,public_config
 from core import store
 class CorsTests(unittest.TestCase):

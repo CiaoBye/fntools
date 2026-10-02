@@ -16,6 +16,11 @@ from patches.emby_poster_sync import EmbyPosterSync
 TOKEN = "a" * 43
 
 
+def token_mode_config(key, default=None):
+    return {"require_admin_token": "true",
+            "media_base": "http://127.0.0.1:5666"}.get(key, default)
+
+
 def handler(*, origin="", authorization="", cookie="", path="/api/config"):
     h = server.Handler.__new__(server.Handler)
     h.headers = {"Host": "nas.test:18080", "Origin": origin,
@@ -37,6 +42,7 @@ class ApiAuthTests(unittest.TestCase):
 
     def test_personal_mode_has_no_login_but_rejects_foreign_browser_writes(self):
         with patch.object(server._store.CONFIG, "get", return_value=False), \
+             patch.object(server, "_trusted_host", return_value=True), \
              patch.object(server, "_admin_token", side_effect=AssertionError("不应读取令牌")):
             self.assertTrue(handler()._authorize_api("GET", "/api/config"))
             self.assertTrue(handler()._authorize_api("POST", "/api/config"))
@@ -45,6 +51,30 @@ class ApiAuthTests(unittest.TestCase):
             foreign = handler(origin="http://evil.test:18080")
             self.assertFalse(foreign._authorize_api("POST", "/api/config"))
             self.assertEqual(foreign.json.call_args.args[0], 403)
+
+    def test_personal_mode_rejects_untrusted_host_names(self):
+        """DNS 重绑定时 Origin 与 Host 同为攻击者域名，必须按主机名拒绝。"""
+        config = {"require_admin_token": False, "allowed_hosts": "files.example"}
+        with patch.object(server._store.CONFIG, "get",
+                          side_effect=lambda key, default=None: config.get(key, default)), \
+             patch.object(server.socket, "gethostname", return_value="AyuanFN"):
+            rebound = handler(origin="http://evil.example:18080")
+            rebound.headers["Host"] = "evil.example:18080"
+            self.assertFalse(rebound._authorize_api("POST", "/api/config"))
+            self.assertEqual(rebound.json.call_args.args[0], 403)
+            for host in ("192.168.31.100:18080", "[::1]:18080", "localhost:18080",
+                         "ayuanfn:18080", "AyuanFN.local:18080", "abc.fnos.net",
+                         "files.example:18080"):
+                h = handler()
+                h.headers["Host"] = host
+                self.assertTrue(h._authorize_api("GET", "/api/config"), host)
+
+    def test_public_config_masks_webhook_token(self):
+        with patch.object(server._store.CONFIG, "all",
+                          return_value={"webhook_token": "w" * 24}):
+            cfg = server.public_config()
+        self.assertNotEqual(cfg["webhook_token"], "w" * 24)
+        self.assertTrue(cfg["webhook_token_set"])
 
     def test_admin_api_requires_credential(self):
         h = handler()
@@ -94,14 +124,14 @@ class ApiAuthTests(unittest.TestCase):
 
         media = handler(origin="http://nas.test:5666", cookie=cookie,
                         path="/api/patch-custom/music-artist-enhancer/save-cover")
-        with patch.object(server._store.CONFIG, "get", return_value="http://127.0.0.1:5666"):
+        with patch.object(server._store.CONFIG, "get", side_effect=token_mode_config):
             self.assertTrue(media._authorize_api(
                 "POST", "/api/patch-custom/music-artist-enhancer/save-cover"))
             self.assertFalse(media._authorize_api("POST", "/api/config"))
 
         film = handler(origin="http://nas.test:8005", cookie=cookie,
                        path="/api/patch-custom/poster-search-all-langs/images")
-        with patch.object(server._store.CONFIG, "get", return_value="http://127.0.0.1:5666"), \
+        with patch.object(server._store.CONFIG, "get", side_effect=token_mode_config), \
              patch.object(server, "_film_browser_port", return_value=8005):
             self.assertTrue(film._authorize_api(
                 "POST", "/api/patch-custom/poster-search-all-langs/images"))
@@ -113,7 +143,7 @@ class ApiAuthTests(unittest.TestCase):
         cookie = server.SESSION_COOKIE + "=" + server._session_value(TOKEN)
         h = handler(origin="http://nas.test:9999", cookie=cookie,
                     path="/api/patch-custom/music-artist-enhancer/save-cover")
-        with patch.object(server._store.CONFIG, "get", return_value="http://127.0.0.1:5666"):
+        with patch.object(server._store.CONFIG, "get", side_effect=token_mode_config):
             self.assertFalse(h._authorize_api(
                 "POST", "/api/patch-custom/music-artist-enhancer/save-cover"))
 
@@ -145,6 +175,16 @@ class ApiAuthTests(unittest.TestCase):
             client.return_value.test.return_value = (True, "ok")
             h._api("POST", "/api/test/emby", {})
             client.assert_called_once_with("http://attacker.test:8096", "fresh-token")
+
+    def test_media_test_cannot_send_saved_token_to_other_base(self):
+        h = handler()
+        h.read_json = Mock(return_value={"media_base": "http://attacker.test:5666"})
+        with patch.object(server._store.CONFIG, "all", return_value={
+                "media_base": "http://127.0.0.1:5666", "media_token": "saved-secret"}), \
+                patch("clients.media.MediaClient") as client:
+            h._api("POST", "/api/test/media", {})
+            client.assert_not_called()
+        self.assertEqual(h.json.call_args.args[0], 400)
 
     def test_partial_backup_rollback_is_reported_incomplete(self):
         h = handler()

@@ -1,3 +1,4 @@
+import atexit
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/server"))
 os.environ["TRIM_PKGVAR"] = tempfile.mkdtemp(prefix="fntools-fanart-test-")
+atexit.register(shutil.rmtree, os.environ["TRIM_PKGVAR"], ignore_errors=True)
 
 from clients.fanart import FanartClient, FanartError
 from clients.media import ApiResponse

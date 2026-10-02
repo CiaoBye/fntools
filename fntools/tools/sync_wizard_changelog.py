@@ -6,7 +6,8 @@ wizard/upgrade），每次发版靠手工同步，漏掉其中一处就会出现
 「装完新版本，安装页面还在讲三个版本前的功能」——实际漏过。
 
 这里把 CHANGELOG.md 作为唯一事实来源，自动生成两个向导文件里的
-「更新说明」文本，并在 deploy 流程里自动执行。
+「更新说明」文本，把缺失的版本补进 manifest 的 changelog（应用中心展示），
+并校验 manifest 与服务端版本常量一致；在 deploy 流程里自动执行。
 
 用法：
     python3 tools/sync_wizard_changelog.py            # 写入（默认最近 3 个版本）
@@ -40,6 +41,11 @@ def _find_changelog() -> Path:
 
 CHANGELOG = _find_changelog()
 WIZARD_DIR = ROOT / "wizard"
+MANIFEST = ROOT / "manifest"
+ENV_PY = ROOT / "app" / "server" / "core" / "env.py"
+MANIFEST_CHANGELOG_RE = re.compile(r"^(changelog\s*=\s*`)(.*?)(`)\s*$", re.M | re.S)
+MANIFEST_ENTRY_RE = re.compile(r"v(\d+\.\d+\.\d+)<br>")
+MANIFEST_MAX_VERSIONS = 20
 
 #: 向导里承载「更新说明」的位置：文件 → (步骤标题, 条目下标)
 TARGETS = {
@@ -111,6 +117,56 @@ def build_help_text(versions: list[tuple[str, list[str]]]) -> str:
     return f"{body}<br><br>{tail}"
 
 
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in version.split("."))
+
+
+def manifest_entry(version: str, items: list[str]) -> str:
+    lines = [f"v{version}"]
+    lines += [f"• {strip_markdown(item).replace('`', '')}" for item in items
+              if strip_markdown(item)]
+    return "<br>".join(lines) + "<br><br>"
+
+
+def sync_manifest(check_only: bool, newest: str) -> list[str]:
+    """返回问题列表；写模式下把 CHANGELOG 中更新的版本补进 manifest changelog。"""
+    problems: list[str] = []
+    if not MANIFEST.is_file():
+        return ["manifest：文件不存在"]
+    text = MANIFEST.read_text(encoding="utf-8")
+    version = re.search(r"^version\s*=\s*(\S+)", text, re.M)
+    if not version or version.group(1) != newest:
+        problems.append(f"manifest：version={version.group(1) if version else '?'}，"
+                        f"应为 CHANGELOG 最新版本 {newest}")
+    if ENV_PY.is_file():
+        app_version = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', ENV_PY.read_text(encoding="utf-8"), re.M)
+        if not app_version or app_version.group(1) != newest:
+            problems.append(f"core/env.py：APP_VERSION={app_version.group(1) if app_version else '?'}，"
+                            f"应为 {newest}（不一致会让自愈线程反复重启）")
+
+    match = MANIFEST_CHANGELOG_RE.search(text)
+    if not match:
+        return problems + ["manifest：找不到 changelog 字段"]
+    body = match.group(2)
+    present = MANIFEST_ENTRY_RE.findall(body)
+    top = present[0] if present else "0.0.0"
+    missing = [(v, items) for v, items in parse_changelog(50)
+               if _version_key(v) > _version_key(top)]
+    if not missing:
+        return problems
+    if check_only:
+        return problems + [f"manifest：changelog 缺少 {', '.join('v' + v for v, _ in missing)}"]
+
+    body = "".join(manifest_entry(v, items) for v, items in missing) + body
+    starts = [m.start() for m in MANIFEST_ENTRY_RE.finditer(body)]
+    if len(starts) > MANIFEST_MAX_VERSIONS:
+        body = body[:starts[MANIFEST_MAX_VERSIONS]]
+    text = text[:match.start(2)] + body + text[match.end(2):]
+    MANIFEST.write_text(text, encoding="utf-8")
+    print(f"✓ 已补充 manifest changelog：{', '.join('v' + v for v, _ in missing)}")
+    return problems
+
+
 def sync(check_only: bool, limit: int) -> int:
     versions = parse_changelog(limit)
     if not versions:
@@ -145,6 +201,8 @@ def sync(check_only: bool, limit: int) -> int:
             json.dumps(data, ensure_ascii=False, indent=4) + "\n", encoding="utf-8"
         )
         changed.append(name)
+
+    problems += sync_manifest(check_only, newest)
 
     if check_only:
         if problems:

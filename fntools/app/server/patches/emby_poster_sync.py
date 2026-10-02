@@ -43,6 +43,7 @@ from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
 class EmbyPosterSync(Patch):
     _webhook_lock = threading.RLock()
     meta = PatchMeta(
+        group="media",
         id="emby-poster-sync",
         name="Emby 海报同步到飞牛影视",
         desc="监听 Emby 的海报/背景图变更，自动写回飞牛影视，解决"

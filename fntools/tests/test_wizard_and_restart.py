@@ -132,5 +132,21 @@ class UpgradeRestartTests(unittest.TestCase):
                       "安装回调未重启服务：覆盖安装时会继续跑旧代码")
 
 
+class VersionConsistencyTests(unittest.TestCase):
+    """服务常量与安装清单必须同步，避免升级后自愈线程无限重启。"""
+
+    def test_running_version_matches_manifest(self):
+        env_source = (ROOT / "app" / "server" / "core" / "env.py").read_text(
+            encoding="utf-8"
+        )
+        manifest = (ROOT / "manifest").read_text(encoding="utf-8")
+        code_match = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)', env_source, re.M)
+        manifest_match = re.search(r"^version\s*=\s*([^\s]+)", manifest, re.M)
+        self.assertIsNotNone(code_match, "未找到服务 APP_VERSION 常量")
+        self.assertIsNotNone(manifest_match, "未找到 manifest version")
+        self.assertEqual(code_match.group(1), manifest_match.group(1),
+                         "服务版本与安装清单不一致会触发重复自愈重启")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

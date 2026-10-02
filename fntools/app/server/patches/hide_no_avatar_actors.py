@@ -60,6 +60,7 @@ def prepare_hide_actors_transform(text: str, *, filter_crew: bool = False) -> tu
 
 class HideNoAvatarActors(Patch):
     meta = PatchMeta(
+        group="media",
         id="hide-no-avatar-actors",
         name="隐藏无头像演员",
         desc="详情页演职人员列表默认仅隐藏无头像演员（保留无头像导演/编剧等主创）；可选「同时隐藏无头像幕后人员」。",
@@ -181,6 +182,13 @@ class HideNoAvatarActors(Patch):
                     ctx.write(files[0], data)
                 return ApplyResult(ok=True, message="已清除详情页演职人员过滤逻辑，恢复原版显示")
         return ApplyResult(ok=True, message="无需额外恢复")
+
+    def residue_free(self, ctx: PatchContext) -> bool | None:
+        files = self._candidates(ctx)
+        if len(files) != 1:
+            return None
+        text = self._read_text(files[0])
+        return MARKER not in text and "hide-no-avatar-actors" not in text
 
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
         if path == "/test-filter" and method == "POST":

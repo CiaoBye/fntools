@@ -44,6 +44,10 @@ else
     fi
 fi
 
+# 构建目录只在本次部署内有效：无论成功失败都清理，避免在 NAS 的 /tmp 堆积。
+cleanup_remote() { ssh "${HOST}" "rm -rf -- '${REMOTE_DIR}'" >/dev/null 2>&1 || true; }
+trap cleanup_remote EXIT
+
 GRN=$'\033[32m'; RED=$'\033[31m'; CYN=$'\033[36m'; BLD=$'\033[1m'; YLW=$'\033[33m'; RST=$'\033[0m'
 step() { echo; echo "${CYN}── $1 ──${RST}"; }
 ok()   { echo "  ${GRN}✓${RST} $1"; }
@@ -122,10 +126,18 @@ run_test "跨源与脱敏" "python3 tests/test_poster_cors.py"
 run_test "无头像演员" "python3 tests/test_hide_no_avatar_actors.py"
 run_test "音乐封面增强" "python3 tests/test_music_artist_enhancer.py"
 run_test "元数据差异"   "python3 tests/test_music_metadata_drift.py"
+run_test "歌词安全刷新" "python3 tests/test_music_lyrics_refresh.py"
+run_test "歌词刷新集成" "python3 tests/test_music_lyrics_integration.py"
+run_test "自动刷新元数据" "python3 tests/test_music_auto_refresh.py"
+run_test "自动刷新认证与日志" "python3 tests/test_music_auto_refresh_auth.py"
+run_test "音乐功能拆分" "python3 tests/test_music_features.py"
 run_test "UI与静默认证" "python3 tests/test_ui_and_silent_auth.py"
 run_test "启动兜底与缓存" "python3 tests/test_ui_boot_and_cache.py"
 run_test "探测超时" "python3 tests/test_emby_probe_timeout.py"
 run_test "向导与重启" "python3 tests/test_wizard_and_restart.py"
+run_test "Docker 图标" "python3 tests/test_docker_icons.py"
+run_test "应用图标" "python3 tests/test_app_icons.py"
+run_test "Compose 图标" "python3 tests/test_compose_icons.py"
 
 # ---- 4. 打包 ---------------------------------------------------------------
 step "打包 .fpk"

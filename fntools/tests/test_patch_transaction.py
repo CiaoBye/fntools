@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise enable transactions against real temporary files and backup records."""
 import copy
+import os
 import sys
 import tempfile
 import unittest
@@ -167,6 +168,142 @@ class EnableTransactionTests(unittest.TestCase):
         self.assertEqual(self.target.read_text(), "original")
         self.assertEqual(self.state, before)
         self.assertFalse(env.BACKUP_DIR.exists())
+
+    def test_rewrite_on_same_resource_folds_into_original_record(self):
+        """重写注入保留首个恢复点，且不留下孤儿记录；卸载式全部回滚可干净还原。"""
+        first = lifecycle.enable(self.worker)
+        self.worker.content = "patched v2"
+        second = lifecycle.enable(self.worker)
+        self.assertEqual(second.backup_id, first.backup_id)
+        self.assertEqual(len(list(env.BACKUP_DIR.glob("*.json"))), 1)
+        results = backup.rollback_all()
+        self.assertEqual([r["skipped"] for r in results], [[]])
+        self.assertEqual(self.target.read_text(), "original")
+
+    def test_upgrade_retires_superseded_record_and_never_recreates_old_file(self):
+        first = lifecycle.enable(self.worker)
+        # 应用升级：带哈希的旧资源被删除，换成新文件名
+        self.target.unlink()
+        self.target = self.root / "bundle-new.js"
+        self.target.write_text("new official bundle")
+        self.worker.target = self.target
+        second = lifecycle.enable(self.worker)
+        old = backup.find_record(first.backup_id)
+        self.assertTrue(old.reverted)
+        self.assertEqual(old.meta.get("superseded_by"), second.backup_id)
+        results = backup.rollback_all()
+        self.assertEqual([r["backup_id"] for r in results], [second.backup_id])
+        self.assertFalse((self.root / "bundle.js").exists())
+        self.assertEqual(self.target.read_text(), "new official bundle")
+
+    def test_retire_keeps_non_enable_records(self):
+        first = lifecycle.enable(self.worker)
+        cover = self.root / "artist.jpg"
+        cover.write_bytes(b"old")
+        mgr = backup.BackupManager("transaction-test", reason="在线更换歌手封面：A")
+        mgr.track(cover)
+        cover.write_bytes(b"new")
+        mgr.commit()
+        backup.retire_superseded("transaction-test", first.backup_id)
+        self.assertFalse(backup.find_record(mgr.record.backup_id).reverted)
+
+    def test_gzip_recompressed_original_content_counts_as_clean(self):
+        import gzip
+        self.target.write_bytes(gzip.compress(b"original", mtime=1))
+        self.worker.content = "patched"
+        self.worker.apply = lambda ctx: (ctx.write(self.target, gzip.compress(b"patched", mtime=0)),
+                                         lifecycle.ApplyResult(ok=True))[1]
+        applied = lifecycle.enable(self.worker)
+        # 补丁自身 revert 以另一种压缩参数写回了原文内容
+        self.target.write_bytes(gzip.compress(b"original", mtime=0))
+        rec = backup.find_record(applied.backup_id)
+        mgr = backup.BackupManager.__new__(backup.BackupManager)
+        mgr.record, mgr._counter = rec, 0
+        self.assertEqual(mgr.rollback()["skipped"], [])
+        self.assertEqual(self.target.read_bytes(), gzip.compress(b"original", mtime=1))
+
+    def test_deleting_records_collects_unreferenced_blobs(self):
+        applied = lifecycle.enable(self.worker)
+        self.assertTrue(lifecycle.disable(self.worker).ok)
+        blobs = list((env.BACKUP_DIR / "blobs").glob("*/*"))
+        self.assertTrue(blobs)
+        for blob in blobs:
+            os.utime(blob, (0, 0))
+        self.assertTrue(backup.delete_record(applied.backup_id))
+        self.assertEqual(list((env.BACKUP_DIR / "blobs").glob("*/*")), [])
+
+
+class MarkerPatch(lifecycle.Patch):
+    """在同一文件末尾追加/精确移除一行标记，模拟两个注入同一资源的补丁。"""
+
+    def __init__(self, patch_id, target):
+        self.meta = lifecycle.PatchMeta(id=patch_id, name=patch_id, mode="inject")
+        self.target = target
+        self.marker = f"// {patch_id}"
+
+    def apply(self, ctx):
+        text = self.target.read_text()
+        if self.marker not in text and not ctx.dry_run:
+            ctx.write(self.target, text + "\n" + self.marker)
+        return lifecycle.ApplyResult(ok=True)
+
+    def revert(self, ctx):
+        text = self.target.read_text()
+        if self.marker in text and not ctx.dry_run:
+            ctx.write(self.target, text.replace("\n" + self.marker, ""))
+        return lifecycle.ApplyResult(ok=True)
+
+    def residue_free(self, ctx):
+        return self.marker not in self.target.read_text()
+
+
+class SharedFileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fntools-shared-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.target = self.root / "bundle.js"
+        self.target.write_text("original")
+        self.states = {}
+        for obj, name, kwargs in [
+            (env, "BACKUP_DIR", {"new": self.root / "backups"}),
+            (env, "ensure_dirs", {"return_value": None}),
+            (lifecycle, "_log", {}),
+            (backup, "_log", {}),
+            (lifecycle._store.CONFIG, "all", {"return_value": {}}),
+            (lifecycle._store, "patch_state",
+             {"side_effect": lambda pid: copy.deepcopy(self.states.get(pid, {}))}),
+            (lifecycle._store, "set_patch_state",
+             {"side_effect": lambda pid, **v: self.states.setdefault(pid, {}).update(v)}),
+        ]:
+            active = patch.object(obj, name, **kwargs)
+            active.start()
+            self.addCleanup(active.stop)
+        self.first = MarkerPatch("first", self.target)
+        self.second = MarkerPatch("second", self.target)
+        self.assertTrue(lifecycle.enable(self.first).ok)
+        self.assertTrue(lifecycle.enable(self.second).ok)
+
+    def test_disabling_earlier_patch_keeps_later_injection(self):
+        result = lifecycle.disable(self.first)
+        self.assertTrue(result.ok, result.message)
+        self.assertFalse(self.states["first"]["rollback_pending"])
+        self.assertEqual(self.target.read_text(), "original\n// second")
+        self.assertTrue(lifecycle.disable(self.second).ok)
+        self.assertEqual(self.target.read_text(), "original")
+
+    def test_disabling_later_patch_restores_exact_bytes(self):
+        self.assertTrue(lifecycle.disable(self.second).ok)
+        self.assertEqual(self.target.read_text(), "original\n// first")
+        self.assertTrue(lifecycle.disable(self.first).ok)
+        self.assertEqual(self.target.read_text(), "original")
+
+    def test_foreign_change_without_precise_revert_still_reports_drift(self):
+        self.target.write_text("original\n// first\n// second\n// upgrade")
+        self.second.residue_free = lambda ctx: None
+        result = lifecycle.disable(self.second)
+        self.assertFalse(result.ok)
+        self.assertTrue(self.states["second"]["rollback_pending"])
 
 
 if __name__ == "__main__":

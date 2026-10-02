@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import threading
@@ -44,10 +46,11 @@ CONFIG_WHITELIST = {
     "image_types", "sync_mode", "max_width", "poll_interval",
     "webhook_token", "sync_enabled", "first_run_mode", "tmdb_token", "tmdb_proxy_url", "poster_proxy_url", "assets_dir",
     "filter_crew", "fanart_token", "fanart_proxy_url",
-    "save_local_artist_jpg", "inject_web_button",
+    "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year",
+    "icon_cache_dir", "icon_local_dir",
 }
 
-SECRET_KEYS = {"emby_token", "media_token", "tmdb_token", "fanart_token"}
+SECRET_KEYS = {"emby_token", "media_token", "tmdb_token", "fanart_token", "webhook_token"}
 ADMIN_TOKEN_FILE = env.DATA_ROOT / "admin_token"
 SESSION_COOKIE = "fntools_session"
 _ADMIN_TOKEN_LOCK = threading.Lock()
@@ -95,6 +98,41 @@ def _valid_session(token: str, value: str) -> bool:
     if not 0 <= time.time() - issued_at <= 86400:
         return False
     return hmac.compare_digest(value, _session_value(token, issued_at))
+
+
+#: fnOS 远程访问（FN Connect）使用的域名后缀；这些域名的解析不受第三方网页控制。
+TRUSTED_HOST_SUFFIXES = (".fnos.net", ".fnnas.net")
+
+
+def _trusted_host(host_header: str) -> bool:
+    """免令牌模式下只接受可信主机名，防止 DNS 重绑定把外部网页变成「同源」。
+
+    IP 字面量、localhost、本机主机名与 FN Connect 域名直接放行；
+    自定义域名（如反向代理）可用 `fntools config --set allowed_hosts=a.example,b.example`。
+    """
+    if not host_header:
+        return True
+    try:
+        host = urllib.parse.urlsplit("//" + host_header).hostname or ""
+    except ValueError:
+        return False
+    host = host.rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith(TRUSTED_HOST_SUFFIXES):
+        return True
+    local = socket.gethostname().lower()
+    names = {local, local.split(".")[0], f"{local.split('.')[0]}.local"}
+    extra = _store.CONFIG.get("allowed_hosts") or ""
+    if isinstance(extra, str):
+        extra = extra.split(",")
+    elif not isinstance(extra, (list, tuple)):
+        extra = []
+    names.update(str(x).strip().rstrip(".").lower() for x in extra if str(x).strip())
+    return host in names
 
 
 def _mask(value: str) -> str:
@@ -178,7 +216,8 @@ class Handler(BaseHTTPRequestHandler):
     }
     POSTER_IMAGES_PATHS = CORS_ALLOWED_PATHS
     PUBLIC_API_PATHS = {"/api/health", "/api/auth/status", "/api/auth/session",
-                        "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview"}
+                        "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview",
+                        "/api/docker-icon"}
 
     @classmethod
     def _is_cors_allowed(cls, path: str) -> bool:
@@ -248,6 +287,10 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/patch-custom/music-artist-enhancer/fnmusic_enhancer.js"}:
             return True
         token_required = _admin_auth_required()
+        if not token_required and not _trusted_host(self.headers.get("Host", "")):
+            self.json(403, {"error": "不受信任的访问主机名；如使用自定义域名，请在 NAS 终端执行 "
+                                     "fntools config --set allowed_hosts=<域名>"})
+            return False
         kind = self._auth_kind() if token_required else "local"
         if not kind:
             self.json(401, {"error": "需要管理员授权"})
@@ -440,6 +483,25 @@ class Handler(BaseHTTPRequestHandler):
                 "image/webp" if content.startswith(b"RIFF") else "image/jpeg")
             return self._send(200, content, ctype, extra={"Cache-Control": "private, max-age=3600"})
 
+        # 图标缩略图：
+        #   source=hd/dash -> 图标库（由本机按需下载并长期缓存，浏览器不必直连 GitHub）
+        #   source=app     -> 飞牛系统应用当前图标（会随替换变化，不缓存）
+        if path == "/api/docker-icon" and method == "GET":
+            source = str(query.get("source") or "hd")
+            name = str(query.get("name") or "")
+            content = None
+            for pid in ("docker-icon-manager", "fnos-app-icons", "compose-icons"):
+                p = _patch.get(pid)
+                if p is None or not hasattr(p, "icon_bytes"):
+                    continue
+                content = p.icon_bytes(source, name)
+                if content:
+                    break
+            if not content:
+                return self.json(404, {"error": "图标不存在或下载失败"})
+            cache = "no-cache" if source == "app" else "private, max-age=86400"
+            return self._send(200, content, "image/png", extra={"Cache-Control": cache})
+
         # GET /api/health
         if path == "/api/health" and method == "GET":
             need_restart, disk_version = env.version_drift()
@@ -572,7 +634,8 @@ class Handler(BaseHTTPRequestHandler):
                     # 掩码值不覆盖真实密钥
                     if k in SECRET_KEYS and isinstance(v, str) and "*" in v:
                         continue
-                    if k in ("filter_crew", "save_local_artist_jpg", "inject_web_button"):
+                    if k in ("filter_crew", "save_local_artist_jpg", "inject_web_button",
+                             "music_auto_fill_year"):
                         v = v in (True, "true", "True", "1", 1)
                     updates[k] = v
                 if updates:
@@ -619,24 +682,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/rollback-all" and method == "POST":
             body = self.read_json()
-            force = bool(body.get("force"))
-            disable_results = []
-            for p in _patch.all_patches():
-                try:
-                    sp = _store.patch_state(p.meta.id)
-                    st = _patch.status_of(p)
-                    if sp.get("enabled") or st.enabled:
-                        outcome = _patch.disable(p, force=force)
-                        disable_results.append({"id": p.meta.id, **outcome.to_dict()})
-                except Exception as exc:
-                    _log.error(f"全部还原停用补丁 {p.meta.id} 失败：{exc}")
-                    disable_results.append({"id": p.meta.id, "ok": False,
-                                            "message": str(exc)})
-            res = _backup.rollback_all(force=force)
-            complete = all(r.get("ok") for r in disable_results) and all(
-                not (r.get("skipped") or r.get("errors")) for r in res)
-            return self.json(200, {"ok": complete, "disabled": disable_results,
-                                   "results": res})
+            return self.json(200, _patch.rollback_everything(force=bool(body.get("force"))))
 
         # 日志
         if path == "/api/logs":
@@ -710,10 +756,15 @@ class Handler(BaseHTTPRequestHandler):
             from clients.fn_cloud import FnCloudClient
             body = self.read_json()
             cfg = _store.CONFIG.all()
-            base = body.get("media_base") or cfg.get("media_base") or "http://127.0.0.1:5666"
-            token = body.get("media_token") or cfg.get("media_token", "")
-            if token and "*" in token:
-                token = cfg.get("media_token", "")
+            configured_base = str(cfg.get("media_base") or "http://127.0.0.1:5666").rstrip("/")
+            base = str(body.get("media_base") or configured_base).rstrip("/")
+            supplied = str(body.get("media_token") or "")
+            use_saved = not supplied or "*" in supplied
+            if use_saved and base != configured_base:
+                # 已保存的凭据只发往已保存的地址，避免被转发到任意主机。
+                return self.json(400, {"ok": False,
+                                       "message": "测试其他影视地址时必须提供新的凭据"})
+            token = str(cfg.get("media_token") or "") if use_saved else supplied
             if not token:
                 detected = discover_local_token(base)
                 if detected:

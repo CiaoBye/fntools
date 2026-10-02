@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.3.41"
+APP_VERSION = "0.5.1"
 SERVER_PORT_DEFAULT = 18080
 
 
@@ -162,9 +162,19 @@ CODE_WATCH_FILES = (
     "core/env.py",
     "core/patch.py",
     "patches/music_artist_enhancer.py",
+    "patches/music_lyrics_refresh.py",
+    "patches/music_features.py",
+    "patches/music_auto_refresh.py",
     "patches/poster_search_all_langs.py",
     "patches/emby_poster_sync.py",
     "patches/hide_no_avatar_actors.py",
+    "patches/docker_icon_manager.py",
+    "patches/fnos_app_icons.py",
+    "patches/compose_icons.py",
+    "clients/docker_api.py",
+    "clients/icon_library.py",
+    "clients/secure_download.py",
+    "clients/http_ipv4.py",
 )
 
 

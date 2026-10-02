@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         飞牛音乐 Web 端歌手封面增强与管理中心
 // @namespace    https://github.com/CiaoBye/fntools
-// @version      1.3.6
+// @version      1.5.0
 // @description  直接在飞牛音乐 Web 页面查看与管理歌手封面，支持专辑艺术家净化、多源搜图、本地同步与全端秒级点亮
 // @author       CiaoBye
 // ==/UserScript==
@@ -12,7 +12,7 @@
     if (window.__fnMusicEnhancerInjected) return;
     window.__fnMusicEnhancerInjected = true;
 
-    console.log('[FnTools] 飞牛音乐歌手封面增强与管理中心脚本已激活 (v1.3.6)');
+    console.log('[FnTools] 飞牛音乐增强脚本已激活 (v1.5.0)');
 
     const FNTOOLS_PORT = 18080;
     const API_BASE = `${location.protocol}//${location.hostname}:${FNTOOLS_PORT}/api/patch-custom/music-artist-enhancer`;
@@ -38,29 +38,6 @@
 
     // 样式注入
     const STYLES = `
-        /* 官方 Semi-UI 规格图标按钮（用于歌手列表页头部对齐） */
-        .fn-artist-manage-icon-btn {
-            width: 24px !important;
-            height: 24px !important;
-            min-width: 24px !important;
-            padding: 0 !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            border-radius: 4px !important;
-            border: none !important;
-            background: transparent !important;
-            color: var(--semi-color-text-2, rgba(255, 255, 255, 0.65)) !important;
-            cursor: pointer !important;
-            transition: all 0.15s ease !important;
-            margin-left: 6px !important;
-            vertical-align: middle !important;
-        }
-        .fn-artist-manage-icon-btn:hover {
-            background: rgba(255, 255, 255, 0.1) !important;
-            color: #ffffff !important;
-        }
-
         /* 详情页圆形 icon-only 按钮（对齐官方 排序/筛选 图标样式） */
         /* ---------- 应用内确认弹窗：深色磨砂玻璃，打开时背景降噪 ---------- */
         #fn-enh-confirm {
@@ -909,13 +886,6 @@
             <div class="fn-mm-container">
                 <div class="fn-mm-header">
                     <div class="fn-mm-title-box">
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:#818cf8;">
-                            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10c.83 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9z"/>
-                            <circle cx="6.5" cy="11.5" r="1.5" fill="currentColor"/>
-                            <circle cx="9.5" cy="7.5" r="1.5" fill="currentColor"/>
-                            <circle cx="14.5" cy="7.5" r="1.5" fill="currentColor"/>
-                            <circle cx="17.5" cy="11.5" r="1.5" fill="currentColor"/>
-                        </svg>
                         <h3>歌手封面与分类管理</h3>
                         <span id="fn-mm-status-tag" class="fn-badge fn-badge-album" style="font-size:11px;padding:3px 8px;">加载中...</span>
                     </div>
@@ -924,9 +894,9 @@
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                             <span>一键导入本地封面</span>
                         </button>
-                        <button id="fn-mm-force-refresh-btn" class="fn-mm-action-chip" title="用其他软件改过歌手图片或歌词后，用这个忽略时间戳全量重导一次">
+                        <button id="fn-mm-force-refresh-btn" class="fn-mm-action-chip" title="用其他软件改过歌手图片后，忽略时间戳全量重新导入 artist.jpg">
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
-                            <span>强制刷新</span>
+                            <span>强制刷新封面</span>
                         </button>
                         <button id="fn-mm-align-btn" class="fn-mm-action-chip danger" title="将合唱曲目对齐为专辑艺术家，移除无专辑游离歌手，使歌手列表与专辑保持整洁">
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"></path></svg>
@@ -1538,78 +1508,29 @@
     // =========================================================================
     // 飞牛音乐 Web 原生入口挂载（精准对齐官方 UI 规范）
     // =========================================================================
+    // 工具箱里各音乐功能的开关（实时读取；读取失败时按开启处理，保持原有行为）
+    const WEB_FEATURES = { cover_button: true, auto_fill_year: true };
+    async function refreshWebFeatures() {
+        try {
+            const resp = await fetch(`${API_BASE}/settings`, { credentials: 'include' });
+            const data = await responseJson(resp);
+            if (resp.ok && data.ok && data.data) {
+                WEB_FEATURES.cover_button = data.data.cover_button !== false;
+                WEB_FEATURES.auto_fill_year = data.data.auto_fill_year !== false;
+            }
+        } catch (_) { /* 保持上次的值 */ }
+    }
+
     function mountWebButtons() {
         // 彻底移除历史上错误注入在主左侧导航栏中的按钮
         const badNavBtn = document.getElementById('fn-mm-artists-nav-btn');
         if (badNavBtn) badNavBtn.remove();
 
-        const isArtistsRoute = location.pathname.includes('/artists') || location.hash.includes('/artists');
+        // 清除旧版本遗留的调色盘管理按钮；管理面板仍由详情页的相机按钮打开。
+        const staleManageBtn = document.getElementById('fn-mm-artists-icon-btn');
+        if (staleManageBtn) staleManageBtn.remove();
 
-        // 1. 歌手列表页头部对齐：精准定位「歌手 · XX」右侧排序按钮旁边
-        if (isArtistsRoute) {
-            let targetHeaderContainer = null;
-            let sortButton = null;
-
-            // 策略 A：查找 title 包含 "排序" 且不在主侧边栏的按钮
-            const buttons = document.querySelectorAll('button');
-            for (const btn of buttons) {
-                if (btn.closest('aside') || btn.closest('nav') || btn.closest('.semi-navigation')) continue;
-                const t = btn.getAttribute('title') || btn.getAttribute('aria-label') || '';
-                if (t.includes('排序')) {
-                    sortButton = btn;
-                    targetHeaderContainer = btn.parentElement;
-                    break;
-                }
-            }
-
-            // 策略 B：查找包含 "歌手 · " 文本的元素
-            if (!targetHeaderContainer) {
-                const spans = document.querySelectorAll('div, span, p');
-                for (const el of spans) {
-                    if (el.children.length > 0) continue;
-                    if (el.closest('aside') || el.closest('nav') || el.closest('.semi-navigation')) continue;
-                    const txt = (el.textContent || '').trim();
-                    if (/^歌手\s*[·•\s]\s*\d+/.test(txt)) {
-                        targetHeaderContainer = el.parentElement;
-                        break;
-                    }
-                }
-            }
-
-            if (targetHeaderContainer && !targetHeaderContainer.querySelector('#fn-mm-artists-icon-btn')) {
-                injectStyles();
-                const iconBtn = document.createElement('button');
-                iconBtn.id = 'fn-mm-artists-icon-btn';
-                iconBtn.className = 'fn-artist-manage-icon-btn';
-                iconBtn.setAttribute('title', '歌手管理');
-                iconBtn.setAttribute('aria-label', '歌手管理');
-                iconBtn.innerHTML = `
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10c.83 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9z"/>
-                        <circle cx="6.5" cy="11.5" r="1.5" fill="currentColor"/>
-                        <circle cx="9.5" cy="7.5" r="1.5" fill="currentColor"/>
-                        <circle cx="14.5" cy="7.5" r="1.5" fill="currentColor"/>
-                        <circle cx="17.5" cy="11.5" r="1.5" fill="currentColor"/>
-                    </svg>
-                `;
-                iconBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    openManageModal();
-                };
-
-                if (sortButton && sortButton.parentElement === targetHeaderContainer) {
-                    targetHeaderContainer.insertBefore(iconBtn, sortButton.nextSibling);
-                } else {
-                    targetHeaderContainer.appendChild(iconBtn);
-                }
-            }
-        }
-
-        // 2. 单歌手详情页挂载 icon-only 换封面按钮（仅在歌手详情页路由生效）
-        // 歌手详情页判定：以「结构特征」为主、路由为辅。
-        // 此前只认 /artists + artistId 查询参数，在路由格式不同的环境（虚拟机 /
-        // 官方前端改版）会完全判定失败 —— 按钮直接消失。现在只要页面确实是
-        // 歌手详情页（出现「N 首歌 · M 张专辑」或「播放全部」）就注入。
+        // 单歌手详情页以结构特征为主、路由为辅识别，兼容不同的官方页面路由。
         const onArtistsPath = (
             location.pathname === '/artists' || location.pathname.endsWith('/artists') ||
             location.pathname.includes('/artist')
@@ -1618,9 +1539,11 @@
             .some(el => /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
         const hasPlayAll = Array.from(document.querySelectorAll('button, div, span'))
             .some(el => (el.textContent || '').trim() === '播放全部');
-        const isArtistDetail = (onArtistsPath && (new URLSearchParams(location.search).has('artistId') ||
-            detailStats || hasPlayAll)) || (detailStats && hasPlayAll);
+        // 「歌手封面」关闭或关掉了网页按钮时不挂载（脚本仍可能因「曲目信息同步」而加载）
+        const isArtistDetail = WEB_FEATURES.cover_button && ((onArtistsPath && (new URLSearchParams(location.search).has('artistId') ||
+            detailStats || hasPlayAll)) || (detailStats && hasPlayAll));
 
+        // 单歌手详情页的换封面按钮只在详情路由生效。
         /* 逐帧落点守护 —— 解决「点击切 tab 时按钮会短暂出现在播放全部上方」。
 
            为什么单靠 MutationObserver 不够：它只能看到「节点被移除」这一类变化，
@@ -1632,6 +1555,50 @@
            错位最多存在一帧（<16ms），视觉上不可见。
            只做「父节点比较 + 必要时 appendChild」，不重算按钮行，开销可忽略；
            离开详情页立即停表，不做无谓轮询。 */
+        /* 行内对齐闸门 —— 「先出现在上面、再滑下来」的另一条成因（取自官方 bundle）：
+           歌手头部外层行 div.mt-super-loose.flex.w-full.flex-wrap 里，歌曲 tab 的工具栏
+           是一个 w-full 的动画容器。切换歌手的渲染中间态里按钮可能先落进外层行，
+           随后 React 把新的工具栏**追加在按钮之后** —— 按钮独占一行排在「播放全部」上方。
+           按钮始终没离开缓存的行、行也没移动，上面两道守护都不会触发，
+           只能等全局观察器 250ms 后重新解析才归位，肉眼正好看到「在上面一下再下来」。
+           判据：按钮不得高于同一行里的官方图标按钮（允许窄屏换行落到下方）。
+           不满足就保持隐形，并在下一帧重新解析按钮行，不等防抖。 */
+        const officialAnchor = (btn, row) => {
+            const cached = mountWebButtons._anchor;
+            if (cached && cached.isConnected && cached !== btn && row.contains(cached)) {
+                const r = cached.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) return cached;
+            }
+            mountWebButtons._anchor = null;
+            for (const el of row.querySelectorAll('button, span')) {
+                if (el === btn || btn.contains(el) || el.closest('#fn-enh-action-btn')) continue;
+                if ((el.textContent || '').trim() || !el.querySelector('svg')) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width >= 32 && r.width <= 56 && Math.abs(r.width - r.height) <= 8) {
+                    mountWebButtons._anchor = el;
+                    return el;
+                }
+            }
+            return null;
+        };
+        const notAboveOfficial = (btn, row) => {
+            const anchor = officialAnchor(btn, row);
+            if (!anchor) return true;               // 行里没有官方图标可比（极端布局）：不拦
+            const a = anchor.getBoundingClientRect();
+            const b = btn.getBoundingClientRect();
+            return (b.top + b.bottom) / 2 >= (a.top + a.bottom) / 2 - 6;
+        };
+        const scheduleRemount = () => {
+            const now = performance.now();
+            if (mountWebButtons._remountPending || now - (mountWebButtons._remountAt || 0) < 60) return;
+            mountWebButtons._remountPending = true;
+            requestAnimationFrame(() => {
+                mountWebButtons._remountPending = false;
+                mountWebButtons._remountAt = performance.now();
+                mountWebButtons();
+            });
+        };
+
         const ensureFrameGuard = () => {
             if (mountWebButtons._frameGuard) return;
             const tick = () => {
@@ -1639,13 +1606,27 @@
                 const target = mountWebButtons._btn;
                 const row = mountWebButtons._row;
                 if (!target || !row) return;
-                // 行被卸载（切页）时不做任何事，交给全局观察器重新解析
-                if (!row.isConnected) return;
+                // 缓存行已被卸载：若按钮仍挂在页面某处，照样做对齐校验，不对就隐形并重解析
+                if (!row.isConnected) {
+                    const host = target.parentElement;
+                    if (target.isConnected && host && !notAboveOfficial(target, host)) {
+                        target.style.visibility = 'hidden';
+                        scheduleRemount();
+                    }
+                    return;
+                }
                 // ① 位置稳定监测：**所在行在移动时让按钮隐形**，稳定后再显形。
                 //    这是「先出现在上面、再滑下来」的正解 —— 官方详情页分阶段渲染，
                 //    按钮行会从偏上的位置滑到最终位置；按钮始终在行里（所以下面的落点
                 //    判据不会触发、控制台也没有告警），但那一行在动。
                 //    只监测行本身，比逐帧比对按钮坐标更早发现移动、也更省。
+                // ⓪ 行内对齐：按钮排到了官方控件上方（见 notAboveOfficial）就隐形并立即重解析
+                if (target.parentElement === row && !notAboveOfficial(target, row)) {
+                    target.style.visibility = 'hidden';
+                    mountWebButtons._rowStable = 0;
+                    scheduleRemount();
+                    return;
+                }
                 const rr = row.getBoundingClientRect();
                 const posKey = `${Math.round(rr.x)},${Math.round(rr.y)}`;
                 if (posKey !== mountWebButtons._rowPos) {
@@ -1692,6 +1673,7 @@
             mountWebButtons._btn = null;
             mountWebButtons._rowPos = '';
             mountWebButtons._rowStable = 0;
+            mountWebButtons._anchor = null;
         };
 
         /* 让按钮「无声地」出现在新位置：先隐形，等它所在位置连续两帧不变再显形。
@@ -1707,11 +1689,14 @@
             let stable = 0;
             const step = (n) => {
                 if (!btn.isConnected) return;          // 已被移除，无需再管
-                if (n > 10) { btn.style.visibility = ''; return; }
+                // 落点不对（排在官方控件上方）时绝不显形，交给逐帧守护重解析后再显形
+                const row = btn.parentElement;
+                const aligned = !row || notAboveOfficial(btn, row);
+                if (n > 10) { if (aligned) btn.style.visibility = ''; return; }
                 const r = btn.getBoundingClientRect();
                 const key = `${Math.round(r.x)},${Math.round(r.y)}`;
                 if (key === prevKey) {
-                    if (++stable >= 2) { btn.style.visibility = ''; return; }
+                    if (++stable >= 2 && aligned) { btn.style.visibility = ''; return; }
                 } else {
                     prevKey = key;
                     stable = 0;
@@ -1848,7 +1833,11 @@
                 container.querySelectorAll('h1, h2, h3, div, span, p').forEach(n => {
                     if (n.children.length > 0) return;      // 只看叶子节点，避免取到整块容器
                     const t = (n.textContent || '').trim();
-                    if (!t || t.length > 30) return;
+                    // 上限放宽到 120：「...And You Will Know Us By The Trail Of Dead」这类
+                    // 歌手名有 40+ 字符，旧的 30 字符上限会让歌手名解析为空，整个挂载/纠正
+                    // 分支被跳过，按钮停在补挂守护随手放下的位置（排到「播放全部」上方）。
+                    // 作用域已限定在详情头部，字号最大者即歌手名，不会误取长段落。
+                    if (!t || t.length > 120) return;
                     if (t.includes('播放全部') || t.includes('首歌') || t.includes('专辑') ||
                         t.includes('排序') || t.includes('筛选')) return;
                     const fs = parseFloat(window.getComputedStyle(n).fontSize) || 0;
@@ -1911,7 +1900,11 @@
                             state.lastRow = currentRow;
                             if (target.parentElement !== currentRow) {
                                 currentRow.appendChild(target);
+                                settleThenReveal(target);
                             }
+                            // 同步逐帧守护的缓存行：否则它还盯着已卸载的旧行、每帧直接返回，
+                            // 按钮之后被官方工具栏挤到上方时不会有任何纠正。
+                            mountWebButtons._row = currentRow;
                             return;
                         }
                         // 先挂回**上次确认过的行**，绝不退化到「某个 flex 祖先」——
@@ -2000,6 +1993,12 @@
                 // 同步当前歌手名（仅在有值时覆盖，避免解析失败把可用值清空）
                 mountWebButtons._detailArtist = artistName;
                 mountWebButtons._detailMisses = 0;
+            } else if (row && !artistName && document.querySelector('#fn-enh-action-btn')) {
+                // 按钮行在但歌手名解析失败：按钮可能是上一位歌手留下的，
+                // 点开会打开错误的歌手，位置也未经校正 —— 先隐藏，下一轮解析成功再显形。
+                const leftover = document.querySelector('#fn-enh-action-btn');
+                leftover.style.visibility = 'hidden';
+                mountWebButtons._detailArtist = '';
             } else if ((mountWebButtons._detailMisses = (mountWebButtons._detailMisses || 0) + 1) >= 5 &&
                        !mountWebButtons._warnedDetail) {
                 // 已在歌手详情页却挂不上。刚进入详情页时按钮行还没渲染，偶发一两次属正常 ——
@@ -2033,6 +2032,198 @@
         }
     }
 
+    // 飞牛首次导入 FLAC 时会把 YEAR 写入曲目年份，但当前扫描链路漏映射
+    // Vorbis/FLAC 的标准 DATE。监听官方 fileScan 任务结束后，只给年份为空的
+    // 曲目补写歌曲自身的时间标签；不改音频文件，也不覆盖已有年份。
+    function installPostScanYearRepair() {
+        if (window.__fnMusicYearRepairInstalled) return;
+        window.__fnMusicYearRepairInstalled = true;
+
+        const nativeFetch = window.fetch;
+        let scanWatch = null;
+
+        function requestPath(input) {
+            try {
+                const value = typeof input === 'string' || input instanceof URL
+                    ? input : input?.url;
+                return value ? new URL(value, location.href).pathname.replace(/\/+$/, '') : '';
+            } catch (_) { return ''; }
+        }
+
+        function requestMethod(input, init) {
+            return String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        }
+
+        function collectTasks(value, depth = 0) {
+            if (depth > 4 || value == null) return [];
+            if (Array.isArray(value)) {
+                return value.filter(x => x && typeof x === 'object' && !Array.isArray(x));
+            }
+            if (typeof value !== 'object') return [];
+            for (const key of ['data', 'list', 'tasks', 'result', 'payload']) {
+                if (value[key] !== undefined) {
+                    const found = collectTasks(value[key], depth + 1);
+                    if (found.length) return found;
+                }
+            }
+            return [];
+        }
+
+        function createdAtMs(task) {
+            const raw = task?.createdAt;
+            if (typeof raw === 'number' || /^\d+$/.test(String(raw || ''))) {
+                const n = Number(raw);
+                return n > 0 && n < 1e12 ? n * 1000 : n;
+            }
+            const parsed = Date.parse(String(raw || ''));
+            return Number.isFinite(parsed) ? parsed : 0;
+        }
+
+        async function autoFillEnabled() {
+            // 每次扫描结束时实时读取：在工具箱里改了开关，无需刷新音乐页面即生效。
+            // 读取失败时按默认值（开启）处理 —— 读不到设置时补齐请求本身也会失败并提示。
+            try {
+                const resp = await nativeFetch(`${API_BASE}/settings`, { credentials: 'include' });
+                const data = await responseJson(resp);
+                return !(resp.ok && data.ok && data.data?.auto_fill_year === false);
+            } catch (_) { return true; }
+        }
+
+        async function repairEmptyYears(afterId = null) {
+            if (!await autoFillEnabled()) return;
+            const tokenMatch = document.cookie.match(/(?:^|;\s*)music-token=([^;]+)/);
+            const token = tokenMatch ? decodeURIComponent(tokenMatch[1]) : '';
+            if (!token) {
+                showToast('曲库扫描已完成；未读取到音乐登录令牌，请保持登录后手动补齐空缺年份。', 6000);
+                return;
+            }
+
+            showToast('曲库扫描完成，正在从歌曲内嵌时间补齐空缺年份…', 5000);
+            const suffix = Number.isInteger(afterId) && afterId >= 0
+                ? `?after_id=${encodeURIComponent(afterId)}` : '';
+            const scanResp = await nativeFetch(`${API_BASE}/missing-years${suffix}`, { credentials: 'include' });
+            const scanData = await responseJson(scanResp);
+            if (!scanResp.ok || !scanData.ok) {
+                throw new Error(scanData.error || '读取空缺年份失败');
+            }
+            const items = scanData.data?.items || [];
+            if (!items.length) {
+                return;
+            }
+
+            let updated = 0, failed = 0, skipped = 0;
+            for (let offset = 0; offset < items.length; offset += 100) {
+                const batch = items.slice(offset, offset + 100);
+                const resp = await nativeFetch(`${API_BASE}/refresh-missing-years`, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ guids: batch.map(item => item.guid), token }),
+                });
+                const result = await responseJson(resp);
+                if (!resp.ok || !result.ok) throw new Error(result.error || '写入空缺年份失败');
+                updated += Number(result.data?.refreshed || 0);
+                failed += Number(result.data?.failed_count || 0);
+                skipped += Number(result.data?.already_set || 0);
+            }
+            if (updated || failed || skipped) {
+                showToast(`日期兼容补齐：写入 ${updated} 首${skipped ? `，跳过已有年份 ${skipped} 首` : ''}${failed ? `，失败 ${failed} 首` : ''}`, failed ? 6000 : 4500);
+            }
+        }
+
+        function finishScan(watch) {
+            if (!watch || scanWatch !== watch || watch.repairStarted) return;
+            watch.repairStarted = true;
+            clearTimeout(watch.fallbackTimer);
+            // 官方 API 启动扫描后会先创建任务；留一小段时间让索引事务落库。
+            setTimeout(() => {
+                repairEmptyYears(Number.isInteger(watch.afterId) ? watch.afterId : null).catch(err => {
+                    console.error('[FnTools] 扫描后日期兼容补齐失败：', err);
+                    showToast('扫描后日期补齐失败：' + (err.message || err), 6000);
+                });
+            }, 1800);
+        }
+
+        function observeTaskResponse(response, watch) {
+            response.clone().json().then(payload => {
+                if (scanWatch !== watch || watch.repairStarted) return;
+                const tasks = collectTasks(payload);
+                const candidates = tasks.filter(task => {
+                    if (task.type !== 'fileScan') return false;
+                    const created = createdAtMs(task);
+                    return created ? created >= watch.startedAt - 10_000 : !task.done;
+                });
+
+                for (const task of candidates) {
+                    if (task.id != null) watch.taskIds.add(String(task.id));
+                    watch.sawTask = true;
+                }
+                const active = candidates.some(task => task.done !== true || task.cancelling === true);
+                if (active) return;
+                if (watch.sawTask) finishScan(watch);
+            }).catch(() => {});
+        }
+
+        window.fetch = function (input, init) {
+            const path = requestPath(input);
+            const method = requestMethod(input, init);
+            const isScan = method === 'POST' && /\/api\/v1\/shared-library\/scan(?:-all)?$/.test(path);
+            const isTaskList = method === 'GET' && /\/api\/v1\/task\/list$/.test(path);
+            if (isScan) {
+                if (scanWatch) clearTimeout(scanWatch.fallbackTimer);
+                scanWatch = {
+                    startedAt: 0,
+                    afterId: null,
+                    sawTask: false,
+                    taskIds: new Set(),
+                    repairStarted: false,
+                    fallbackTimer: null,
+                };
+                const watch = scanWatch;
+                return (async () => {
+                    try {
+                        // 扫描前记下曲目 ID 上界；完成后只检查新入库曲目，避免每次扫描都重读旧文件。
+                        try {
+                            const markResp = await nativeFetch(`${API_BASE}/ingest-watermark`, { credentials: 'include' });
+                            const mark = await responseJson(markResp);
+                            const markId = Number(mark?.data?.max_track_id);
+                            if (markResp.ok && mark.ok && Number.isInteger(markId) && markId >= 0) {
+                                watch.afterId = markId;
+                            }
+                        } catch (markErr) {
+                            // 边界读取失败只降低筛选效率，绝不能拦截飞牛自己的曲库扫描。
+                            console.warn('[FnTools] 无法读取入库边界，将在扫描后检查全部空年份曲目：', markErr);
+                        }
+                        watch.startedAt = Date.now();
+                        const response = await nativeFetch.apply(this, arguments);
+                        if (!response.ok && scanWatch === watch) {
+                            scanWatch = null;
+                        } else if (response.ok && scanWatch === watch) {
+                            // 若当前版本没有轮询任务列表，兜底延迟处理；正常路径由 fileScan 完成态触发。
+                            watch.fallbackTimer = setTimeout(() => finishScan(watch), 5 * 60 * 1000);
+                        }
+                        return response;
+                    } catch (err) {
+                        if (scanWatch === watch) {
+                            clearTimeout(watch.fallbackTimer);
+                            scanWatch = null;
+                        }
+                        throw err;
+                    }
+                })();
+            }
+            const watch = scanWatch;
+            return nativeFetch.apply(this, arguments).then(response => {
+                if (isTaskList && watch && !watch.repairStarted) {
+                    observeTaskResponse(response, watch);
+                }
+                return response;
+            });
+        };
+    }
+
+    installPostScanYearRepair();
+
     let debounceTimer = null;
     const observer = new MutationObserver(() => {
         if (debounceTimer) clearTimeout(debounceTimer);
@@ -2044,5 +2235,9 @@
         subtree: true,
     });
 
-    mountWebButtons();
+    // 先读开关再挂载；切回本标签页时重新读取，工具箱里改了开关无需刷新音乐页
+    refreshWebFeatures().finally(mountWebButtons);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') refreshWebFeatures().finally(mountWebButtons);
+    });
 })();

@@ -14,7 +14,9 @@ import stat
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
+from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
@@ -23,7 +25,11 @@ from pathlib import Path
 from typing import Any
 
 from core import store as _store
+from core import backup as _backup
 from core.backup import BackupManager
+from core import env as _env
+from core import log as _log
+from .music_lyrics_refresh import LocalLyricsStore
 from core.patch import (
     ApplyResult,
     Patch,
@@ -34,6 +40,42 @@ from core.patch import (
 )
 
 logger = logging.getLogger("FnTools.MusicArtistEnhancer")
+_music_write_lock = threading.RLock()
+
+
+def _serialized_music_write(fn):
+    """手动、后台刷新和补年份共用写入锁；审计不包含登录凭据或歌词正文。"""
+    @wraps(fn)
+    def run(self, guids, token):
+        with _music_write_lock:
+            try:
+                result = fn(self, guids, token)
+            except Exception as exc:
+                _log.audit("music." + fn.__name__, patch="music-metadata-sync",
+                           detail=f"requested={len(guids)}, exception={type(exc).__name__}",
+                           result="error")
+                _log.error(f"{fn.__name__}：刷新异常 {type(exc).__name__}", tag="music")
+                raise
+            problems = bool(result.get("error") or result.get("failed") or
+                            result.get("lyric_issues") or result.get("missing_names"))
+            detail = json.dumps({
+                "requested": len(guids), "guids": guids[:20],
+                "metadata_refreshed": result.get("metadata_refreshed", result.get("refreshed", 0)),
+                "lyrics_updated": result.get("lyrics_updated", 0),
+                "failed": result.get("failed", []),
+                "lyric_issues": result.get("lyric_issues", []),
+                "missing_names": result.get("missing_names", []),
+                "lyric_backups": result.get("lyric_backups", []),
+                "error": result.get("error", ""),
+            }, ensure_ascii=False)
+            _log.audit("music." + fn.__name__, patch="music-metadata-sync",
+                       detail=detail, result="partial" if problems else "ok")
+            _log.info(f"{fn.__name__}：请求 {len(guids)} 首，基本标签 "
+                      f"{result.get('metadata_refreshed', result.get('refreshed', 0))} 首，"
+                      f"歌词 {result.get('lyrics_updated', 0)} 份，"
+                      f"{'存在未完成项' if problems else '完成'}", tag="music")
+            return result
+    return run
 
 HTML_MARKER_START = "<!-- FnTools:music-enhancer:start -->"
 HTML_MARKER_END = "<!-- FnTools:music-enhancer:end -->"
@@ -405,33 +447,26 @@ def is_valid_image_file(file_path: Path | str | None) -> bool:
 
 @register
 class MusicArtistEnhancer(Patch):
+    """飞牛音乐网页加载器 + 音乐功能的共享实现（内部补丁，面板不直接展示）。
+
+    音乐功能已拆成「歌手封面 / 曲目信息同步 / 歌手列表净化」三个独立补丁
+    （见 patches/music_features.py）。本类只负责一件会改文件的事：
+    在飞牛音乐 index.html 注入加载器脚本。它是该文件**唯一**的写入方，
+    由需要网页脚本的功能按需启停（sync_web_loader），避免多个补丁写同一文件、
+    回滚互相覆盖。其余数据库 / 封面 / 元数据能力作为共享服务，
+    接口地址保持 /api/patch-custom/music-artist-enhancer/* 不变。
+    """
     meta = PatchMeta(
+        group="music",
         id="music-artist-enhancer",
-        name="飞牛音乐歌手封面增强",
-        desc="自动提取音乐目录下的 artist.jpg 批量点亮歌手封面；支持网易云/QQ/酷狗免密在线搜图与全端同步。",
-        version="1.0.1",
+        name="飞牛音乐网页入口",
+        desc="在飞牛音乐网页端挂载工具箱脚本（歌手页换封面按钮、扫描后补年份），由音乐功能按需自动启停。",
+        version="2.0.0",
         mode="inject",
         risk="low",
         needs_root=True,
-        config_schema={
-            "save_local_artist_jpg": {
-                "type": "boolean",
-                "title": "在线换图时同步保存到本地音乐目录",
-                "default": True,
-                "description": "在在线搜图保存封面时，自动在歌手文件夹写入 artist.jpg，永久归档媒体库",
-            },
-            "inject_web_button": {
-                "type": "boolean",
-                "title": "飞牛官方音乐网页端就地换图按钮",
-                "default": True,
-                "description": "在飞牛音乐 Web 端歌手详情页直接注入【📷 更换歌手封面】快捷按钮",
-            },
-        },
-        docs=(
-            "深度对接飞牛音乐底层数据库（music.db）与官方封面库（@appmeta/trim.music/cover/artist），"
-            "无需劫持系统 Socket 代理，秒级实现 Web 端与手机 App 端全端同步展示。"
-        ),
-        default_enabled=True,
+        hidden=True,
+        default_enabled=False,
     )
 
     #: 数据库候选路径（诊断与查找共用，避免两处各写一份而易漂移）
@@ -489,8 +524,11 @@ class MusicArtistEnhancer(Patch):
             return False, f"{type(exc).__name__}: {exc}"
 
     def _find_music_db(self, ctx: PatchContext | None = None) -> Path | None:
-        if ctx and ctx.settings.get("db_path"):
-            p = Path(ctx.settings["db_path"])
+        # 未传上下文时同样读取配置里的覆盖路径：共享服务（写库、写封面）与
+        # 补丁检查必须指向同一个文件，否则测试或自定义路径会落到系统默认库上。
+        override = (ctx.settings if ctx else _store.CONFIG.all()).get("db_path")
+        if override:
+            p = Path(override)
             try:
                 if p.is_file():
                     return p
@@ -518,8 +556,11 @@ class MusicArtistEnhancer(Patch):
         return None
 
     def _find_cover_root(self, ctx: PatchContext | None = None) -> Path | None:
-        if ctx and ctx.settings.get("cover_root"):
-            p = Path(ctx.settings["cover_root"])
+        # 未传上下文时同样读取配置里的覆盖路径：共享服务（写库、写封面）与
+        # 补丁检查必须指向同一个文件，否则测试或自定义路径会落到系统默认库上。
+        override = (ctx.settings if ctx else _store.CONFIG.all()).get("cover_root")
+        if override:
+            p = Path(override)
             if p.is_dir():
                 return p
 
@@ -540,8 +581,11 @@ class MusicArtistEnhancer(Patch):
         return None
 
     def _find_web_html(self, ctx: PatchContext | None = None) -> Path | None:
-        if ctx and ctx.settings.get("web_html"):
-            p = Path(ctx.settings["web_html"])
+        # 未传上下文时同样读取配置里的覆盖路径：共享服务（写库、写封面）与
+        # 补丁检查必须指向同一个文件，否则测试或自定义路径会落到系统默认库上。
+        override = (ctx.settings if ctx else _store.CONFIG.all()).get("web_html")
+        if override:
+            p = Path(override)
             if p.is_file():
                 return p
 
@@ -557,109 +601,56 @@ class MusicArtistEnhancer(Patch):
                 pass
         return None
 
+    def _web_injected(self, ctx: PatchContext | None = None) -> tuple[Path | None, bool]:
+        web_html = self._find_web_html(ctx)
+        if not web_html or not web_html.is_file():
+            return web_html, False
+        try:
+            return web_html, HTML_MARKER_START in web_html.read_text(encoding="utf-8")
+        except OSError:
+            return web_html, False
+
     def check(self, ctx: PatchContext) -> PatchStatus:
         db_path = self._find_music_db(ctx)
-        cover_root = self._find_cover_root(ctx)
-        web_html = self._find_web_html(ctx)
-
         if not db_path:
             return PatchStatus(available=False, message="未检测到飞牛音乐数据库（请先安装飞牛音乐）")
-        if not cover_root:
-            return PatchStatus(available=False, message="未找到飞牛音乐官方封面目录")
-
-        inject_web = _setting_enabled(ctx.settings.get("inject_web_button", True))
-        is_injected = False
-        if web_html and web_html.is_file():
-            try:
-                content = web_html.read_text(encoding="utf-8")
-                is_injected = HTML_MARKER_START in content
-            except Exception:
-                pass
-
+        web_html, injected = self._web_injected(ctx)
+        if not web_html:
+            return PatchStatus(available=False, message="未找到飞牛音乐网页入口文件")
         try:
             enabled = bool(_store.patch_state(self.meta.id).get("enabled", False))
         except Exception:
             enabled = False
-        # 获取快速统计信息
-        stats = self.get_artist_stats(db_path)
-        total = stats.get("total", 0)
-        has_cover = stats.get("has_cover", 0)
-        has_local = stats.get("has_local", 0)
-
-        msg = f"已就绪：全库共 {total} 位歌手，{has_cover} 位已有封面，可直接导入 {has_local} 位本地 artist.jpg"
-        if enabled:
-            msg = f"已启用：{msg}"
-        else:
-            msg = f"待启用：{msg}"
-        web_missing = enabled and inject_web and not is_injected
-        if web_missing:
-            msg += "；网页管理按钮未挂载，可能被音乐升级覆盖，请重新启用补丁"
-
+        missing = enabled and not injected
         return PatchStatus(
             available=True,
             enabled=enabled,
-            healthy=not web_missing,
-            message=msg,
-            details={
-                "db_path": str(db_path),
-                "cover_root": str(cover_root),
-                "web_html": str(web_html) if web_html else None,
-                "is_injected": is_injected,
-                "inject_web_button": inject_web,
-                "stats": stats,
-            },
+            healthy=None if not enabled else injected,
+            message=("网页脚本未挂载，可能被飞牛音乐升级覆盖，将在重新应用时恢复" if missing
+                     else "网页脚本已挂载" if injected else "网页脚本未挂载"),
+            details={"db_path": str(db_path), "web_html": str(web_html), "is_injected": injected},
         )
 
     def apply(self, ctx: PatchContext) -> ApplyResult:
-        db_path = self._find_music_db(ctx)
-        cover_root = self._find_cover_root(ctx)
-        if not db_path or not cover_root:
-            return ApplyResult(ok=False, message="飞牛音乐数据库或封面目录未定位，无法应用")
-
-        inject_web = _setting_enabled(ctx.settings.get("inject_web_button", True))
-        actions = []
-
-        # 1. 前端网页挂载（如果开启）
         web_html = self._find_web_html(ctx)
-        if web_html and inject_web:
-            text = web_html.read_text(encoding="utf-8")
-            port = int(ctx.settings.get("port") or 18080)
-            tag = make_inject_tag(port)
-            if HTML_MARKER_START not in text:
-                if "</body>" in text:
-                    new_text = text.replace("</body>", f"{tag}</body>")
-                    if not ctx.dry_run:
-                        if ctx.backup:
-                            ctx.track(web_html)
-                        web_html.write_text(new_text, encoding="utf-8")
-                    actions.append("已在飞牛音乐网页端挂载【更换歌手封面】按钮")
-            else:
-                pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
-                new_text = pat.sub(tag, text)
-                if new_text != text and not ctx.dry_run:
-                    if ctx.backup:
-                        ctx.track(web_html)
-                    web_html.write_text(new_text, encoding="utf-8")
-                    actions.append("已更新飞牛音乐网页端挂载脚本")
-                else:
-                    actions.append("飞牛音乐网页端已处于挂载状态")
-        elif web_html and web_html.is_file():
-            text = web_html.read_text(encoding="utf-8")
-            if HTML_MARKER_START in text:
-                pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
-                clean, count = pat.subn("", text)
-                if count:
-                    if not ctx.dry_run:
-                        if ctx.backup:
-                            ctx.track(web_html)
-                        web_html.write_text(clean, encoding="utf-8")
-                    actions.append("已清除飞牛音乐网页端挂载代码")
-
-        return ApplyResult(
-            ok=True,
-            message="飞牛音乐歌手封面增强补丁已成功启用",
-            actions=actions or ["配置已生效"],
-        )
+        if not web_html or not web_html.is_file():
+            return ApplyResult(ok=False, message="未找到飞牛音乐网页入口文件，无法挂载")
+        text = web_html.read_text(encoding="utf-8")
+        tag = make_inject_tag(int(ctx.settings.get("port") or 18080))
+        if HTML_MARKER_START in text:
+            pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
+            new_text = pat.sub(lambda _m: tag, text)
+            if new_text == text:
+                return ApplyResult(ok=True, message="飞牛音乐网页脚本已处于挂载状态")
+            action = "已更新飞牛音乐网页脚本"
+        elif "</body>" in text:
+            new_text = text.replace("</body>", f"{tag}</body>", 1)
+            action = "已在飞牛音乐网页端挂载工具箱脚本"
+        else:
+            return ApplyResult(ok=False, message="飞牛音乐网页结构异常（缺少 </body>），拒绝改动")
+        if not ctx.dry_run:
+            self._write_web_html(ctx, web_html, new_text)
+        return ApplyResult(ok=True, message=action, actions=[action])
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         web_html = self._find_web_html(ctx)
@@ -670,16 +661,27 @@ class MusicArtistEnhancer(Patch):
                 pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
                 clean, count = pat.subn("", text)
                 if count > 0 and not ctx.dry_run:
-                    web_html.write_text(clean, encoding="utf-8")
-                actions.append("已清除飞牛音乐网页端挂载代码")
-        return ApplyResult(ok=True, message="飞牛音乐歌手封面增强已成功停用", actions=actions)
+                    _backup.atomic_write(web_html, clean)
+                actions.append("已移除飞牛音乐网页脚本")
+        return ApplyResult(ok=True, message="飞牛音乐网页脚本已移除", actions=actions)
+
+    @staticmethod
+    def _write_web_html(ctx: PatchContext, web_html: Path, text: str) -> None:
+        """受管写入音乐网页入口：有备份管理器时登记备份，并始终原子替换。"""
+        if ctx.backup:
+            ctx.write(web_html, text)
+        else:
+            _backup.atomic_write(web_html, text)
+
+    def residue_free(self, ctx: PatchContext) -> bool | None:
+        web_html = self._find_web_html(ctx)
+        if not web_html or not web_html.is_file():
+            return None
+        return HTML_MARKER_START not in web_html.read_text(encoding="utf-8")
 
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
-        db_path = self._find_music_db(ctx)
-        cover_root = self._find_cover_root(ctx)
-        if not db_path or not cover_root:
-            return False, "数据库或封面目录缺失"
-        return True, ""
+        _web_html, injected = self._web_injected(ctx)
+        return (True, "") if injected else (False, "网页脚本未写入飞牛音乐入口文件")
 
     # -----------------------------------------------------------------------
     # 本地歌手目录与 artist.jpg 关联算法
@@ -1079,9 +1081,10 @@ class MusicArtistEnhancer(Patch):
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             conn.execute("BEGIN IMMEDIATE")
-            cur.execute("""SELECT name FROM sqlite_master WHERE type='table'
-                           AND name IN ('_fntools_align_journal', '_fntools_backup_track_artist')
-                           LIMIT 1""")
+            # 旧版全表快照无法安全自动还原，但可以保留为历史备份；本次改动
+            # 使用新的逐行 journal 单独记录。只有尚未处理的新版 journal 才阻止重跑。
+            cur.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
+                           AND name = '_fntools_align_journal' LIMIT 1""")
             if cur.fetchone():
                 return {"ok": False, "error": "已有待还原的歌手对齐记录，请先还原后再对齐"}
 
@@ -1307,17 +1310,52 @@ class MusicArtistEnhancer(Patch):
     # 所以刷新元数据只能绕开扫描：先让差异可见（本方法），
     # 再由用户决定是否对选中的曲目执行刷新。本方法**只读**，不改任何数据。
 
-    def _read_audio_tags(self, path: str) -> dict[str, str]:
+    @staticmethod
+    def _extract_audio_year(tags: dict[str, str]) -> str:
+        """只从歌曲自身的年份/日期标签提取年份，不用评论、版权或路径推断。"""
+        def find_year(value: str) -> str:
+            # 兼容 2019、2019-03-01 与紧凑写法 20190301。
+            match = re.search(r"(?<!\d)(\d{4})(?:\d{4})?(?!\d)", str(value or ""))
+            if not match:
+                return ""
+            year = int(match.group(1))
+            return str(year) if 1000 <= year <= 2099 else ""
+
+        normalized = {
+            re.sub(r"[^a-z0-9]", "", str(key).lower()): str(value).strip()
+            for key, value in tags.items()
+        }
+        # 所有候选都必须是歌曲文件中的时间字段。YEAR 与飞牛首次入库读取的
+        # 字段一致，必须最先采用；否则再版专辑的 ORIGINALYEAR 会与库内年份冲突。
+        # 通用 DATE 是 FLAC/Vorbis 的标准时间字段，FN Music 漏读，本工具补读。
+        for key in ("year", "releaseyear", "releasedate",
+                    "originalyear", "originaldate", "date",
+                    "recordingdate", "creationtime"):
+            year = find_year(normalized.get(key, ""))
+            if year:
+                return year
+        return ""
+
+    def _read_audio_tags(self, path: str) -> dict[str, Any]:
         """用 ffprobe 读取音频文件的常用标签；读不到时返回空字典（不抛异常）。"""
         try:
+            before = LocalLyricsStore.file_signature(Path(path))
             out = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", path],
+                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path],
                 capture_output=True, text=True, timeout=20,
             )
-            tags = (json.loads(out.stdout or "{}").get("format") or {}).get("tags") or {}
+            if out.returncode or before != LocalLyricsStore.file_signature(Path(path)):
+                return {}
+            payload = json.loads(out.stdout or "{}")
+            tag_sets = [(payload.get("format") or {}).get("tags") or {}]
+            tag_sets.extend(s.get("tags") or {} for s in payload.get("streams", [])
+                            if s.get("codec_type") == "audio")
         except Exception:
             return {}
-        low = {str(k).lower(): str(v).strip() for k, v in tags.items()}
+        low = {}
+        for tag_set in tag_sets:
+            for key, value in tag_set.items():
+                low.setdefault(str(key).lower(), str(value).strip())
 
         def pick(*names: str) -> str:
             for n in names:
@@ -1325,11 +1363,112 @@ class MusicArtistEnhancer(Patch):
                     return low[n]
             return ""
 
+        # MP3 的 USLT 经 ffprobe 通常是 lyrics-eng，而非固定的 lyrics 键。
+        # 多语言/描述歌词只有内容相同时才能合并，不能任意选择其中一份。
+        lyric_values = list(dict.fromkeys(
+            str(value).strip() for tag_set in tag_sets for raw_key, value in tag_set.items()
+            if str(value).strip() and (
+                (key := str(raw_key).lower()).startswith("lyrics-") or
+                re.sub(r"[^a-z0-9]", "", key) in
+                ("lyrics", "unsyncedlyrics", "syncedlyrics")
+            )
+        ))
         return {
             "title": pick("title"),
             "artist": pick("artist", "album_artist"),
             "album": pick("album"),
             "genre": pick("genre"),
+            "year": self._extract_audio_year(low),
+            "lyrics": lyric_values[0] if len(lyric_values) == 1 else (None if lyric_values else ""),
+            "_lyrics_issue": "内嵌歌词有多份不同内容，无法确定更新来源，已保留原值" if len(lyric_values) > 1 else "",
+            "_audio_signature": before,
+        }
+
+    def _local_lyrics_store(self, db_path: Path) -> LocalLyricsStore | None:
+        """歌词与主库分开存放；只使用现有分片目录，不创建官方数据库。"""
+        roots = [Path("/var/apps/trim.music/meta/lyric-sqlite")]
+        # 同时覆盖安装于其他卷的标准布局。
+        for parent in db_path.resolve().parents:
+            if parent.name == "@appdata":
+                roots.append(parent.parent / "@appmeta/trim.music/lyric-sqlite")
+                break
+        for root in roots:
+            if root.is_dir():
+                return LocalLyricsStore(db_path, root, _env.BACKUP_DIR / "music-lyrics")
+        return None
+
+    def _read_audio_year(self, path: str) -> str:
+        """只读取音频文件的时间字段，避免年份修复依赖其他标签。"""
+        time_fields = (
+            "year,releaseyear,originalyear,releasedate,originaldate,"
+            "date,recordingdate,creationtime"
+        )
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-print_format", "json",
+                 "-show_entries", f"format_tags={time_fields}", path],
+                capture_output=True, text=True, timeout=20,
+            )
+            tags = (json.loads(out.stdout or "{}").get("format") or {}).get("tags") or {}
+            return self._extract_audio_year(tags)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _year_is_missing(value: Any) -> bool:
+        return value is None or str(value).strip() in ("", "0")
+
+    def get_track_ingest_watermark(self) -> dict:
+        """返回当前最大曲目 ID，供网页扫描前记录新入库边界。"""
+        db_path = self._find_music_db()
+        if not db_path:
+            return {"error": "未找到飞牛音乐数据库"}
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        try:
+            row = conn.execute("SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) FROM track").fetchone()
+        finally:
+            conn.close()
+        return {"max_track_id": int(row[0] or 0)}
+
+    def scan_missing_years(self, after_id: int | None = None) -> dict:
+        """只读扫描曲库中年份为空、且歌曲时间字段能提供年份的曲目。"""
+        started = time.time()
+        db_path = self._find_music_db()
+        if not db_path:
+            return {"error": "未找到飞牛音乐数据库"}
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            query = """
+                SELECT t.guid, t.title, t.year, af.path
+                FROM track t JOIN audio_file af ON af.id = t.audio_file_id
+                WHERE (t.year IS NULL OR t.year = 0 OR trim(CAST(t.year AS TEXT)) = '')
+            """
+            params: tuple[Any, ...] = ()
+            if after_id is not None:
+                query += " AND CAST(t.id AS INTEGER) > ?"
+                params = (int(after_id),)
+            query += " ORDER BY t.title"
+            rows = conn.execute(query, params).fetchall()
+        finally:
+            conn.close()
+
+        years: list[str] = [""] * len(rows)
+        if rows:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                years = list(pool.map(self._read_audio_year, [r["path"] for r in rows]))
+
+        items = []
+        for row, year in zip(rows, years):
+            if year and row["guid"]:
+                items.append({"guid": row["guid"], "title": row["title"], "year": year})
+        return {
+            "checked": len(rows),
+            "with_time_year": len(items),
+            "without_time_year": len(rows) - len(items),
+            "elapsed_ms": int((time.time() - started) * 1000),
+            "items": items,
         }
 
     @staticmethod
@@ -1348,8 +1487,8 @@ class MusicArtistEnhancer(Patch):
     def scan_metadata_drift(self, full: bool = False, limit: int = 0) -> dict:
         """对比「文件内嵌标签」与「数据库值」，列出差异。**只读，不改任何数据。**
 
-        full=False（默认）只检查「文件 mtime 晚于记录更新时间」的曲目 ——
-        外部软件改完标签后 mtime 必然更新，因此这一步通常只剩几十条，
+        full=False（默认）检查音频或同名歌词文件比记录更新的曲目 ——
+        外部软件改完标签或外置歌词后通常 mtime 更新，因此这一步只剩少量条目，
         秒级出结果；full=True 才全库逐个 ffprobe（4382 个文件要几分钟）。
         limit>0 时最多检查这么多个文件，便于先小范围试。
         """
@@ -1363,12 +1502,13 @@ class MusicArtistEnhancer(Patch):
             return {"error": "未找到 ffprobe，无法读取音频文件的内嵌标签（飞牛音乐自带的 ffmpeg 目录或系统 PATH 中需有它）"}
 
         started = time.time()
+        lyrics_store = self._local_lyrics_store(db_path)
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
                 """
-                SELECT t.id AS track_id, t.guid, t.title,
+                SELECT t.id AS track_id, t.guid, t.title, COALESCE(t.year, '') AS year,
                        strftime('%s', t.updated_at) AS updated_ts,
                        af.path AS path, af.size AS size,
                        COALESCE(a.name, '') AS album_name,
@@ -1407,7 +1547,18 @@ class MusicArtistEnhancer(Patch):
                 # 留 1 秒容差：文件 mtime 与库记录时间可能落在同一秒
                 # （改完文件立刻扫描入库就会这样），用 <= 直接比会把它们
                 # 误判成「未改动」而漏检。多查一两个文件没有代价。
-                if db_ts and int(st.st_mtime) < db_ts:
+                latest_mtime = st.st_mtime
+                try:
+                    audio = Path(path)
+                    for sidecar in audio.parent.iterdir():
+                        if (sidecar.suffix.lower() in (".lrc", ".txt")
+                                and sidecar.stem.casefold() == audio.stem.casefold()
+                                and sidecar.is_file()):
+                            latest_mtime = max(latest_mtime, sidecar.stat().st_mtime)
+                except OSError:
+                    # 不确定歌词目录是否可读时进入检查，而不是按未变更跳过。
+                    latest_mtime = float("inf")
+                if db_ts and latest_mtime < db_ts:
                     skipped += 1
                     continue
             candidates.append({
@@ -1418,13 +1569,14 @@ class MusicArtistEnhancer(Patch):
                 "album": r["album_name"],
                 "artists": r["artist_names"],
                 "genres": r["genre_names"],
+                "year": r["year"],
             })
 
         if limit and len(candidates) > limit:
             candidates = candidates[:limit]
 
         # ffprobe 是进程调用，串行跑全库要几分钟；并发 8 路即可压到几十秒。
-        tags_map: dict[str, dict[str, str]] = {}
+        tags_map: dict[str, dict[str, Any]] = {}
         if candidates:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 for item, tags in zip(candidates, pool.map(self._read_audio_tags,
@@ -1433,6 +1585,7 @@ class MusicArtistEnhancer(Patch):
 
         items = []
         unreadable = 0
+        lyric_issues = []
         for c in candidates:
             tags = tags_map.get(c["path"]) or {}
             if not tags:
@@ -1453,6 +1606,19 @@ class MusicArtistEnhancer(Patch):
             if not self._same_names(c["genres"], tags.get("genre", "")):
                 if tags.get("genre") or c["genres"]:
                     diffs.append({"field": "风格", "db": c["genres"], "file": tags.get("genre", "")})
+            file_year = str(tags.get("year", "") or "").strip()
+            db_year = str(c["year"] or "").strip()
+            if file_year and file_year != db_year:
+                diffs.append({"field": "年份", "db": db_year, "file": file_year})
+            if lyrics_store is not None and "lyrics" in tags:
+                plan = lyrics_store.inspect(c["guid"], c["path"], tags["lyrics"],
+                                            audio_signature=tags.get("_audio_signature"))
+                if tags.get("_lyrics_issue"):
+                    plan["issues"].append(tags["_lyrics_issue"])
+                for issue in plan["issues"]:
+                    lyric_issues.append({"guid": c["guid"], "title": c["title"], "error": issue})
+                for change in plan["changes"]:
+                    diffs.append({"field": change["field"], "db": change["db"], "file": change["file"]})
             if diffs:
                 items.append({
                     "track_id": c["track_id"],
@@ -1468,12 +1634,14 @@ class MusicArtistEnhancer(Patch):
             "checked": len(candidates),
             "skipped": skipped,
             "unreadable": unreadable,
+            "lyrics_available": lyrics_store is not None,
+            "lyric_issues": lyric_issues,
             "drifted": len(items),
             "elapsed_ms": int((time.time() - started) * 1000),
             "items": items,
         }
 
-    # ---- 元数据刷新（走飞牛官方接口）------------------------------------------
+    # ---- 元数据刷新（基本标签走官方接口，本地歌词更新原有分片内容）-------------
     #
     # 为什么不直接改 music.db：
     # 「更新曲目元数据」在飞牛那边不只写 track 表 —— 还要维护专辑/艺术家/风格关联、
@@ -1539,11 +1707,12 @@ class MusicArtistEnhancer(Patch):
     def _split_names(value: str) -> list[str]:
         return [p.strip() for p in re.split(r"\s*/\s*", value or "") if p.strip()]
 
+    @_serialized_music_write
     def refresh_metadata(self, guids: list[str], token: str) -> dict:
         """把指定曲目的元数据刷成「文件内嵌标签」的值。
 
-        只调用飞牛的元数据更新接口，不碰收藏 / 播放历史 / 歌单 / 封面：
-        封面走的是 GET 回来的当前值原样回传，绝不传空值覆盖。
+        基本标签调用官方更新接口；已有本地歌词按存储契约更新内容并备份。
+        不改变曲目、歌词记录的身份，封面与曲序原样回传。
         """
         if not guids:
             return {"error": "未指定要刷新的曲目"}
@@ -1560,7 +1729,7 @@ class MusicArtistEnhancer(Patch):
         try:
             rows = conn.execute(
                 f"""
-                SELECT t.guid, t.title, t.cover_guid, af.path
+                SELECT t.guid, t.title, t.cover_guid, t.is_cue, af.path
                 FROM track t JOIN audio_file af ON af.id = t.audio_file_id
                 WHERE t.guid IN ({placeholders})
                 """,  # noqa: S608
@@ -1571,10 +1740,17 @@ class MusicArtistEnhancer(Patch):
 
         artist_map = self._name_guid_map("artist")
         genre_map = self._name_guid_map("genre")
+        lyrics_store = self._local_lyrics_store(db_path)
 
         refreshed, failed, missing_names = [], [], set()
+        metadata_refreshed = 0
+        lyrics_updated = 0
+        lyric_issues, lyric_backups = [], []
         for row in rows:
             guid, path = row["guid"], row["path"]
+            if row["is_cue"]:
+                failed.append({"guid": guid, "title": row["title"], "error": "CUE 子曲目暂不支持按整文件刷新"})
+                continue
             tags = self._read_audio_tags(path)
             if not tags:
                 failed.append({"guid": guid, "title": row["title"], "error": "读不出文件标签"})
@@ -1589,7 +1765,7 @@ class MusicArtistEnhancer(Patch):
             # GET 没拿到曲目现状时必须跳过：下面的 coverId/discNo/trackNo/year
             # 全部取自它，空 dict 会让这些字段以 null 提交 —— 那等于清空封面与曲序，
             # 与「原样回传、绝不传空值」的承诺相反。
-            if not cur_track.get("guid"):
+            if cur_track.get("guid") != guid:
                 failed.append({"guid": guid, "title": row["title"],
                                "error": "读取曲目现状失败（响应为空），已跳过以免覆盖字段"})
                 continue
@@ -1620,6 +1796,12 @@ class MusicArtistEnhancer(Patch):
             missing_names.update(artist_missing)
             missing_names.update(genre_missing)
 
+            file_year = tags.get("year")
+            try:
+                year = int(file_year) if file_year else cur_track.get("year")
+            except (TypeError, ValueError):
+                year = cur_track.get("year")
+
             body = {
                 "guid": guid,
                 "title": tags.get("title") or row["title"],
@@ -1634,11 +1816,31 @@ class MusicArtistEnhancer(Patch):
                 "coverId": cur_track.get("coverId") or None,
                 "discNo": cur_track.get("discNo"),
                 "trackNo": cur_track.get("trackNo"),
-                "year": cur_track.get("year"),
+                "year": year,
             }
+            # 在官方更新前固定读取快照；提交歌词前还会核对文件、行身份及原内容。
+            lyric_plan = None
+            if lyrics_store is not None and "lyrics" in tags:
+                lyric_plan = lyrics_store.inspect(guid, path, tags["lyrics"],
+                                                  audio_signature=tags.get("_audio_signature"))
+                if tags.get("_lyrics_issue"):
+                    lyric_plan["issues"].append(tags["_lyrics_issue"])
             ok, err = self._music_api("/track/metadata", token, body)
             if ok:
-                refreshed.append({"guid": guid, "title": body["title"]})
+                metadata_refreshed += 1
+                issues = []
+                if lyric_plan is not None:
+                    result = lyrics_store.apply(lyric_plan)
+                    lyrics_updated += result["updated"]
+                    issues.extend(result["issues"])
+                    if result.get("backup"):
+                        lyric_backups.append(result["backup"])
+                elif "lyrics" in tags:
+                    issues.append("未找到歌词分片目录，基本标签已刷新，歌词未检查或更新")
+                if issues:
+                    lyric_issues.append({"guid": guid, "title": body["title"], "errors": issues})
+                else:
+                    refreshed.append({"guid": guid, "title": body["title"]})
             else:
                 failed.append({"guid": guid, "title": row["title"], "error": str(err)})
 
@@ -1646,9 +1848,118 @@ class MusicArtistEnhancer(Patch):
             "requested": len(guids),
             "found": len(rows),
             "refreshed": len(refreshed),
+            "metadata_refreshed": metadata_refreshed,
+            "lyrics_updated": lyrics_updated,
+            "lyric_issues": lyric_issues,
+            "lyric_backups": lyric_backups,
             "failed": failed,
             "missing_names": sorted(missing_names),
             "items": refreshed,
+        }
+
+    @_serialized_music_write
+    def refresh_missing_years(self, guids: list[str], token: str) -> dict:
+        """只补写空年份；年份只从歌曲自身的时间标签读取，其他曲目信息保持原样。"""
+        guids = list(dict.fromkeys(str(g).strip() for g in guids if str(g).strip()))
+        if not guids:
+            return {"error": "未指定要补全年份的曲目"}
+        if not token:
+            return {"error": "缺少音乐访问令牌，请先在浏览器里登录飞牛音乐后再试"}
+
+        db_path = self._find_music_db()
+        if not db_path:
+            return {"error": "未找到飞牛音乐数据库"}
+
+        rows: list[sqlite3.Row] = []
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            # 分批查询，避免全库补齐时超过 SQLite 的绑定变量上限。
+            for start in range(0, len(guids), 500):
+                chunk = guids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(conn.execute(
+                    f"""
+                    SELECT t.guid, t.title, t.year, t.cover_guid, af.path
+                    FROM track t JOIN audio_file af ON af.id = t.audio_file_id
+                    WHERE t.guid IN ({placeholders})
+                      AND (t.year IS NULL OR t.year = 0 OR trim(CAST(t.year AS TEXT)) = '')
+                    """,  # noqa: S608
+                    chunk,
+                ).fetchall())
+        finally:
+            conn.close()
+
+        with_time, without_time = [], 0
+        if rows:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                years = pool.map(self._read_audio_year, [row["path"] for row in rows])
+                for row, year in zip(rows, years):
+                    if year:
+                        with_time.append((row, int(year)))
+                    else:
+                        without_time += 1
+
+        def write_year(item: tuple[sqlite3.Row, int]) -> tuple[str, dict | None]:
+            row, year = item
+            guid = row["guid"]
+            ok, current = self._music_api(
+                f"/track/metadata?guid={urllib.parse.quote(guid)}", token)
+            if not ok:
+                return "failed", {"guid": guid, "title": row["title"],
+                                   "error": f"读取现状失败：{current}"}
+            cur_track = (current or {}).get("track") or {}
+            if not cur_track.get("guid"):
+                return "failed", {"guid": guid, "title": row["title"],
+                                   "error": "读取曲目现状失败，已跳过以免覆盖字段"}
+            # DB 读取后如果用户已填上年份，以新的值为准，不覆盖它。
+            if not self._year_is_missing(cur_track.get("year")):
+                return "already_set", None
+
+            def current_guids(key: str) -> list[str]:
+                values = cur_track.get(key) or []
+                return [str(v["guid"]) for v in values
+                        if isinstance(v, dict) and v.get("guid")]
+
+            body = {
+                "guid": guid,
+                "title": cur_track.get("title") or row["title"],
+                "album": cur_track.get("album") or None,
+                "artistGUIDs": current_guids("artists"),
+                "genreGUIDs": current_guids("genres"),
+                "coverGUID": row["cover_guid"],
+                "coverId": cur_track.get("coverId") or None,
+                "discNo": cur_track.get("discNo"),
+                "trackNo": cur_track.get("trackNo"),
+                "year": year,
+            }
+            ok, err = self._music_api("/track/metadata", token, body)
+            if ok:
+                return "refreshed", {"guid": guid, "year": year}
+            return "failed", {"guid": guid, "title": row["title"], "error": str(err)}
+
+        refreshed, already_set, failed = [], 0, []
+        # 少量并发避免全库数千首曲目串行等待，同时限制对飞牛服务的压力。
+        if with_time:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for status, detail in pool.map(write_year, with_time):
+                    if status == "refreshed":
+                        refreshed.append(detail)
+                    elif status == "already_set":
+                        already_set += 1
+                    elif detail:
+                        failed.append(detail)
+
+        return {
+            "requested": len(guids),
+            "found": len(rows),
+            "with_time_year": len(with_time),
+            "without_time_year": without_time,
+            "already_set": already_set,
+            "refreshed": len(refreshed),
+            "failed_count": len(failed),
+            "failed": failed[:50],
+            "items": refreshed[:50],
         }
 
     def diagnose(self, ctx: PatchContext | None = None) -> dict:
@@ -1887,6 +2198,44 @@ class MusicArtistEnhancer(Patch):
                 logger.exception("元数据差异检测失败")
                 return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+        # GET /missing-years: 只检查曲库中年份为空的曲目和歌曲内嵌时间标签（只读）
+        if path == "/missing-years" and method == "GET":
+            after_id = (body or {}).get("after_id")
+            try:
+                after_id = int(after_id) if after_id not in (None, "") else None
+            except (TypeError, ValueError):
+                return 200, {"ok": False, "error": "after_id 必须是整数"}
+            try:
+                result = self.scan_missing_years(after_id)
+                return 200, {"ok": "error" not in result, "data": result,
+                             **({"error": result["error"]} if "error" in result else {})}
+            except Exception as exc:
+                logger.exception("缺失年份扫描失败")
+                return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        # GET /ingest-watermark: 只读获取扫描前曲目 ID 上界；新入库完成后用于精准补年份。
+        if path == "/ingest-watermark" and method == "GET":
+            try:
+                result = self.get_track_ingest_watermark()
+                return 200, {"ok": "error" not in result, "data": result,
+                             **({"error": result["error"]} if "error" in result else {})}
+            except Exception as exc:
+                logger.exception("入库边界读取失败")
+                return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        # POST /refresh-missing-years: 仅把歌曲内嵌时间写入原本为空的年份字段
+        # body: {"guids": [...], "token": "<music-token>"}
+        if path == "/refresh-missing-years" and method == "POST":
+            guids = list((body or {}).get("guids") or [])
+            token = str((body or {}).get("token") or "").strip()
+            try:
+                result = self.refresh_missing_years(guids, token)
+                return 200, {"ok": "error" not in result, "data": result,
+                             **({"error": result["error"]} if "error" in result else {})}
+            except Exception as exc:
+                logger.exception("缺失年份刷新失败")
+                return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
         # POST /refresh-metadata: 把选中曲目的元数据刷成文件内嵌标签的值
         # body: {"guids": [...], "token": "<music-token>"}
         # 令牌只在内存中转发给 127.0.0.1 的音乐服务，不落盘、不写日志。
@@ -1900,6 +2249,16 @@ class MusicArtistEnhancer(Patch):
             except Exception as exc:
                 logger.exception("元数据刷新失败")
                 return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        # GET /settings: 音乐网页脚本读取的开关（每次扫描结束时实时读取，改设置无需刷新音乐页）
+        if path == "/settings" and method == "GET":
+            def on(pid: str) -> bool:
+                return bool(_store.patch_state(pid).get("enabled"))
+            return 200, {"ok": True, "data": {
+                "cover_button": on("music-artist-cover") and _setting_enabled(
+                    _store.CONFIG.get("inject_web_button", True)),
+                "auto_fill_year": on("music-metadata-sync"),
+            }}
 
         # GET /status: 统计状态
         if path == "/status" and method == "GET":
@@ -1927,7 +2286,10 @@ class MusicArtistEnhancer(Patch):
         if path == "/align-album-artists" and method == "POST":
             try:
                 res = self.align_album_artists()
-                return 200, {"ok": bool(res.get("ok")), "data": res}
+                response = {"ok": bool(res.get("ok")), "data": res}
+                if not response["ok"] and res.get("error"):
+                    response["error"] = str(res["error"])
+                return 200, response
             except Exception as e:
                 return 500, {"error": str(e)}
 
@@ -2021,6 +2383,3 @@ class MusicArtistEnhancer(Patch):
                 return 500, {"error": str(e)}
 
         return None
-
-
-register(MusicArtistEnhancer)

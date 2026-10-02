@@ -167,7 +167,30 @@ status() {
     return 1
 }
 
+# 确保 fntools 命令在 PATH 中可用。
+# config/resource 的 usr-local-linker 由平台维护，但实测升级后链接可能缺失，
+# 因此只在正式安装位置、以 root 运行时自行补上；不会覆盖指向其他程序的同名文件。
+ensure_cli_link() {
+    local link="/usr/local/bin/fntools" target="${SERVER_DIR}/bin/fntools"
+    [ "$(id -u)" = "0" ] || return 0
+    [ -d /usr/local/bin ] && [ -f "${target}" ] || return 0
+    case "${SERVER_DIR}" in
+        /usr/local/apps/*|/var/apps/*) ;;
+        *) return 0 ;;
+    esac
+    if [ -L "${link}" ]; then
+        case "$(readlink "${link}")" in
+            *"/${APP_NAME}/"*) ;;
+            *) [ -e "${link}" ] && return 0 ;;
+        esac
+    elif [ -e "${link}" ]; then
+        return 0
+    fi
+    ln -sfn "${target}" "${link}" 2>/dev/null && log_msg "已链接命令行工具：${link} -> ${target}"
+}
+
 start_process() {
+    ensure_cli_link
     if status; then
         log_msg "已在运行 (pid=$(read_pid))，跳过启动"
         return 0

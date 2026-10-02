@@ -281,6 +281,7 @@ def is_polluted(body: str) -> bool:
 
 class PosterSearchAllLanguages(Patch):
     meta = PatchMeta(
+        group="media",
         id="poster-search-all-langs", name="海报搜索（飞牛 / TMDB / Fanart）",
         desc="飞牛原生海报默认合并中英文（自适应影视新版），保留中文元数据；另可切换 TMDB 所有语言与 Fanart 高清海报。",
         version="0.4.2", mode="inject", risk="medium", needs_root=True,
@@ -395,6 +396,15 @@ class PosterSearchAllLanguages(Patch):
                     ctx.write(path, data)
                 return ApplyResult(ok=True, message="已清除海报弹窗多源注入，恢复飞牛自带海报")
         return ApplyResult(ok=True, message="无需额外恢复")
+
+    def residue_free(self, ctx: PatchContext) -> bool | None:
+        files = self._candidates(ctx)
+        if len(files) != 1:
+            return None
+        text = self._read_text(files[0])
+        return not any(m in text for m in (
+            MARKER, IMAGE_MARKER, IMPORT_MARKER, PREVIEW_MARKER, OLD_IMAGE_MARKER,
+            PREVIOUS_IMAGE_MARKER, V4_IMAGE_MARKER, V5_IMAGE_MARKER, V6_IMAGE_MARKER))
 
     def _images(self, body: dict) -> tuple[dict, MediaClient, Any]:
         cfg = _store.CONFIG.all()

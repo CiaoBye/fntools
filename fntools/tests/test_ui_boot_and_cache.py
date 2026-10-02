@@ -117,10 +117,11 @@ class TestMusicEnhancerScript(unittest.TestCase):
             "缺少 aria-label，icon-only 按钮将无可访问名称",
         )
 
-    def test_artist_list_manage_button_is_preserved(self):
-        """歌手列表页的管理按钮不受本次改动影响。"""
-        self.assertIn("fn-mm-artists-icon-btn", self.script)
-        self.assertIn("fn-artist-manage-icon-btn", self.script)
+    def test_artist_manage_palette_button_is_removed(self):
+        """移除调色盘管理入口，并清理旧脚本遗留的 DOM 节点。"""
+        self.assertEqual(self.script.count("fn-mm-artists-icon-btn"), 1)
+        self.assertIn("if (staleManageBtn) staleManageBtn.remove();", self.script)
+        self.assertNotIn("fn-artist-manage-icon-btn", self.script)
 
 
 class TestPanelBootGuard(unittest.TestCase):
@@ -229,13 +230,18 @@ class TestPanelBootGuard(unittest.TestCase):
                       "左上角未渲染版本号")
         self.assertNotIn("· root", self.html, "版本徽标仍附带运行身份")
 
-    def test_patch_card_has_semantic_state_bar(self):
-        """卡片状态用语义色条表达，比单个小圆点更易整列扫读。"""
-        self.assertIn("state-bar", self.html, "卡片缺少状态色条")
-        self.assertIn("data-state=", self.html, "卡片未输出状态语义")
+    def test_feature_row_has_semantic_state(self):
+        """每个功能栏输出状态语义：已开启 / 未开启 / 异常 / 环境不支持，异常与不支持有明确标注。"""
+        self.assertIn('data-state="${state}"', self.html, "功能栏未输出状态语义")
+        rule = re.search(r"function rowState\(st\) \{(.*?)\n\}", self.html, re.S)
+        self.assertIsNotNone(rule, "缺少功能状态判定")
         for state in ("on", "off", "error", "unsupported"):
             with self.subTest(state=state):
-                self.assertIn(f'data-state="{state}"', self.html)
+                self.assertIn(f"'{state}'", rule.group(1))
+        self.assertIn('.feature-row[data-state="on"]', self.html)
+        self.assertIn('.feature-row[data-state="error"]', self.html)
+        self.assertIn("需处理", self.html)
+        self.assertIn("环境不支持", self.html)
 
     def test_version_drift_banner_and_restart(self):
         """装好新版本但服务仍是旧代码时，面板必须能提示并提供重启入口。

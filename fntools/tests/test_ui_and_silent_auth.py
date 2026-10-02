@@ -40,14 +40,31 @@ class UiAndSilentAuthTests(unittest.TestCase):
         self.assertNotIn("前端注入", content)
         self.assertNotIn("常驻服务", content)
 
-        # 5. 保留了极简单功能开关与紧凑概要栏
-        self.assertIn("data-act=\"toggle\"", content)
-        self.assertIn("summary-bar", content)
-        self.assertIn("stat-enabled", content)
+        # 5. 侧栏导航 + 一个功能一栏的列表，每栏保留功能开关
+        self.assertIn('data-act="toggle"', content)
+        self.assertIn('id="nav-groups"', content)
+        self.assertIn("feature-list", content)
+        self.assertNotIn("summary-bar", content, "旧的「系统功能扩展」汇总栏应已移除")
 
         # 6. 备份管理中包含单项删除与一键清理已回滚
         self.assertIn("btn-prune-reverted", content)
         self.assertIn("data-del-backup", content)
+
+    def test_patch_groups_cover_every_patch(self):
+        """功能页按分组展示：每个功能都要声明分组，面板的兜底表也要覆盖到。"""
+        import re
+        from core import patch as lifecycle
+        lifecycle.load_patches()
+        ui = (Path(__file__).resolve().parent.parent / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="nav-groups"', ui)
+        declared = set(re.findall(r"\{ id: '(\w+)', icon:", ui))
+        fallback = dict(re.findall(r"'([\w-]+)': '(media|music|docker)'", ui))
+        for p in lifecycle.all_patches():
+            if p.meta.hidden:          # 内部基础设施补丁不在面板出现
+                continue
+            self.assertIn(p.meta.group, declared, f"{p.meta.id} 未声明面板里存在的分组")
+            self.assertEqual(fallback.get(p.meta.id), p.meta.group, f"{p.meta.id} 的面板兜底分组不一致")
+            self.assertEqual(p.meta.to_dict()["group"], p.meta.group)
 
     def test_discover_local_token_safe_and_functional(self):
         with tempfile.TemporaryDirectory() as tmpdir:

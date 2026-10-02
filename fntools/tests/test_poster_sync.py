@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import shutil
+import atexit
 import json
 import os
 import sys
@@ -25,6 +27,8 @@ SERVER_DIR = Path(__file__).resolve().parent.parent / "app" / "server"
 sys.path.insert(0, str(SERVER_DIR))
 
 _TMP = Path(tempfile.mkdtemp(prefix="fntools-sync-"))
+# 进程退出时清理，避免每次部署都在 NAS 的 /tmp 留下目录。
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 os.environ.pop("TRIM_PKGVAR", None)
 os.environ["TRIM_PKGVAR"] = str(_TMP / "var")
 

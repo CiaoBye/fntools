@@ -89,8 +89,18 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "first_run_mode": "baseline",
     "save_local_artist_jpg": True,
     "inject_web_button": True,
+    # 飞牛音乐扫描完成后，自动从歌曲内嵌时间标签补齐新入库曲目的空缺年份
+    "music_auto_fill_year": True,
+    # Docker 图标库的本地缓存目录；留空则用数据目录下的 icon-cache。
+    # 下载过一次后，面板里的图标全部命中本地，不再逐张联网。
+    "icon_cache_dir": "",
+    # 自行下载的图标目录：把「图标名.png」放进去即可被直接使用（无需改名）。
+    # 适合用下载工具批量抓图标库的场景；留空则用数据目录下的 icons-local。
+    "icon_local_dir": "",
     # 个人 NAS 默认直接使用面板；需要共享访问控制时可在本机配置中启用。
     "require_admin_token": False,
+    # 免令牌模式下额外信任的访问域名（逗号分隔），IP 与本机主机名无需填写。
+    "allowed_hosts": "",
     "log_level": "info",
 })
 

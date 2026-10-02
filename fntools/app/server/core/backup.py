@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import gzip
 import hashlib
 import json
 import os
@@ -35,6 +36,17 @@ def sha256_file(path: Path) -> str:
         while chunk := fh.read(CHUNK):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _content_digest(path: Path) -> str | None:
+    """按解压后的内容取摘要：gzip 资源重新压缩后字节不同，但内容可能完全一致。"""
+    try:
+        raw = path.read_bytes()
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return hashlib.sha256(raw).hexdigest()
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return None
 
 
 def _now() -> str:
@@ -200,9 +212,15 @@ class BackupManager:
                    detail=f"backup_id={self.record.backup_id} items={len(self.record.items)}")
         return self.record
 
-    def rollback(self, *, force: bool = False) -> dict[str, Any]:
-        """按登记逆序还原所有路径。"""
-        result = {"restored": [], "removed": [], "skipped": [], "errors": []}
+    def rollback(self, *, force: bool = False,
+                 retain_if: Any = None) -> dict[str, Any]:
+        """按登记逆序还原所有路径。
+
+        retain_if(item, path) 返回 True 时，发生漂移的文件保持现状并视为已完成：
+        用于补丁已精确移除自身改动、文件中仍保留其他补丁改动的场景。
+        """
+        result = {"restored": [], "removed": [], "skipped": [], "errors": [],
+                  "retained": []}
         completed = set(self.record.rollback_completed)
         for index in range(len(self.record.items) - 1, -1, -1):
             if index in completed:
@@ -251,13 +269,15 @@ class BackupManager:
                         # 覆盖了前端资源），此时用旧备份还原会把新版本冲掉。
                         drift = self._drifted_restore(item, p)
                         if drift and not force:
+                            if retain_if is not None and retain_if(item, p):
+                                result["retained"].append(str(p))
+                                completed.add(index)
+                                continue
                             result["skipped"].append({"path": str(p), "reason": drift})
                             continue
                         src = env.BACKUP_DIR / item.blob
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src, p)
-                        if item.mode:
-                            os.chmod(p, int(item.mode, 8))
+                        atomic_write(p, src.read_bytes(),
+                                     mode=int(item.mode, 8) if item.mode else None)
                         result["restored"].append(str(p))
                         completed.add(index)
                     else:
@@ -307,6 +327,11 @@ class BackupManager:
             # 直接将它视为可恢复，避免把已完成的清理误判为外部漂移。
             if item.sha256 and sha256_file(p) == item.sha256:
                 return None
+            # 内容与备份原文一致、仅压缩字节不同，还原原始字节是安全的。
+            if item.blob:
+                original = _content_digest(env.BACKUP_DIR / item.blob)
+                if original and original == _content_digest(p):
+                    return None
             if not item.after_sha256:
                 # 没有应用后记录（旧备份）→ 无法判断，保持原有行为
                 return None
@@ -353,6 +378,54 @@ def rollback_all(force: bool = False) -> list[dict[str, Any]]:
     return results
 
 
+def retire_superseded(patch_id: str, keep_id: str | None) -> int:
+    """把同一补丁中已被 keep_id 取代的未回滚记录标记为已退役。
+
+    重新应用补丁时，状态只引用当前恢复点；旧记录的「原文」是中间注入状态
+    或已被应用升级换掉的旧资源，保留为未回滚会让一键回滚/卸载误还原旧文件。
+    """
+    if not keep_id or find_record(keep_id) is None:
+        return 0
+    count = 0
+    for rec in list_records():
+        # 只处理补丁启用事务产生的记录；封面更换等功能性操作的恢复点各自独立。
+        if (rec.patch_id != patch_id or rec.backup_id == keep_id or
+                rec.reverted or not rec.applied or
+                not str(rec.reason or "").startswith("apply ")):
+            continue
+        rec.reverted = True
+        rec.reverted_at = _now()
+        rec.meta["superseded_by"] = keep_id
+        rec.save()
+        count += 1
+        _log.audit("backup.retire", patch=patch_id,
+                   detail=f"backup_id={rec.backup_id} superseded_by={keep_id}")
+    return count
+
+
+def gc_blobs() -> int:
+    """删除不再被任何备份记录引用的内容块。"""
+    blob_root = env.BACKUP_DIR / "blobs"
+    if not blob_root.is_dir():
+        return 0
+    referenced = {item.blob for rec in list_records() for item in rec.items
+                  if item.blob and item.kind == "file"}
+    removed = 0
+    for blob in blob_root.glob("*/*"):
+        rel = str(blob.relative_to(env.BACKUP_DIR))
+        if rel in referenced or not blob.is_file():
+            continue
+        # 刚写入、尚未提交记录的块属于进行中的事务，暂不回收。
+        try:
+            if time.time() - blob.stat().st_mtime < 3600:
+                continue
+            blob.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def prune(keep_days: int = 30) -> int:
     """清理过期备份。"""
     cutoff = time.time() - keep_days * 86400
@@ -381,6 +454,7 @@ def delete_record(backup_id: str) -> bool:
         if rec.path.exists():
             rec.path.unlink()
         _log.audit("backup.delete", patch=rec.patch_id, detail=f"backup_id={backup_id}")
+        gc_blobs()
         return True
     except OSError as exc:
         _log.error(f"删除备份记录 {backup_id} 失败：{exc}")
@@ -397,21 +471,42 @@ def delete_reverted_records() -> int:
     return removed
 
 
-def write_file_tracked(mgr: BackupManager, path: str | os.PathLike, content: str | bytes,
-                       *, mode: int | None = None) -> None:
-    """受管写文件：先备份，再原子替换写。"""
+def _copy_xattrs(src: Path, dest: str) -> None:
+    """尽力复制扩展属性（含 POSIX ACL），原子替换后保持原文件的访问控制。"""
+    if not hasattr(os, "listxattr"):
+        return
+    try:
+        names = os.listxattr(src)
+    except OSError:
+        return
+    for name in names:
+        try:
+            os.setxattr(dest, name, os.getxattr(src, name))
+        except OSError:
+            continue
+
+
+def atomic_write(path: str | os.PathLike, content: str | bytes,
+                 *, mode: int | None = None) -> None:
+    """原子替换写文件，并保留原文件的权限、属主与 ACL。"""
     p = Path(path)
-    mgr.track(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode("utf-8") if isinstance(content, str) else content
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".fntools-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        if mode is not None:
+        if p.exists() and not p.is_symlink():
+            st = p.stat()
+            if hasattr(os, "chown"):
+                try:
+                    os.chown(tmp_name, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+            _copy_xattrs(p, tmp_name)
+            os.chmod(tmp_name, mode if mode is not None else st.st_mode & 0o7777)
+        elif mode is not None:
             os.chmod(tmp_name, mode)
-        elif p.exists():
-            os.chmod(tmp_name, p.stat().st_mode & 0o7777)
         os.replace(tmp_name, p)
     except OSError:
         try:
@@ -419,6 +514,13 @@ def write_file_tracked(mgr: BackupManager, path: str | os.PathLike, content: str
         except OSError:
             pass
         raise
+
+
+def write_file_tracked(mgr: BackupManager, path: str | os.PathLike, content: str | bytes,
+                       *, mode: int | None = None) -> None:
+    """受管写文件：先备份，再原子替换写。"""
+    mgr.track(Path(path))
+    atomic_write(path, content, mode=mode)
 
 
 def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os.PathLike,

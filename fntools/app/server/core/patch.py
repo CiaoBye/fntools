@@ -57,13 +57,18 @@ class PatchMeta:
     config_schema: dict = field(default_factory=dict)
     docs: str = ""
     default_enabled: bool = False
+    # 面板分组：media（影视）| music（音乐）；新增其他应用的功能时加新分组即可
+    group: str = ""
+    # 内部基础设施补丁：不在面板列出，由其他功能按需启停（如音乐网页加载器）
+    hidden: bool = False
 
     def to_dict(self) -> dict:
         return {
             "id": self.id, "name": self.name, "desc": self.desc, "version": self.version,
             "reversible": self.reversible, "needs_root": self.needs_root, "risk": self.risk,
             "mode": self.mode, "config_schema": self.config_schema, "docs": self.docs,
-            "default_enabled": self.default_enabled,
+            "default_enabled": self.default_enabled, "group": self.group,
+            "hidden": self.hidden,
             "requires_bins": self.requires_bins, "requires_modules": self.requires_modules,
             "requires_paths": self.requires_paths,
         }
@@ -155,6 +160,14 @@ class Patch:
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
         """应用后校验是否真的生效。"""
         return True, ""
+
+    def residue_free(self, ctx: PatchContext) -> bool | None:
+        """revert 之后本补丁是否已在目标文件中不留任何痕迹。
+
+        返回 True 时，文件级回滚遇到「其他补丁仍在同一文件中的改动」会保留现状，
+        而不是报告漂移；None 表示无法判断，继续按严格的文件级回滚处理。
+        """
+        return None
 
     def on_start(self, ctx: PatchContext) -> None:
         """服务启动时调用（常驻型补丁在这里注册定时任务/监听器）。"""
@@ -318,6 +331,15 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
             if (old_items.keys() == new_items.keys() and
                     all(new_items[path].sha256 == item.after_sha256
                         for path, item in old_items.items())):
+                # 本次只是在旧恢复点之上重写注入：把「应用后」状态合并进旧记录，
+                # 并丢弃本次记录（它的原文只是上一版注入），避免留下孤儿记录。
+                for path, item in old_items.items():
+                    fresh = new_items[path]
+                    item.after_sha256 = fresh.after_sha256
+                    item.after_size = fresh.after_size
+                    item.after_mtime = fresh.after_mtime
+                old.save()
+                _backup.delete_record(ctx.backup.record.backup_id)
                 result.backup_id = old_id
 
     rollback_ok = True
@@ -340,6 +362,12 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
             result.backup_id = ctx.backup.record.backup_id
             result.message += f"；自动回滚失败：{exc}"
             _log.error(result.message, tag=patch.meta.id)
+
+    if result.ok and not dry_run and result.backup_id:
+        try:
+            _backup.retire_superseded(patch.meta.id, result.backup_id)
+        except Exception as exc:
+            _log.warn(f"整理旧备份记录失败：{exc}", tag=patch.meta.id)
 
     if not dry_run:
         _store.set_patch_state(patch.meta.id,
@@ -381,7 +409,17 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
             mgr = _backup.BackupManager.__new__(_backup.BackupManager)
             mgr.record = rec
             mgr._counter = 0
-            rolled_back = mgr.rollback(force=force)
+            retain_if = None
+            if result.ok and not dry_run:
+                try:
+                    clean = patch.residue_free(ctx) is True
+                except Exception:
+                    clean = False
+                if clean:
+                    # 本补丁已精确移除自身注入；同一文件里剩下的是其他补丁的改动，
+                    # 整文件还原会把它们一起抹掉，因此保留现状。
+                    retain_if = lambda item, path: True  # noqa: E731
+            rolled_back = mgr.rollback(force=force, retain_if=retain_if)
             if rolled_back["skipped"] or rolled_back["errors"]:
                 rollback_pending = True
                 result.ok = False
@@ -397,9 +435,30 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
         detail += (f" | 文件回滚 还原{len(rolled_back['restored'])} "
                    f"删除{len(rolled_back['removed'])} 跳过{len(rolled_back['skipped'])} "
                    f"错误{len(rolled_back['errors'])}")
+        if rolled_back.get("retained"):
+            detail += f" 保留其他补丁改动{len(rolled_back['retained'])}"
     _log.audit("patch.disable.done", patch=patch.meta.id,
                result="ok" if result.ok else "fail",
                detail=f"{detail} ({time.time() - t0:.2f}s)")
     if rolled_back:
         result.message = detail
     return result
+
+
+def rollback_everything(*, force: bool = False) -> dict:
+    """停用所有已启用补丁并回滚剩余备份；面板「全部还原」与卸载共用。"""
+    disabled = []
+    for p in all_patches():
+        try:
+            state = _store.patch_state(p.meta.id)
+            st = status_of(p)
+            if state.get("enabled") or st.enabled:
+                outcome = disable(p, force=force)
+                disabled.append({"id": p.meta.id, **outcome.to_dict()})
+        except Exception as exc:
+            _log.error(f"全部还原停用补丁 {p.meta.id} 失败：{exc}")
+            disabled.append({"id": p.meta.id, "ok": False, "message": str(exc)})
+    results = _backup.rollback_all(force=force)
+    complete = all(r.get("ok") for r in disabled) and all(
+        not (r.get("skipped") or r.get("errors")) for r in results)
+    return {"ok": complete, "disabled": disabled, "results": results}

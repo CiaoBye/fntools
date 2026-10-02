@@ -53,19 +53,15 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             env_patch.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
-    def test_web_button_drift_only_when_requested(self):
-        settings = {"db_path": str(self.db_path), "cover_root": str(self.cover_root),
-                    "web_html": str(self.html_path), "inject_web_button": True}
+    def test_loader_health_follows_injection(self):
+        """网页加载器开启却没挂上（被音乐升级覆盖）时报告异常，挂上后恢复健康。"""
+        settings = {"db_path": str(self.db_path), "web_html": str(self.html_path)}
         with patch("patches.music_artist_enhancer._store.patch_state",
                    return_value={"enabled": True}):
             missing = self.patch.check(PatchContext(settings=settings))
             self.assertTrue(missing.enabled)
             self.assertFalse(missing.healthy)
             self.assertFalse(missing.details["is_injected"])
-            settings["inject_web_button"] = False
-            disabled = self.patch.check(PatchContext(settings=settings))
-            self.assertTrue(disabled.healthy)
-            settings["inject_web_button"] = True
             self.html_path.write_text(self.html_path.read_text() + HTML_MARKER_START)
             restored = self.patch.check(PatchContext(settings=settings))
             self.assertTrue(restored.healthy)
@@ -462,16 +458,10 @@ class TestMusicArtistEnhancer(unittest.TestCase):
         self.assertIn(HTML_MARKER_START, html_after)
         self.assertIn("18080/api/patch-custom/music-artist-enhancer/script.js", html_after)
 
-        # 设置关闭时重新应用，必须清除已经注入的脚本。
-        disabled_ctx = PatchContext(
-            dry_run=False,
-            settings={**ctx.settings, "inject_web_button": False},
-        )
-        disabled = self.patch.apply(disabled_ctx)
-        self.assertTrue(disabled.ok)
-        self.assertNotIn(HTML_MARKER_START, self.html_path.read_text(encoding="utf-8"))
+        # 重复应用不会重复注入
+        self.assertTrue(self.patch.apply(ctx).ok)
+        self.assertEqual(self.html_path.read_text(encoding="utf-8").count(HTML_MARKER_START), 1)
 
-        self.patch.apply(ctx)
         # Revert
         rev_res = self.patch.revert(ctx)
         self.assertTrue(rev_res.ok)
@@ -612,6 +602,69 @@ class TestMusicArtistEnhancer(unittest.TestCase):
         with sqlite3.connect(str(self.db_path)) as conn:
             self.assertEqual(conn.execute(
                 "SELECT name FROM artist WHERE id = 3").fetchone()[0], "待入库歌手")
+
+    def test_align_api_surfaces_pending_restore_error(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("""CREATE TABLE _fntools_align_journal (
+                kind TEXT NOT NULL, row_key TEXT NOT NULL,
+                before_json TEXT NOT NULL, after_json TEXT NOT NULL,
+                PRIMARY KEY (kind, row_key))""")
+            before_links = list(conn.execute(
+                "SELECT track_id, artist_id FROM track_artist ORDER BY track_id, artist_id"))
+
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            status, response = self.patch.handle_request(
+                "POST", "/align-album-artists", {})
+
+        self.assertEqual(status, 200)
+        self.assertFalse(response["ok"])
+        self.assertEqual(
+            response["error"], "已有待还原的歌手对齐记录，请先还原后再对齐")
+        self.assertEqual(response["data"]["error"], response["error"])
+        with sqlite3.connect(str(self.db_path)) as conn:
+            after_links = list(conn.execute(
+                "SELECT track_id, artist_id FROM track_artist ORDER BY track_id, artist_id"))
+        self.assertEqual(after_links, before_links, "冲突被拒绝时不应改动歌手关联")
+
+    def test_align_preserves_legacy_snapshot_and_adds_revertible_journal(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("INSERT INTO artist (id, guid, name) VALUES (3, 'legacy-test', '客串')")
+            conn.execute(
+                "INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (201, 3, 1)")
+            conn.execute(
+                "CREATE TABLE _fntools_backup_track_artist AS SELECT * FROM track_artist")
+            conn.execute(
+                "CREATE TABLE _fntools_backup_artist AS SELECT * FROM artist")
+            legacy_tracks = list(conn.execute(
+                "SELECT * FROM _fntools_backup_track_artist ORDER BY rowid"))
+            legacy_artists = list(conn.execute(
+                "SELECT * FROM _fntools_backup_artist ORDER BY rowid"))
+
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            result = self.patch.align_album_artists()
+        self.assertTrue(result["ok"], result)
+
+        with sqlite3.connect(str(self.db_path)) as conn:
+            self.assertGreater(conn.execute(
+                "SELECT COUNT(*) FROM _fntools_align_journal").fetchone()[0], 0)
+            self.assertEqual(list(conn.execute(
+                "SELECT * FROM _fntools_backup_track_artist ORDER BY rowid")), legacy_tracks)
+            self.assertEqual(list(conn.execute(
+                "SELECT * FROM _fntools_backup_artist ORDER BY rowid")), legacy_artists)
+
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            reverted = self.patch.revert_album_artists()
+        self.assertTrue(reverted["ok"], reverted)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            names = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertNotIn("_fntools_align_journal", names)
+            self.assertIn("_fntools_backup_track_artist", names)
+            self.assertIn("_fntools_backup_artist", names)
+            self.assertEqual(list(conn.execute(
+                "SELECT * FROM _fntools_backup_track_artist ORDER BY rowid")), legacy_tracks)
+            self.assertEqual(list(conn.execute(
+                "SELECT * FROM _fntools_backup_artist ORDER BY rowid")), legacy_artists)
 
     def test_revert_skips_track_changed_after_alignment(self):
         with sqlite3.connect(str(self.db_path)) as conn:

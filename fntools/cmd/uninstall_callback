@@ -36,6 +36,13 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
         echo "！注意：补丁可能仍处于已应用状态，恢复系统请重新安装本应用后再执行 rollback-all"
     fi
 
+    # 移除指向本应用的命令行链接（不动同名的其他程序）
+    if [ -L /usr/local/bin/fntools ]; then
+        case "$(readlink /usr/local/bin/fntools)" in
+            *"/${APP_NAME}/"*) rm -f /usr/local/bin/fntools && echo "已移除命令行链接 /usr/local/bin/fntools" ;;
+        esac
+    fi
+
     # 清理外部残留的 systemd 服务
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop fntools.service 2>/dev/null || true

@@ -1,4 +1,6 @@
 """飞牛影视前端上传及编辑契约回归；无需 NAS 或网络端口。"""
+import shutil
+import atexit
 import copy
 import os
 import sys
@@ -10,7 +12,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app/server'))
-os.environ.setdefault('TRIM_PKGVAR', tempfile.mkdtemp(prefix='fntools-contract-'))
+if 'TRIM_PKGVAR' not in os.environ:
+    os.environ['TRIM_PKGVAR'] = tempfile.mkdtemp(prefix='fntools-contract-')
+    atexit.register(shutil.rmtree, os.environ['TRIM_PKGVAR'], ignore_errors=True)
 from clients.media import ApiResponse, MediaClient
 from patches.emby_poster_sync import EmbyPosterSync
 

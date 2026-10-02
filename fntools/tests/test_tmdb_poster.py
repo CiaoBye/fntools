@@ -1,8 +1,10 @@
+import atexit
 import json, os, sys, tempfile, unittest, subprocess, shutil
 from pathlib import Path
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app/server'))
 os.environ['TRIM_PKGVAR']=tempfile.mkdtemp(prefix='fntools-tmdb-test-')
+atexit.register(shutil.rmtree, os.environ['TRIM_PKGVAR'], ignore_errors=True)
 from clients.tmdb import TmdbClient, TmdbError
 from clients.media import ApiResponse
 from patches.poster_search_all_langs import PosterSearchAllLanguages, prepare_image_transform, make_image_call

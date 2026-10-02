@@ -208,18 +208,22 @@ def cmd_rollback(args) -> int:
 
 
 def cmd_rollback_all(args) -> int:
-    results = _backup.rollback_all(force=args.force)
-    if not results:
-        print(_c("没有需要回滚的补丁", "d"))
-        return 0
-    for r in results:
+    # 与面板「全部还原」一致：先让各补丁执行自身 revert（含非文件改动），再回滚剩余备份。
+    _load()
+    outcome = _patch.rollback_everything(force=args.force)
+    for d in outcome["disabled"]:
+        tag = _c("成功", "g") if d.get("ok") else _c("未完成", "y")
+        print(f"停用 {d['id']}: [{tag}] {d.get('message', '')}")
+    for r in outcome["results"]:
         print(f"{r['patch_id']} ({r['backup_id']}): 还原 {len(r['restored'])}，"
               f"删除 {len(r['removed'])}，跳过 {len(r['skipped'])}，错误 {len(r['errors'])}")
         for item in r["skipped"]:
             print(_c(f"  跳过: {item['path']} —— {item['reason']}", "y"))
         for item in r["errors"]:
             print(_c(f"  错误: {item['path']} —— {item['error']}", "r"))
-    return 1 if any(r["skipped"] or r["errors"] for r in results) else 0
+    if not outcome["disabled"] and not outcome["results"]:
+        print(_c("没有需要回滚的补丁", "d"))
+    return 0 if outcome["ok"] else 1
 
 
 def cmd_config(args) -> int:
@@ -237,7 +241,8 @@ def cmd_config(args) -> int:
     cfg = _store.CONFIG.all()
     for k in sorted(cfg):
         v = cfg[k]
-        if k in {"emby_token", "media_token"} and isinstance(v, str) and v:
+        if k in {"emby_token", "media_token", "tmdb_token", "fanart_token",
+                 "webhook_token"} and isinstance(v, str) and v:
             v = f"{v[:4]}****{v[-4:]}"
         print(f"  {k} = {v}")
     return 0
