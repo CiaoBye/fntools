@@ -1887,7 +1887,7 @@ async function loadBackups() {
     <td>
       <div class="row" style="gap:6px">
         ${b.reverted ? '' : `<button class="btn btn-sm danger" data-rb="${esc(b.backup_id)}">回滚</button>`}
-        <button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(b.applied && !b.reverted)}" title="删除此备份记录">删除</button>
+        <button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>
       </div>
     </td>
   </tr>`).join('');

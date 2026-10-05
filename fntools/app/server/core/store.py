@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import threading
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import env
+from .locking import STATE as _LOCK
 
-_LOCK = threading.RLock()
 
 
 def _load(path: Path) -> dict:
@@ -22,13 +22,18 @@ def _load(path: Path) -> dict:
 
 def _save(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".fntools-state-", suffix=".tmp")
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, ensure_ascii=False, indent=2)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 class Store:
@@ -119,4 +124,17 @@ def set_patch_state(patch_id: str, **kw) -> None:
         patches = data.setdefault("patches", {})
         cur = patches.setdefault(patch_id, {})
         cur.update(kw)
+        _save(STATE.path, data)
+
+
+def update_patch_mapping(patch_id: str, field: str, key: str, entry: Any) -> None:
+    """Update one mapping entry without losing concurrent entries."""
+    with _LOCK:
+        data = _load(STATE.path)
+        cur = data.setdefault("patches", {}).setdefault(patch_id, {})
+        mapping = cur.setdefault(field, {})
+        if entry is None:
+            mapping.pop(key, None)
+        else:
+            mapping[key] = entry
         _save(STATE.path, data)

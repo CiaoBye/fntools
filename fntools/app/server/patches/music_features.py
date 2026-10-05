@@ -70,27 +70,29 @@ def loader_needed(overrides: dict[str, bool] | None = None) -> bool:
     return bool(cover or metadata)
 
 
-def sync_web_loader(overrides: dict[str, bool] | None = None) -> str:
-    """按当前开关挂载或移除飞牛音乐网页脚本；返回给用户看的一句话结果（可为空）。"""
+def sync_web_loader(overrides: dict[str, bool] | None = None) -> ApplyResult:
+    """按当前开关挂载或移除网页脚本，并向调用功能传播依赖失败。"""
     loader = _patch.get(LOADER_ID)
     if loader is None:
-        return ""
+        return ApplyResult(ok=False, message="网页脚本同步失败：未找到音乐网页加载器")
     need = loader_needed(overrides)
     active = _enabled(LOADER_ID)
     try:
         if need:
             injected = bool(_patch.status_of(loader).details.get("is_injected"))
             if active and injected:
-                return ""
+                return ApplyResult(ok=True)
             res = _patch.enable(loader)
         elif active:
             res = _patch.disable(loader)
         else:
-            return ""
+            return ApplyResult(ok=True)
     except Exception as exc:
         _log.error(f"同步飞牛音乐网页脚本失败：{exc}", tag="music")
-        return f"网页脚本同步失败：{exc}"
-    return res.message if res.ok else f"网页脚本同步失败：{res.message}"
+        return ApplyResult(ok=False, message=f"网页脚本同步失败：{exc}")
+    if not res.ok:
+        res.message = f"网页脚本同步失败：{res.message}"
+    return res
 
 
 def migrate_from_single_patch() -> None:
@@ -117,9 +119,12 @@ class _MusicFeature(Patch):
 
     def _sync(self, ctx: PatchContext, enabled: bool, result: ApplyResult) -> ApplyResult:
         if self.uses_web and not ctx.dry_run:
-            note = sync_web_loader({self.meta.id: enabled})
-            if note:
-                result.actions.append(note)
+            synced = sync_web_loader({self.meta.id: enabled})
+            if synced.message:
+                result.actions.append(synced.message)
+            if not synced.ok:
+                result.ok = False
+                result.message = synced.message
         return result
 
     def _web_state(self, ctx: PatchContext) -> bool:

@@ -87,6 +87,32 @@ class MusicFeatureTests(unittest.TestCase):
         self.assertNotIn(HTML_MARKER_START, self.html())
         self.assertEqual(self.settings()["cover_button"], False)
 
+    def test_loader_failure_does_not_enable_metadata_feature(self):
+        self.fixture.html_path.write_text('<html><body>missing closing body', encoding='utf-8')
+        result = lifecycle.enable(self.metadata)
+        self.assertFalse(result.ok)
+        self.assertIn("网页脚本同步失败", result.message)
+        self.assertFalse(store.patch_state(mf.METADATA_ID).get("enabled"))
+        self.assertFalse(store.patch_state(mf.LOADER_ID).get("enabled"))
+        self.assertFalse(self.settings()["auto_fill_year"])
+        self.assertNotIn(HTML_MARKER_START, self.html())
+
+    def test_loader_exception_is_propagated_to_feature(self):
+        from unittest.mock import patch as mock_patch
+        with mock_patch.object(mf._patch, "status_of", side_effect=OSError("网页不可读")):
+            result = self.cover.apply(lifecycle.build_ctx(self.cover))
+        self.assertFalse(result.ok)
+        self.assertIn("网页不可读", result.message)
+
+    def test_loader_disable_failure_is_propagated(self):
+        from unittest.mock import patch as mock_patch
+        from core.patch import ApplyResult
+        self.assertTrue(lifecycle.enable(self.metadata).ok)
+        with mock_patch.object(mf._patch, "disable", return_value=ApplyResult(ok=False, message="文件还原失败")):
+            result = self.metadata.revert(lifecycle.build_ctx(self.metadata))
+        self.assertFalse(result.ok)
+        self.assertIn("文件还原失败", result.message)
+
     def add_duet_track(self):
         import sqlite3
         with sqlite3.connect(str(self.fixture.db_path)) as conn:

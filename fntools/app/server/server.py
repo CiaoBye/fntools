@@ -215,12 +215,15 @@ class Handler(BaseHTTPRequestHandler):
         "/api/fanart-preview",
     }
     POSTER_IMAGES_PATHS = CORS_ALLOWED_PATHS
+    COMPOSE_MAP_PATH = "/api/patch-custom/compose-icons/map"
     PUBLIC_API_PATHS = {"/api/health", "/api/auth/status", "/api/auth/session",
                         "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview",
-                        "/api/docker-icon"}
+                        "/api/docker-icon", "/api/patch-custom/compose-icons/script.js"}
 
     @classmethod
     def _is_cors_allowed(cls, path: str) -> bool:
+        if path == cls.COMPOSE_MAP_PATH:
+            return True
         if path in cls.CORS_ALLOWED_PATHS:
             return True
         if path.startswith("/api/patch-custom/music-artist-enhancer/"):
@@ -251,6 +254,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cors_origin(self, path: str = "") -> str | None:
         """根据路径返回允许的跨域来源。"""
+        if path == self.COMPOSE_MAP_PATH:
+            # Only this authenticated, read-only map is shared across fnOS
+            # ports. No icon assignment or other management API is included.
+            origin = self.headers.get("Origin", "")
+            try:
+                parsed = urllib.parse.urlsplit(origin)
+                requested = urllib.parse.urlsplit("//" + self.headers.get("Host", ""))
+                if (parsed.scheme in {"http", "https"} and parsed.hostname and
+                        parsed.hostname == requested.hostname and not parsed.username and
+                        not parsed.password and not parsed.path and not parsed.query and
+                        not parsed.fragment):
+                    return origin
+            except ValueError:
+                pass
+            return None
         return (self._poster_origin(
             music=path.startswith("/api/patch-custom/music-artist-enhancer/"))
             if self._is_cors_allowed(path) else None)
@@ -652,6 +670,7 @@ class Handler(BaseHTTPRequestHandler):
                     "backup_id": r.backup_id, "patch_id": r.patch_id,
                     "created_at": r.created_at, "reason": r.reason,
                     "items": len(r.items), "applied": r.applied, "reverted": r.reverted,
+                    "phase": r.phase,
                     "applied_at": r.applied_at, "reverted_at": r.reverted_at,
                 })
             return self.json(200, {"backups": recs})

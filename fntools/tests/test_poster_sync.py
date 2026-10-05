@@ -403,8 +403,10 @@ def _run_item_matching_strategy() -> tuple[int, int]:
     entries = [{"guid": "g4", "title": "别的名字", "trim_id": "tt777",
                 "path": "/other/挂载点/测试电影 (2024) {tmdbid=123}"}]
     r = p._find_media_item(mk(P), media, entries=entries)
-    ck("④ 路径末段目录名（trim_id 不符时）",
-       bool(r) and r["guid"] == "g4", str(r))
+    ck("④ 身份冲突时拒绝路径兜底", r is None, str(r))
+    entries[0].pop("trim_id")
+    r = p._find_media_item(mk(P), media, entries=entries)
+    ck("④b 缺少身份字段时允许唯一目录匹配", bool(r) and r["guid"] == "g4", str(r))
 
     # ⑤ 无匹配
     entries = [{"guid": "g5", "title": "其他电影", "trim_id": "tt555",

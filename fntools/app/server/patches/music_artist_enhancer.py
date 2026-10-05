@@ -1071,6 +1071,18 @@ class MusicArtistEnhancer(Patch):
              json.dumps(after, ensure_ascii=False)),
         )
 
+    @staticmethod
+    def _row_identity(row: dict) -> dict:
+        # 官方库的 GUID 不随元数据编辑变化；旧结构没有 GUID 时保守核对整行。
+        if row.get("guid"):
+            return {"id": row["id"], "guid": row["guid"]}
+        return dict(row)
+
+    def _require_identity(self, cur: sqlite3.Cursor, table: str, identity: dict) -> None:
+        rows = self._db_rows(cur, table, "WHERE id = ?", (identity["id"],))
+        if len(rows) != 1 or any(rows[0].get(k) != v for k, v in identity.items()):
+            raise ValueError(f"{table} 记录身份已变化，保留待还原记录")
+
     def align_album_artists(self) -> dict:
         """只记录并改动本次涉及的行，之后新增的媒体库数据不属于还原范围。"""
         db_path = self._find_music_db()
@@ -1117,7 +1129,13 @@ class MusicArtistEnhancer(Patch):
                                           "WHERE album_id = ? AND artist_id = ?",
                                           (aid, artist_id))[0]
                     self._journal(cur, "album_artist", f"{aid}:{artist_id}",
-                                  {"track_ids": track_ids}, added)
+                                  {"track_ids": track_ids,
+                                   "album_identity": self._row_identity(
+                                       self._db_rows(cur, "album", "WHERE id = ?", (aid,))[0]),
+                                   "artist_identity": self._row_identity(
+                                       self._db_rows(cur, "artist", "WHERE id = ?", (artist_id,))[0]),
+                                   "track_identities": [self._row_identity(row) for row in
+                                       self._db_rows(cur, "track", "WHERE album_id = ?", (aid,))]}, added)
 
             cur.execute("""
                 SELECT t.id, a.id
@@ -1150,6 +1168,12 @@ class MusicArtistEnhancer(Patch):
                 if not target_artists:
                     continue
                 before = self._db_rows(cur, "track_artist", "WHERE track_id = ?", (tid,))
+                artist_ids = {row["artist_id"] for row in before} | {artist_id for artist_id, _order in target_artists}
+                identities = {str(artist_id): self._row_identity(
+                    self._db_rows(cur, "artist", "WHERE id = ?", (artist_id,))[0])
+                    for artist_id in sorted(artist_ids)}
+                track_identity = self._row_identity(
+                    self._db_rows(cur, "track", "WHERE id = ?", (tid,))[0])
                 detached_artist_ids.update(row["artist_id"] for row in before)
                 cur.execute("DELETE FROM track_artist WHERE track_id = ?", (tid,))
                 for artist_id, order in target_artists:
@@ -1158,7 +1182,9 @@ class MusicArtistEnhancer(Patch):
                         (tid, artist_id, order),
                     )
                 after = self._db_rows(cur, "track_artist", "WHERE track_id = ?", (tid,))
-                self._journal(cur, "track_artist", str(tid), before, after)
+                self._journal(cur, "track_artist", str(tid),
+                              {"rows": before, "track_identity": track_identity,
+                               "artist_identities": identities}, after)
                 aligned_count += 1
 
             # 只清理本次对齐真正移走关联的歌手，保留原本就在库中但
@@ -1217,6 +1243,9 @@ class MusicArtistEnhancer(Patch):
                         json.loads(r["after_json"])) for r in cur.fetchall()]
             restored = 0
             skipped: list[dict[str, str]] = []
+            unresolved_artists: set[int] = set()
+            original_artists = {int(key): self._row_identity(before)
+                                for kind, key, before, _after in entries if kind == "artist"}
             # 先恢复可能被删的歌手，再恢复曲目关联，最后清理新补的专辑关联。
             for kind in ("artist", "track_artist", "album_artist"):
                 for entry_kind, key, before, after in entries:
@@ -1231,6 +1260,22 @@ class MusicArtistEnhancer(Patch):
                             elif current != [before]:
                                 raise ValueError("歌手 ID 已由其他数据占用")
                         elif kind == "track_artist":
+                            # 兼容旧版列表日志；新版额外核对主体和每位歌手的稳定身份。
+                            if isinstance(before, dict):
+                                self._require_identity(cur, "track", before["track_identity"])
+                                artist_identities = before["artist_identities"]
+                                for identity in artist_identities.values():
+                                    self._require_identity(cur, "artist", identity)
+                                before = before["rows"]
+                            else:
+                                artist_identities = {}
+                            for row in before:
+                                artist_id = row["artist_id"]
+                                if artist_id in unresolved_artists:
+                                    raise ValueError("关联歌手还原尚未完成")
+                                identity = artist_identities.get(str(artist_id)) or original_artists.get(artist_id)
+                                if identity:
+                                    self._require_identity(cur, "artist", identity)
                             cur.execute("SELECT 1 FROM track WHERE id = ?", (int(key),))
                             if not cur.fetchone():
                                 raise ValueError("曲目已被删除")
@@ -1248,6 +1293,11 @@ class MusicArtistEnhancer(Patch):
                                                     "WHERE album_id = ? AND artist_id = ?",
                                                     (album_id, artist_id))
                             if current == [after]:
+                                if "album_identity" in before:
+                                    self._require_identity(cur, "album", before["album_identity"])
+                                    self._require_identity(cur, "artist", before["artist_identity"])
+                                    for identity in before["track_identities"]:
+                                        self._require_identity(cur, "track", identity)
                                 cur.execute("SELECT id FROM track WHERE album_id = ? ORDER BY id",
                                             (album_id,))
                                 track_ids = [r[0] for r in cur.fetchall()]
@@ -1275,6 +1325,8 @@ class MusicArtistEnhancer(Patch):
                     except (ValueError, sqlite3.Error) as exc:
                         cur.execute("ROLLBACK TO SAVEPOINT fntools_revert_row")
                         cur.execute("RELEASE SAVEPOINT fntools_revert_row")
+                        if kind == "artist":
+                            unresolved_artists.add(int(key))
                         skipped.append({"kind": kind, "id": key, "reason": str(exc)})
 
             cur.execute("SELECT COUNT(*) FROM _fntools_align_journal")

@@ -50,6 +50,7 @@ class EmbyPosterSync(Patch):
              "「本地换了海报但飞牛影视不变」的问题。支持 Webhook 实时触发与定时兜底。",
         version="0.1.0",
         mode="service",
+        file_recovery_required=False,
         risk="medium",
         needs_root=False,
         reversible=True,
@@ -235,9 +236,13 @@ class EmbyPosterSync(Patch):
                            warnings=warnings)
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
-        # Wait for any in-flight webhook to finish before reporting disabled.
+        if ctx.dry_run:
+            return ApplyResult(ok=True, message="（预演）停止海报同步")
+        # Cancel before waiting on the shared sync lock, so a long poll can
+        # stop between downloads/writes instead of finishing the whole library.
+        if not self._stop_worker():
+            return ApplyResult(ok=False, message="正在等待同步请求结束，尚未完成停用，请稍后重试")
         with self._webhook_lock:
-            self._stop_worker()
             _store.set_patch_state(self.meta.id, enabled=False)
         return ApplyResult(ok=True, message="海报同步已停用（已同步的远端图片不会自动恢复）")
 
@@ -262,17 +267,22 @@ class EmbyPosterSync(Patch):
             self._start_worker()
             # 服务重启后立刻复查一次（补丁运行期间可能发生变更），
             # 让用户不必等满一个轮询周期才看到效果。
-            threading.Timer(5.0, self._initial_scan).start()
+            timer = threading.Timer(5.0, self._initial_scan, args=(self._stop_flag,))
+            timer.daemon = True
+            EmbyPosterSync._startup_timer = timer
+            timer.start()
 
     def on_stop(self, ctx: PatchContext) -> None:
         self._stop_worker()
 
-    def _initial_scan(self) -> None:
+    def _initial_scan(self, stop: threading.Event | None = None) -> None:
         try:
+            if stop is not None and stop.is_set():
+                return
             cfg = _store.CONFIG.all()
             if not cfg.get("emby_token"):
                 return
-            result = self.poll_once()
+            result = self.poll_once(stop=stop)
             if result.get("changed"):
                 _log.info(f"启动复查：检查 {result['checked']}，"
                           f"变化 {result['changed']}，已同步 {len(result['synced'])}",
@@ -283,24 +293,41 @@ class EmbyPosterSync(Patch):
     # ---- 工作线程（轮询兜底） ------------------------------------------------
     _thread: threading.Thread | None = None
     _stop_flag: threading.Event | None = None
+    _startup_timer: threading.Timer | None = None
+    _worker_lock = threading.RLock()
 
     def _start_worker(self) -> None:
         cls = EmbyPosterSync
-        if cls._thread and cls._thread.is_alive():
-            return
-        cls._stop_flag = threading.Event()
-        cls._thread = threading.Thread(target=self._poll_loop,
-                                       args=(cls._stop_flag,), daemon=True,
-                                       name="fntools-poster-poll")
-        cls._thread.start()
+        with cls._worker_lock:
+            if cls._thread and cls._thread.is_alive():
+                if cls._stop_flag and cls._stop_flag.is_set():
+                    raise RuntimeError("上次同步线程尚未退出，请稍后重试启用")
+                return
+            cls._stop_flag = threading.Event()
+            cls._thread = threading.Thread(target=self._poll_loop,
+                                           args=(cls._stop_flag,), daemon=True,
+                                           name="fntools-poster-poll")
+            cls._thread.start()
         _log.info("海报同步轮询线程已启动", tag=self.meta.id)
 
-    def _stop_worker(self) -> None:
+    def _stop_worker(self) -> bool:
         cls = EmbyPosterSync
-        if cls._stop_flag:
-            cls._stop_flag.set()
-        cls._thread = None
+        with cls._worker_lock:
+            if cls._startup_timer:
+                cls._startup_timer.cancel()
+                cls._startup_timer = None
+            if cls._stop_flag:
+                cls._stop_flag.set()
+            thread = cls._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=10)
+        with cls._worker_lock:
+            if thread and thread.is_alive():
+                return False
+            if cls._thread is thread:
+                cls._thread = None
         _log.info("海报同步轮询线程已停止", tag=self.meta.id)
+        return True
 
     def _poll_loop(self, stop: threading.Event) -> None:
         while not stop.is_set():
@@ -310,14 +337,23 @@ class EmbyPosterSync(Patch):
                 stop.wait(30)
                 continue
             try:
-                self.poll_once()
+                self.poll_once(stop=stop)
             except Exception as exc:
                 _log.error(f"轮询异常：{exc}", tag=self.meta.id)
             stop.wait(interval)
 
     # ---- 核心业务 -----------------------------------------------------------
     def poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False,
-                  force: bool = False) -> dict:
+                  force: bool = False, stop: threading.Event | None = None) -> dict:
+        with self._webhook_lock:
+            if stop is not None and stop.is_set():
+                return {"ok": False, "checked": 0, "changed": 0, "synced": [],
+                        "errors": [], "message": "同步已取消"}
+            return self._poll_once(dry_run=dry_run, ignore_first_run=ignore_first_run,
+                                   force=force, stop=stop)
+
+    def _poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False,
+                   force: bool = False, stop: threading.Event | None = None) -> dict:
         """扫描 Emby 的图片版本标记，与上次记录对比，变化则同步。
 
         ignore_first_run=True 时不做"首次只建基线"的抑制（供强制扫描使用）。
@@ -403,9 +439,15 @@ class EmbyPosterSync(Patch):
                                if key not in changed_ids})
         pending: list[str] = []
         for it in changed:
+            if stop is not None and stop.is_set():
+                result["ok"] = False
+                result["message"] = "同步已取消，未完成条目保留重试"
+                pending.extend(x.id for x in changed if x.id not in committed_seen)
+                break
             try:
+                kwargs = {"stop": stop} if stop is not None else {}
                 r = self.sync_item(it, cfg=cfg, emby=emby, media=media,
-                                   entries=media_entries, dry_run=dry_run)
+                                   entries=media_entries, dry_run=dry_run, **kwargs)
                 if r.get("synced"):
                     result["synced"].append({"id": it.id, "name": it.name,
                                              "images": r["synced"]})
@@ -479,7 +521,7 @@ class EmbyPosterSync(Patch):
 
     def sync_item(self, item: EmbyItem, *, cfg: dict, emby: EmbyClient,
                   media: MediaClient, entries: list[dict] | None = None,
-                  dry_run: bool = False) -> dict:
+                  dry_run: bool = False, stop: threading.Event | None = None) -> dict:
         """把单个条目的图片从 Emby 同步到飞牛影视。"""
         if not any(item.has_image(kind) for kind in (cfg.get("image_types") or ["Primary"])):
             return {"synced": [], "message": "Emby 侧无图片"}
@@ -497,6 +539,9 @@ class EmbyPosterSync(Patch):
         errors: list[str] = []
 
         for itype in image_types:
+            if stop is not None and stop.is_set():
+                errors.append("同步已取消")
+                break
             if not item.has_image(itype):
                 continue
             tag = item.tag_of(itype)
@@ -514,6 +559,10 @@ class EmbyPosterSync(Patch):
                 if dry_run:
                     synced.append(f"{itype}(dry-run)")
                     continue
+
+                if stop is not None and stop.is_set():
+                    errors.append("同步已取消，未上传或保存图片")
+                    break
 
                 source_url = emby.image_url(item.id, itype, tag=tag,
                                             max_width=int(cfg.get("max_width") or 2000))
@@ -591,9 +640,8 @@ class EmbyPosterSync(Patch):
         t = str(trim_id or "").strip().lower()
         if not t or not tmdb:
             return False
-        digits = t[2:] if t.startswith("tt") else t
-        digits = re.sub(r"\D", "", digits)
-        return bool(digits) and digits == str(tmdb).strip()
+        match = re.fullmatch(r"(?:tt)?\s*(\d+)", t)
+        return bool(match) and match.group(1) == str(tmdb).strip()
 
     def _find_media_item(self, item: EmbyItem, media: MediaClient,
                          entries: list[dict] | None = None) -> dict | None:
@@ -615,32 +663,46 @@ class EmbyPosterSync(Patch):
         tmdb = str(item.provider_ids.get("Tmdb") or "").strip()
         imdb = str(item.provider_ids.get("Imdb") or "").strip()
 
-        # 1) trim_id ↔ Tmdb
-        if tmdb:
-            for e in entries:
-                if self._tmdb_matches_trim(tmdb, str(e.get("trim_id") or "")):
-                    return e
-            # 退一步：路径/标题里带 {tmdbid=xxx}
-            needle = f"tmdbid={tmdb}"
-            for e in entries:
-                blob = f"{e.get('path') or ''} {self._entry_title(e)}"
-                if needle in blob:
-                    return e
+        def kind(value):
+            value = str(value or "").lower()
+            return {"movie": "movie", "series": "series", "tv": "series",
+                    "boxset": "collection", "collection": "collection",
+                    "season": "season", "episode": "episode"}.get(value, value)
 
-        # 2) imdb_id ↔ Imdb
-        if imdb:
-            for e in entries:
-                if str(e.get("imdb_id") or "").strip().lower() == imdb.lower():
-                    return e
+        source_kind = kind(item.item_type)
+        candidates = []
+        identities = {}
+        for entry in entries:
+            target_kind = kind(entry.get("type") or entry.get("category"))
+            if source_kind and target_kind and source_kind != target_kind:
+                continue
+            raw = str(entry.get("trim_id") or "").strip().lower()
+            match = re.fullmatch(r"(?:tt)?\s*(\d+)", raw)
+            ids = {match.group(1)} if match else set()
+            blob = f"{entry.get('path') or ''} {self._entry_title(entry)}"
+            ids.update(re.findall(r"(?i)(?<![\w])tmdbid=(\d+)(?!\d)", blob))
+            target_imdb = str(entry.get("imdb_id") or "").strip().lower()
+            if (tmdb and ids and ids != {tmdb}) or (imdb and target_imdb and target_imdb != imdb.lower()):
+                continue
+            candidates.append(entry)
+            identities[id(entry)] = (ids, target_imdb)
+
+        def unique(matches):
+            return matches[0] if len(matches) == 1 else None
+
+        strong = [entry for entry in candidates if
+                  (tmdb and tmdb in identities[id(entry)][0]) or
+                  (imdb and imdb.lower() == identities[id(entry)][1])]
+        if strong:
+            return unique(strong)
 
         want = (item.name or "").strip()
         if not want:
             return None
 
-        # 3) 标题完全相同
-        for e in entries:
-            if self._entry_title(e).strip() == want:
-                return e
+        exact = [e for e in candidates if self._entry_title(e).strip() == want]
+        if exact:
+            return unique(exact)
 
         # 4) 去掉年份括号后再比
         def strip_year(s: str) -> str:
@@ -648,16 +710,23 @@ class EmbyPosterSync(Patch):
 
         want_base = strip_year(want)
         if want_base:
-            for e in entries:
-                if strip_year(self._entry_title(e)) == want_base:
-                    return e
+            def title_year(title):
+                match = re.search(r"[\(（](\d{4})[\)）]\s*$", title)
+                return match.group(1) if match else ""
+            source_year = title_year(want)
+            matches = [e for e in candidates if strip_year(self._entry_title(e)) == want_base
+                       and not (source_year and title_year(self._entry_title(e)) and
+                                source_year != title_year(self._entry_title(e)))]
+            if matches:
+                return unique(matches)
 
         # 5) 路径末段目录名
         want_dir = self._norm(item.path).rsplit("/", 1)[-1] if item.path else ""
         if want_dir:
-            for e in entries:
-                if self._norm(e.get("path")).rsplit("/", 1)[-1] == want_dir:
-                    return e
+            matches = [e for e in candidates if
+                       self._norm(e.get("path")).rsplit("/", 1)[-1] == want_dir]
+            if matches:
+                return unique(matches)
 
         _log.info(f"影视中未匹配到条目：{item.name}"
                   f"（tmdb={tmdb or '-'}，影视条目 {len(entries)} 个）", tag=self.meta.id)

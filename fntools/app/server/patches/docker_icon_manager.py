@@ -34,6 +34,8 @@ from clients.icon_library import IconLibrary, IconLibraryError, is_png
 from core import backup as _backup
 from core import env as _env
 from core import store as _store
+from core import icon_recovery as _icon_recovery
+from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
 LOG = logging.getLogger("fntools.dockericons")
@@ -181,12 +183,7 @@ class DockerIconManager(Patch):
 
     @staticmethod
     def _save_assignment(slug: str, entry: dict[str, Any] | None) -> None:
-        assignments = dict(DockerIconManager._assignments())
-        if entry is None:
-            assignments.pop(slug, None)
-        else:
-            assignments[slug] = entry
-        _store.set_patch_state(PATCH_ID, assignments=assignments)
+        _store.update_patch_mapping(PATCH_ID, "assignments", slug, entry)
 
     # ---- 生命周期 -----------------------------------------------------------
     def check(self, ctx: PatchContext) -> PatchStatus:
@@ -274,6 +271,7 @@ class DockerIconManager(Patch):
         return True, ""
 
     # ---- 写入 ---------------------------------------------------------------
+    @operation_locked
     def _write_icon(self, slug: str, data: bytes, *, container: str,
                     source: str, name: str) -> dict[str, Any]:
         """把图标原子写入 fnOS 图标目录，并留下可还原的恢复点。"""
@@ -295,6 +293,7 @@ class DockerIconManager(Patch):
         if target.is_symlink():
             raise ValueError("目标图标文件是符号链接，出于安全考虑已拒绝覆盖")
         existed_before = target.exists()
+        previous = self._assignments().get(stem) or {}
 
         mgr = _backup.BackupManager(PATCH_ID, reason=f"设置 Docker 图标：{container} -> {stem}.png")
         mgr.track(target)
@@ -313,6 +312,8 @@ class DockerIconManager(Patch):
                 LOG.exception("图标写入失败后回滚也失败：%s", target)
             raise
 
+        recovery = _icon_recovery.finish_write(PATCH_ID, target, previous, mgr)
+
         entry = {
             "container": container,
             "source": source,
@@ -320,12 +321,13 @@ class DockerIconManager(Patch):
             "file": target.name,
             "sha256": digest,
             "at": int(time.time()),
-            "existed_before": existed_before,
-            "backup_id": mgr.record.backup_id if mgr.record else None,
+            "existed_before": recovery.items[0].existed,
+            "backup_id": recovery.backup_id,
         }
         self._save_assignment(stem, entry)
         return entry
 
+    @operation_locked
     def _restore_slugs(self, slugs: list[str]) -> dict[str, Any]:
         """按记录还原指定 slug；漂移的文件默认跳过（不覆盖外部改动）。"""
         assignments = self._assignments()
@@ -336,10 +338,20 @@ class DockerIconManager(Patch):
             if not entry:
                 results.append({"slug": slug, "status": "skipped", "message": "没有该图标的记录"})
                 continue
-            target = self._icons_dir() / str(entry.get("file") or f"{slug}.png")
-            backup_id = entry.get("backup_id")
-            record = _backup.find_record(backup_id) if backup_id else None
+            stem = safe_icon_stem(slug)
+            if not stem or stem != slug or entry.get("file", f"{slug}.png") != f"{slug}.png":
+                results.append({"slug": slug, "status": "failed", "message": "图标记录路径不合法"})
+                continue
+            target = self._icons_dir() / f"{slug}.png"
+            if target.is_symlink():
+                results.append({"slug": slug, "status": "skipped", "message": "目标为符号链接，未修改"})
+                continue
+            record = _icon_recovery.normalize(PATCH_ID, target, entry)
             if record is not None:
+                if record.backup_id != entry.get("backup_id"):
+                    entry = {**entry, "backup_id": record.backup_id,
+                             "existed_before": record.items[0].existed}
+                    self._save_assignment(slug, entry)
                 mgr = _backup.BackupManager.__new__(_backup.BackupManager)
                 mgr.record = record
                 mgr._counter = 0
@@ -357,7 +369,13 @@ class DockerIconManager(Patch):
                 results.append({"slug": slug, "status": "restored", "message": "已还原"})
                 done.append(slug)
                 continue
-            # 没有恢复点：仅在内容仍是当初写入的那份时才删除
+            # A missing backup must never turn an originally existing icon
+            # into a disposable file. Legacy entries without this flag are unsafe.
+            if entry.get("existed_before") is not False:
+                results.append({"slug": slug, "status": "skipped",
+                                "message": "原图恢复点缺失，已保留当前图标"})
+                continue
+            # 明确属于新增：仅在内容仍是当初写入的那份时才删除
             try:
                 if target.exists():
                     if _sha256(target.read_bytes()) == entry.get("sha256"):

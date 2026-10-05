@@ -26,6 +26,8 @@ from typing import Any
 
 from . import env
 from . import log as _log
+from .locking import OPERATIONS, operation_locked
+from .store import _save
 
 CHUNK = 1 << 20
 
@@ -90,6 +92,8 @@ class BackupRecord:
     meta: dict[str, Any] = field(default_factory=dict)
     # 部分回滚时记录已经完成的条目，重试只处理尚未恢复的路径。
     rollback_completed: list[int] = field(default_factory=list)
+    phase: str = "pending"
+    created_ns: int = 0
 
     @property
     def path(self) -> Path:
@@ -97,9 +101,7 @@ class BackupRecord:
 
     def save(self) -> None:
         env.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        _save(self.path, self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -108,6 +110,15 @@ class BackupRecord:
     @classmethod
     def load(cls, path: Path) -> "BackupRecord":
         raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.setdefault("phase", "committed" if raw.get("applied") else "pending")
+        if not raw.get("created_ns"):
+            # Freeze legacy fallback when this record is next saved, so a
+            # partial rollback cannot reorder it on subsequent attempts.
+            try:
+                seconds = _dt.datetime.strptime(raw["created_at"], "%Y-%m-%d %H:%M:%S").timestamp()
+                raw["created_ns"] = int(seconds * 1_000_000_000) + path.stat().st_mtime_ns % 1_000_000_000
+            except (KeyError, ValueError):
+                raw["created_ns"] = path.stat().st_mtime_ns
         items = [BackupItem(**it) for it in raw.pop("items", [])]
         return cls(items=items, **raw)
 
@@ -131,6 +142,7 @@ class BackupManager:
         self._counter = 0
 
     # ---- 登记 ---------------------------------------------------------------
+    @operation_locked
     def track(self, path: str | os.PathLike) -> BackupItem:
         """登记一个即将被修改/删除/新增的路径，并立即快照其当前状态。"""
         p = Path(path)
@@ -158,7 +170,15 @@ class BackupManager:
                 item.existed = False
         except OSError as exc:
             raise BackupError(f"无法备份 {p}: {exc}") from exc
-        self.record.items.append(item)
+        with OPERATIONS:
+            if not self.record.items:
+                # Allocate at the first tracked write, inside the transaction
+                # lock. The value stays ordered even if the wall clock moves.
+                previous = max((r.created_ns for r in list_records()), default=0)
+                self.record.created_ns = max(time.time_ns(), previous + 1)
+            self.record.items.append(item)
+            # The recovery intent must exist before the caller can change the target.
+            self.record.save()
         return item
 
     def track_all(self, paths: list[str | os.PathLike]) -> None:
@@ -168,6 +188,8 @@ class BackupManager:
     def note(self, key: str, value: Any) -> None:
         """记录补丁自定义信息（回滚时需要）。"""
         self.record.meta[key] = value
+        if self.record.items:
+            self.record.save()
 
     # ---- 内容存储 -----------------------------------------------------------
     def _store_blob(self, src: Path, digest: str) -> str:
@@ -191,8 +213,9 @@ class BackupManager:
         return str(dest.relative_to(env.BACKUP_DIR))
 
     # ---- 提交 / 回滚 --------------------------------------------------------
-    def commit(self) -> BackupRecord:
-        """记录所有被跟踪路径的"应用后"状态并落盘。"""
+    @operation_locked
+    def capture_after(self) -> None:
+        """Persist the current write result, including failed uncommitted operations."""
         for item in self.record.items:
             p = Path(item.path)
             try:
@@ -205,13 +228,21 @@ class BackupManager:
                     item.after_size = -1
             except OSError:
                 pass
+        self.record.save()
+
+    @operation_locked
+    def commit(self) -> BackupRecord:
+        """记录所有被跟踪路径的"应用后"状态并落盘。"""
+        self.capture_after()
         self.record.applied = True
+        self.record.phase = "committed"
         self.record.applied_at = _now()
         self.record.save()
         _log.audit("backup.commit", patch=self.record.patch_id,
                    detail=f"backup_id={self.record.backup_id} items={len(self.record.items)}")
         return self.record
 
+    @operation_locked
     def rollback(self, *, force: bool = False,
                  retain_if: Any = None) -> dict[str, Any]:
         """按登记逆序还原所有路径。
@@ -221,13 +252,47 @@ class BackupManager:
         """
         result = {"restored": [], "removed": [], "skipped": [], "errors": [],
                   "retained": []}
+        if self.record.path.exists():
+            self.record = BackupRecord.load(self.record.path)
+        if self.record.reverted:
+            return result
+        # A interrupted disable must continue restoring the original apply
+        # record; undoing its cleanup snapshot would reinstall the patch.
+        if self.record.meta.get("recovery_role") == "revert":
+            source = find_record(self.record.meta.get("source_backup_id"))
+            if source is None or source.backup_id == self.record.backup_id:
+                result["errors"].append({"path": "", "error":
+                    "停用事务缺少原始恢复点，请重试停用对应补丁"})
+                return result
+            if not source.reverted:
+                manager = BackupManager.__new__(BackupManager)
+                manager.record, manager._counter = source, 0
+                result = manager.rollback(force=force, retain_if=retain_if)
+            if not (result["errors"] or result["skipped"]):
+                self.record.reverted = True
+                self.record.phase = "reverted"
+                self.record.reverted_at = _now()
+                self.record.save()
+            return result
         completed = set(self.record.rollback_completed)
+        self.record.phase = "rollback-pending"
+        self.record.save()
         for index in range(len(self.record.items) - 1, -1, -1):
             if index in completed:
                 continue
             item = self.record.items[index]
             p = Path(item.path)
             try:
+                if not force and not self.record.applied and not item.after_sha256:
+                    unchanged = (not item.existed and not p.exists() and not p.is_symlink())
+                    if item.kind == "file" and item.sha256 and p.is_file() and not p.is_symlink():
+                        unchanged = sha256_file(p) == item.sha256
+                    if unchanged:
+                        completed.add(index)
+                        continue
+                    result["skipped"].append({"path": str(p), "reason":
+                        "未提交事务缺少写入后校验，无法确认后续改动；核对后可使用 force 还原"})
+                    continue
                 if not item.existed:
                     # 原来是新增的 → 删除（漂移检测：用户后来改过就保留）
                     if p.exists() or p.is_symlink():
@@ -288,6 +353,7 @@ class BackupManager:
         self.record.rollback_completed = sorted(completed)
         ok = not result["errors"] and not result["skipped"] and len(completed) == len(self.record.items)
         self.record.reverted = ok
+        self.record.phase = "reverted" if ok else "rollback-pending"
         self.record.reverted_at = _now() if ok else None
         self.record.save()
         _log.audit("backup.rollback", patch=self.record.patch_id,
@@ -347,12 +413,22 @@ class BackupManager:
 def list_records() -> list[BackupRecord]:
     env.ensure_dirs()
     out: list[BackupRecord] = []
-    for f in sorted(env.BACKUP_DIR.glob("*.json"), reverse=True):
+    for f in env.BACKUP_DIR.glob("*.json"):
         try:
             out.append(BackupRecord.load(f))
         except (OSError, ValueError, TypeError):
             continue
-    return out
+    # Legacy records lack nanoseconds. Their original timestamp plus mtime is
+    # preferable to random UUID order for records created within the same second.
+    def order(rec):
+        if rec.created_ns:
+            return rec.created_ns
+        try:
+            seconds = _dt.datetime.strptime(rec.created_at, "%Y-%m-%d %H:%M:%S").timestamp()
+            return int(seconds * 1_000_000_000) + rec.path.stat().st_mtime_ns % 1_000_000_000
+        except (ValueError, OSError):
+            return 0
+    return sorted(out, key=order, reverse=True)
 
 
 def find_record(backup_id: str) -> BackupRecord | None:
@@ -362,11 +438,14 @@ def find_record(backup_id: str) -> BackupRecord | None:
     return None
 
 
+@operation_locked
 def rollback_all(force: bool = False) -> list[dict[str, Any]]:
     """一键回滚：按时间逆序还原所有尚未回滚的补丁。"""
     results = []
     for rec in list_records():
-        if rec.reverted or not rec.applied:
+        # A cleanup intent may have completed its source earlier in this loop.
+        rec = find_record(rec.backup_id) or rec
+        if rec.reverted:
             continue
         mgr = BackupManager.__new__(BackupManager)
         mgr.record = rec
@@ -378,6 +457,7 @@ def rollback_all(force: bool = False) -> list[dict[str, Any]]:
     return results
 
 
+@operation_locked
 def retire_superseded(patch_id: str, keep_id: str | None) -> int:
     """把同一补丁中已被 keep_id 取代的未回滚记录标记为已退役。
 
@@ -403,6 +483,7 @@ def retire_superseded(patch_id: str, keep_id: str | None) -> int:
     return count
 
 
+@operation_locked
 def gc_blobs() -> int:
     """删除不再被任何备份记录引用的内容块。"""
     blob_root = env.BACKUP_DIR / "blobs"
@@ -426,6 +507,7 @@ def gc_blobs() -> int:
     return removed
 
 
+@operation_locked
 def prune(keep_days: int = 30) -> int:
     """清理过期备份。"""
     cutoff = time.time() - keep_days * 86400
@@ -442,6 +524,7 @@ def prune(keep_days: int = 30) -> int:
     return removed
 
 
+@operation_locked
 def delete_record(backup_id: str) -> bool:
     """删除指定的备份记录及其相关目录快照。"""
     rec = find_record(backup_id)
@@ -461,6 +544,7 @@ def delete_record(backup_id: str) -> bool:
         return False
 
 
+@operation_locked
 def delete_reverted_records() -> int:
     """批量删除所有状态为已回滚的备份记录。"""
     removed = 0
@@ -496,6 +580,8 @@ def atomic_write(path: str | os.PathLike, content: str | bytes,
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         if p.exists() and not p.is_symlink():
             st = p.stat()
             if hasattr(os, "chown"):
@@ -516,13 +602,16 @@ def atomic_write(path: str | os.PathLike, content: str | bytes,
         raise
 
 
+@operation_locked
 def write_file_tracked(mgr: BackupManager, path: str | os.PathLike, content: str | bytes,
                        *, mode: int | None = None) -> None:
     """受管写文件：先备份，再原子替换写。"""
     mgr.track(Path(path))
     atomic_write(path, content, mode=mode)
+    mgr.capture_after()
 
 
+@operation_locked
 def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os.PathLike,
                       *, mode: int | None = None) -> None:
     """受管复制文件（用于图片、二进制等）。"""
@@ -532,3 +621,4 @@ def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os
     shutil.copy2(s, d)
     if mode is not None:
         os.chmod(d, mode)
+    mgr.capture_after()

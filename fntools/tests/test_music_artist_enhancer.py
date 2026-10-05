@@ -686,6 +686,117 @@ class TestMusicArtistEnhancer(unittest.TestCase):
                 "SELECT artist_id FROM track_artist WHERE track_id = 203")]
         self.assertIn(2, artists, "后续编辑不得被还原覆盖")
 
+    def _align_guest_for_identity_test(self, *, legacy=False):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("ALTER TABLE track ADD COLUMN guid TEXT")
+            conn.execute("UPDATE track SET guid = 'track-' || id")
+            conn.execute("INSERT INTO artist(id,guid,name) VALUES(3,'original-guest','原客串')")
+            conn.execute("INSERT INTO track_artist(track_id,artist_id,artist_order) VALUES(201,3,1)")
+        self.assertTrue(self.patch.align_album_artists()["ok"])
+        if legacy:
+            with sqlite3.connect(self.db_path) as conn:
+                value = conn.execute("SELECT before_json FROM _fntools_align_journal "
+                                     "WHERE kind='track_artist' AND row_key='201'").fetchone()[0]
+                conn.execute("UPDATE _fntools_align_journal SET before_json=? "
+                             "WHERE kind='track_artist' AND row_key='201'",
+                             (json.dumps(json.loads(value)["rows"]),))
+
+    def test_revert_artist_id_reuse_preserves_links_and_can_retry(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self._align_guest_for_identity_test()
+            with sqlite3.connect(self.db_path) as conn:
+                new_id = conn.execute("INSERT INTO artist(guid,name) VALUES('new-artist','新扫描歌手')").lastrowid
+                self.assertEqual(new_id, 3, "SQLite 自然复用已删除的最高歌手 ID")
+                links = list(conn.execute("SELECT * FROM track_artist WHERE track_id=201"))
+            result = self.patch.revert_album_artists()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["pending_count"], 2)
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(list(conn.execute("SELECT * FROM track_artist WHERE track_id=201")), links)
+                self.assertEqual(conn.execute("SELECT guid FROM artist WHERE id=3").fetchone()[0], "new-artist")
+                conn.execute("DELETE FROM artist WHERE id=3")
+            self.assertTrue(self.patch.revert_album_artists()["ok"])
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(conn.execute("SELECT guid FROM artist WHERE id=3").fetchone()[0], "original-guest")
+                self.assertEqual(conn.execute("SELECT count(*) FROM track_artist WHERE track_id=201 AND artist_id=3").fetchone()[0], 1)
+
+    def test_legacy_journal_blocks_artist_conflict_and_retries(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self._align_guest_for_identity_test(legacy=True)
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("INSERT INTO artist(guid,name) VALUES('replacement','新歌手')")
+            self.assertEqual(self.patch.revert_album_artists()["pending_count"], 2)
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM track_artist WHERE track_id=201 AND artist_id=3").fetchone()[0], 0)
+                conn.execute("DELETE FROM artist WHERE id=3")
+            self.assertTrue(self.patch.revert_album_artists()["ok"])
+
+    def test_legacy_journal_without_conflicts_remains_revertible(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self._align_guest_for_identity_test(legacy=True)
+            self.assertTrue(self.patch.revert_album_artists()["ok"])
+
+    def test_revert_preserves_track_with_reused_identity(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self._align_guest_for_identity_test()
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("UPDATE track SET guid='replacement-track' WHERE id=201")
+                links = list(conn.execute("SELECT * FROM track_artist WHERE track_id=201"))
+            result = self.patch.revert_album_artists()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["pending_count"], 1)
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(list(conn.execute("SELECT * FROM track_artist WHERE track_id=201")), links)
+                self.assertEqual(conn.execute("SELECT guid FROM track WHERE id=201").fetchone()[0], "replacement-track")
+
+    def test_revert_checks_identity_of_artist_not_deleted_by_alignment(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self._align_guest_for_identity_test()
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("UPDATE artist SET guid='replacement-main' WHERE id=1")
+                links = list(conn.execute("SELECT * FROM track_artist WHERE track_id=201"))
+            result = self.patch.revert_album_artists()
+            self.assertFalse(result["ok"])
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(list(conn.execute("SELECT * FROM track_artist WHERE track_id=201")), links)
+
+    def test_revert_checks_artist_only_in_alignment_target(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("INSERT INTO artist(id,guid,name) VALUES(3,'guest','客串')")
+                conn.execute("UPDATE track_artist SET artist_id=3 WHERE track_id=201")
+            self.assertTrue(self.patch.align_album_artists()["ok"])
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("UPDATE artist SET guid='replacement-main' WHERE id=1")
+                links = list(conn.execute("SELECT * FROM track_artist WHERE track_id=201"))
+            self.assertFalse(self.patch.revert_album_artists()["ok"])
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(list(conn.execute("SELECT * FROM track_artist WHERE track_id=201")), links)
+
+    def test_revert_accepts_metadata_edits_with_unchanged_guids(self):
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self._align_guest_for_identity_test()
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("UPDATE track SET title='新标题' WHERE id=201")
+                conn.execute("UPDATE artist SET name='新歌手名称' WHERE id=1")
+            self.assertTrue(self.patch.revert_album_artists()["ok"])
+            with sqlite3.connect(self.db_path) as conn:
+                self.assertEqual(conn.execute("SELECT title FROM track WHERE id=201").fetchone()[0], "新标题")
+                self.assertEqual(conn.execute("SELECT name FROM artist WHERE id=1").fetchone()[0], "新歌手名称")
+
+    def test_album_fill_revert_preserves_reused_album_identity(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("ALTER TABLE album ADD COLUMN guid TEXT")
+            conn.execute("UPDATE album SET guid='album-' || id")
+            conn.execute("DELETE FROM album_artist WHERE album_id=301")
+        with patch.object(self.patch, "_find_music_db", return_value=self.db_path):
+            self.assertTrue(self.patch.align_album_artists()["ok"])
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("UPDATE album SET guid='replacement-album' WHERE id=301")
+            self.assertFalse(self.patch.revert_album_artists()["ok"])
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM album_artist WHERE album_id=301").fetchone()[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

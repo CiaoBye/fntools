@@ -21,6 +21,7 @@ import socket
 import ssl
 import threading
 import urllib.request
+from urllib.parse import urlsplit
 
 #: 单次 TCP 连接的超时：坏地址要快速淘汰，不能拖住整批下载
 CONNECT_TIMEOUT = 4.0
@@ -122,4 +123,119 @@ def build_opener(proxy_url: str = "", extra_handlers: list | None = None):
     return urllib.request.build_opener(*handlers)
 
 
-__all__ = ["build_opener"]
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """安全下载专用：目标只连接调用方已经校验的数字地址。"""
+
+    def __init__(self, host, *, target_host, addresses, proxied=False, **kwargs):
+        super().__init__(host, **kwargs)
+        self._target_host = target_host
+        self._addresses = addresses
+        self._proxied = proxied
+
+    def connect(self):
+        if self._proxied:
+            # 代理由本机管理员配置，可以在内网；这里只解析代理，绝不解析目标。
+            return super().connect()
+        last_error = None
+        for family, socktype, proto, _, address in self._addresses:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(min(self.timeout, CONNECT_TIMEOUT))
+                sock.connect(address)
+                sock.settimeout(self.timeout)
+            except OSError as exc:
+                last_error = exc
+                sock.close()
+                continue
+            self.sock = sock
+            return
+        raise last_error or OSError("没有可连接的已校验地址")
+
+
+class _PinnedHTTPSConnection(_PinnedHTTPConnection):
+    default_port = 443
+
+    def __init__(self, host, *, context=None, **kwargs):
+        super().__init__(host, **kwargs)
+        self._context = context or ssl.create_default_context()
+
+    def set_tunnel(self, host, port=None, headers=None):
+        # urllib 仍以原始域名发起隧道；在交给代理之前固定为已校验 IP。
+        address = self._addresses[0][4]
+        super().set_tunnel(address[0], address[1], headers=headers)
+
+    def connect(self):
+        super().connect()
+        try:
+            # CONNECT 使用 IP，但 SNI / 证书校验必须继续针对原始域名。
+            self.sock = self._context.wrap_socket(
+                self.sock, server_hostname=self._target_host)
+        except BaseException:
+            self.close()
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, target_host, addresses):
+        super().__init__()
+        self._target_host = target_host
+        self._addresses = addresses
+
+    def http_open(self, req):
+        proxied = req.has_proxy()
+        if proxied:
+            # 转发代理不能拿域名重新解析；absolute URI 使用数字 IP，Host 不变。
+            parsed = urlsplit(req.full_url)
+            address = self._addresses[0][4]
+            host = f"[{address[0]}]" if ":" in address[0] else address[0]
+            req.selector = parsed._replace(netloc=f"{host}:{address[1]}").geturl()
+
+        def connection(host, **kwargs):
+            return _PinnedHTTPConnection(
+                host, target_host=self._target_host, addresses=self._addresses,
+                proxied=proxied, **kwargs)
+
+        return self.do_open(connection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, target_host, addresses):
+        super().__init__(context=ssl.create_default_context())
+        self._target_host = target_host
+        self._addresses = addresses
+
+    def https_open(self, req):
+        def connection(host, **kwargs):
+            return _PinnedHTTPSConnection(
+                host, target_host=self._target_host, addresses=self._addresses,
+                proxied=bool(req._tunnel_host), **kwargs)
+
+        return self.do_open(connection, req, context=self._context)
+
+
+def build_pinned_opener(target_host: str, addresses: list, proxy_url: str = "",
+                        extra_handlers: list | None = None):
+    """构造每跳独立的安全 opener，固定目标 IP，同时保留原始 Host 和 TLS 身份。
+
+    只支持 HTTP 转发/CONNECT 代理；HTTPS/SOCKS 代理需要另外实现安全传输，
+    不交给默认 urllib handler 重新解析目标。普通 build_opener 不受此限制影响。
+    """
+    if proxy_url:
+        parsed = urlsplit(proxy_url)
+        if (parsed.scheme != "http" or not parsed.hostname or
+                parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise ValueError("安全图标下载的出站代理须为 HTTP 代理地址")
+        if parsed.port == 0:
+            raise ValueError("代理端口无效")
+    handlers = [
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}
+                                    if proxy_url else {}),
+        _PinnedHTTPHandler(target_host, addresses),
+        _PinnedHTTPSHandler(target_host, addresses),
+    ]
+    if extra_handlers:
+        handlers.extend(extra_handlers)
+    return urllib.request.build_opener(*handlers)
+
+
+__all__ = ["build_opener", "build_pinned_opener"]

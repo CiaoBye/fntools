@@ -30,6 +30,7 @@ from clients.icon_library import IconLibrary, IconLibraryError, is_png
 from core import backup as _backup
 from core import env as _env
 from core import store as _store
+from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
 LOG = logging.getLogger("fntools.composeicons")
@@ -105,7 +106,11 @@ def _inject_text(text: str, port: int = DEFAULT_PORT) -> str:
 #: 注入到 Docker 页面里的运行时代码：按项目名把卡片默认图标换成自定义图标。
 CLIENT_SCRIPT = r"""
 (function () {
-  var API = '/api/patch-custom/compose-icons';
+  // Scripts execute in the Docker document, not in their own URL's origin.
+  var script = document.currentScript;
+  if (!script || !script.src) return;
+  var BASE = new URL(script.src).origin;
+  var API = BASE + '/api/patch-custom/compose-icons';
   var mapping = {};
   var norm = function (s) { return (s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); };
   var keys = [];
@@ -125,7 +130,7 @@ CLIENT_SCRIPT = r"""
         node = node.parentElement;
       }
       if (!hit) continue;
-      var url = mapping[hit];
+      var url = new URL(mapping[hit], BASE).href;
       if (img.getAttribute('src') !== url) {
         img.setAttribute('src', url);
         img.setAttribute('data-fntools-compose', '1');
@@ -134,8 +139,11 @@ CLIENT_SCRIPT = r"""
   }
 
   function loadMap() {
-    return fetch(API + '/map', { credentials: 'same-origin' })
-      .then(function (r) { return r.ok ? r.json() : null; })
+    return fetch(API + '/map', { credentials: 'include' })
+      .then(function (r) {
+        if (r.status === 401) console.warn('[FnTools Compose] 请先登录工具箱后刷新 Docker 页面');
+        return r.ok ? r.json() : null;
+      })
       .then(function (d) {
         if (d && d.projects) { mapping = d.projects; keys = Object.keys(mapping); }
       })
@@ -268,12 +276,7 @@ class ComposeIcons(Patch):
 
     @staticmethod
     def _save_assignment(project: str, entry: dict[str, Any] | None) -> None:
-        assignments = dict(ComposeIcons._assignments())
-        if entry is None:
-            assignments.pop(project, None)
-        else:
-            assignments[project] = entry
-        _store.set_patch_state(PATCH_ID, assignments=assignments)
+        _store.update_patch_mapping(PATCH_ID, "assignments", project, entry)
 
     def _injected(self) -> bool:
         try:
@@ -341,6 +344,7 @@ class ComposeIcons(Patch):
         return True
 
     # ---- 图标写入 -----------------------------------------------------------
+    @operation_locked
     def _write_icon(self, project: str, data: bytes, *, source: str, name: str) -> dict[str, Any]:
         safe = safe_project(project)
         if not safe:
@@ -352,10 +356,9 @@ class ComposeIcons(Patch):
         icons_dir = self._icons_dir()
         icons_dir.mkdir(parents=True, exist_ok=True)
         target = self._icon_path(safe)
-        fd, tmp = None, icons_dir / f".{safe}.png.tmp"
-        tmp.write_bytes(data)
-        os.chmod(tmp, 0o644)
-        tmp.replace(target)
+        if target.is_symlink():
+            raise ValueError("目标图标为符号链接，已拒绝覆盖")
+        _backup.atomic_write(target, data, mode=0o644)
         entry = {"project": safe, "source": source, "name": name,
                  "sha256": _sha256(data), "at": int(time.time())}
         self._save_assignment(safe, entry)
@@ -464,6 +467,7 @@ class ComposeIcons(Patch):
             "message": "已替换，刷新飞牛 Docker 页面即可看到（项目卡片会自动更新）",
         }
 
+    @operation_locked
     def _api_restore(self, body: dict) -> tuple[int, Any]:
         project = safe_project(str(body.get("project") or ""))
         names = [project] if project else (list(self._assignments()) if body.get("all") else [])
@@ -471,11 +475,22 @@ class ComposeIcons(Patch):
             raise ValueError("请指定项目，或显式传入 all")
         results = []
         for name in names:
-            if name not in self._assignments():
+            entry = self._assignments().get(name)
+            if not entry:
                 results.append({"project": name, "status": "skipped", "message": "没有记录"})
                 continue
             try:
-                self._icon_path(name).unlink(missing_ok=True)
+                if safe_project(name) != name:
+                    results.append({"project": name, "status": "skipped", "message": "目标路径不安全，未删除"})
+                    continue
+                target = self._icon_path(name)
+                if target.is_symlink():
+                    results.append({"project": name, "status": "skipped", "message": "目标路径不安全，未删除"})
+                    continue
+                if target.exists() and _sha256(target.read_bytes()) != entry.get("sha256"):
+                    results.append({"project": name, "status": "skipped", "message": "文件已被外部修改，未删除"})
+                    continue
+                target.unlink(missing_ok=True)
                 self._save_assignment(name, None)
                 results.append({"project": name, "status": "removed", "message": "已还原"})
             except OSError as exc:

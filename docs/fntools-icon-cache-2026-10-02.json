@@ -1,0 +1,114 @@
+{
+  "official_archive": "https://codeload.github.com/xushier/HD-Icons/zip/refs/heads/main",
+  "archive_sha256": "9dbb16b75db196ba35754a3269664bcae5e84bd064a1207afa188292480096b2",
+  "required": 1085,
+  "staged": 1085,
+  "bytes": 68093368,
+  "missing": [],
+  "dimensions": [
+    [
+      1024,
+      1024
+    ]
+  ],
+  "cache_dir": "/usr/local/apps/@appdata/fntools/icon-cache",
+  "verified_valid_pngs": 1085,
+  "invalid": [],
+  "cache_status": {
+    "running": false,
+    "source": "hd",
+    "total": 1085,
+    "done": 1085,
+    "failed": 0,
+    "cached": 0,
+    "started": 1790932537.3029513,
+    "finished": 1790932537.5533118,
+    "message": "完成：1085 个可用",
+    "library": {
+      "dash": 4372,
+      "hd": 1085
+    },
+    "cached_by_source": {
+      "dash": 45,
+      "hd": 1085
+    },
+    "cached_total": 1130,
+    "local_count": 0,
+    "local_dir": "/usr/local/apps/@appdata/fntools/icons-local",
+    "cache_dir": "/usr/local/apps/@appdata/fntools/icon-cache",
+    "default_source": "hd",
+    "elapsed": 0.3
+  },
+  "existing_custom_icons_checked": 8,
+  "existing_custom_icons_changed": [],
+  "lan_http_samples": [
+    {
+      "name": "115-drive-1",
+      "ms": 42.7,
+      "bytes": 27534,
+      "http_status": 200
+    },
+    {
+      "name": "authelia-1",
+      "ms": 19.0,
+      "bytes": 70446,
+      "http_status": 200
+    },
+    {
+      "name": "baidu-drive-1",
+      "ms": 17.8,
+      "bytes": 43206,
+      "http_status": 200
+    },
+    {
+      "name": "emqx-1",
+      "ms": 14.6,
+      "bytes": 30984,
+      "http_status": 200
+    },
+    {
+      "name": "impala-1",
+      "ms": 22.0,
+      "bytes": 133691,
+      "http_status": 200
+    },
+    {
+      "name": "netease-music-1",
+      "ms": 14.9,
+      "bytes": 36804,
+      "http_status": 200
+    },
+    {
+      "name": "rosy-1",
+      "ms": 17.4,
+      "bytes": 26840,
+      "http_status": 200
+    },
+    {
+      "name": "virola-2",
+      "ms": 31.8,
+      "bytes": 443050,
+      "http_status": 200
+    },
+    {
+      "name": "zulip-1",
+      "ms": 17.8,
+      "bytes": 22544,
+      "http_status": 200
+    }
+  ],
+  "lan_http_median_ms": 17.8,
+  "date": "2026-10-02",
+  "ui_verification": {
+    "page": "第 2 / 19 页 · 共 1085 个",
+    "visible_sample_images": 12,
+    "visible_sample_loaded": 12,
+    "image_dimensions": [
+      1024,
+      1024
+    ],
+    "status": "本地已缓存 1085/1085 个图标 · 完成：1085 个可用",
+    "console_warnings_and_errors": [],
+    "screenshot": "docs/fntools-icon-cache-complete-2026-10-02.jpg"
+  }
+}

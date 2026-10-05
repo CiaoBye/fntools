@@ -30,6 +30,7 @@ from . import env
 from . import log as _log
 from . import store as _store
 from .exec import ExecResult, Runner
+from .locking import operation_locked
 
 # ---- 元数据 -----------------------------------------------------------------
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -57,6 +58,9 @@ class PatchMeta:
     config_schema: dict = field(default_factory=dict)
     docs: str = ""
     default_enabled: bool = False
+    # 纯远端同步服务停用只停止任务，不要求本地文件恢复点。
+    # 默认严格；即便声明 False，存在的实际文件快照仍照常还原。
+    file_recovery_required: bool = True
     # 面板分组：media（影视）| music（音乐）；新增其他应用的功能时加新分组即可
     group: str = ""
     # 内部基础设施补丁：不在面板列出，由其他功能按需启停（如音乐网页加载器）
@@ -282,6 +286,7 @@ def status_of(patch: Patch) -> PatchStatus:
     return st
 
 
+@operation_locked
 def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     """应用补丁：备份 → 应用 → 校验 → 提交；失败恢复本次文件改动。"""
     t0 = time.time()
@@ -323,7 +328,13 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     if not dry_run and previous.get("backup_id"):
         old_id = previous["backup_id"]
         old = _backup.find_record(old_id)
-        if not result.ok or not result.backup_id:
+        if (old is None and not patch.meta.file_recovery_required and result.ok and
+                not ctx.backup.record.items):
+            # Old releases could leave a service-only backup ID whose empty
+            # record has since been removed. It is not a file recovery point.
+            result.backup_id = None
+            result.warnings.append("已清除旧版本无效的服务恢复记录")
+        elif not result.ok or not result.backup_id:
             result.backup_id = old_id
         elif old and old.applied and not old.reverted:
             old_items = {item.path: item for item in old.items}
@@ -345,6 +356,7 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     rollback_ok = True
     if not result.ok and not dry_run and ctx.backup and ctx.backup.record.items:
         try:
+            ctx.backup.capture_after()
             rb = ctx.backup.rollback(force=True)
             if rb.get("errors") or rb.get("skipped"):
                 rollback_ok = False
@@ -374,6 +386,7 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
                                enabled=result.ok or (bool(previous.get("enabled")) and rollback_ok),
                                last_apply=time.strftime("%Y-%m-%d %H:%M:%S"),
                                backup_id=result.backup_id,
+                               rollback_pending=not rollback_ok,
                                message=result.message)
 
     _log.audit("patch.enable.done", patch=patch.meta.id,
@@ -382,11 +395,14 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     return result
 
 
+@operation_locked
 def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> ApplyResult:
     """停用补丁：常驻型仅停止；注入型执行回滚。"""
     t0 = time.time()
     st = _store.patch_state(patch.meta.id)
     ctx = build_ctx(patch, dry_run=dry_run, with_backup=True)
+    ctx.backup.note("recovery_role", "revert")
+    ctx.backup.note("source_backup_id", st.get("backup_id"))
     _log.audit("patch.disable.start", patch=patch.meta.id, detail=f"dry_run={dry_run}")
     result = ApplyResult(ok=True)
     try:
@@ -394,6 +410,15 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
     except Exception as exc:
         _log.error(f"补丁 {patch.meta.id} 回滚失败: {exc}")
         result = ApplyResult(ok=False, message=f"回滚失败：{exc}")
+    revert_ok = result.ok
+
+    # Successful precise removal is the desired state, not another applied
+    # patch to undo during rollback-all. Keep its crash intent only on failure.
+    if result.ok and not dry_run and ctx.backup and ctx.backup.record.items:
+        ctx.backup.record.reverted = True
+        ctx.backup.record.phase = "reverted"
+        ctx.backup.record.reverted_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        ctx.backup.record.save()
 
     # 若补丁在 apply 中登记过备份，则同时执行文件级回滚
     backup_id = st.get("backup_id")
@@ -402,10 +427,15 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
     if backup_id and not dry_run:
         rec = _backup.find_record(backup_id)
         if rec is None:
-            rollback_pending = True
-            result.ok = False
-            result.message += "；备份记录不存在，无法确认文件已恢复"
-        elif rec.applied and not rec.reverted:
+            if not patch.meta.file_recovery_required and not ctx.backup.record.items:
+                result.warnings.append("旧服务恢复记录不存在；本服务停用无需还原本地文件")
+                if revert_ok:
+                    _store.set_patch_state(patch.meta.id, backup_id=None)
+            else:
+                rollback_pending = True
+                result.ok = False
+                result.message += "；备份记录不存在，无法确认文件已恢复"
+        elif not rec.reverted:
             mgr = _backup.BackupManager.__new__(_backup.BackupManager)
             mgr.record = rec
             mgr._counter = 0
@@ -420,13 +450,20 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
                     # 整文件还原会把它们一起抹掉，因此保留现状。
                     retain_if = lambda item, path: True  # noqa: E731
             rolled_back = mgr.rollback(force=force, retain_if=retain_if)
+            if (ctx.backup.record.items and
+                    not (rolled_back["skipped"] or rolled_back["errors"])):
+                ctx.backup.record.reverted = True
+                ctx.backup.record.phase = "reverted"
+                ctx.backup.record.reverted_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                ctx.backup.record.save()
             if rolled_back["skipped"] or rolled_back["errors"]:
                 rollback_pending = True
                 result.ok = False
                 result.message += "；文件回滚未完成，可从备份记录重试或强制还原"
 
     if not dry_run:
-        _store.set_patch_state(patch.meta.id, enabled=False,
+        _store.set_patch_state(patch.meta.id,
+                               enabled=bool(st.get("enabled")) if not revert_ok else False,
                                last_disable=time.strftime("%Y-%m-%d %H:%M:%S"),
                                rollback_pending=rollback_pending,
                                message=result.message)
@@ -445,6 +482,7 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
     return result
 
 
+@operation_locked
 def rollback_everything(*, force: bool = False) -> dict:
     """停用所有已启用补丁并回滚剩余备份；面板「全部还原」与卸载共用。"""
     disabled = []

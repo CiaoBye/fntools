@@ -253,7 +253,7 @@ fntools music-diagnose --json     # 输出 JSON，便于复制上报
 | 图标来源 | 内置图标库 6126 个（HD-Icons 1754 为主，Dashboard 4372 备选，含 103 个中文别名）、本地上传 PNG、https 直链 |
 | 一键自动匹配 | 按容器名 / 镜像名匹配图标库，可在确认前预览匹配结果 |
 | 图标库本地化 | 「下载图标库到本地」一次抓取整套图标到 NAS，之后浏览与替换全部命中本地缓存（毫秒级）；已缓存的跳过，中断可续；缓存目录可在设置里改 |
-| 安全 | 直链仅 https 且校验 DNS 全部解析结果为公网地址、重定向逐跳复检、5 MB 上限、PNG 魔数校验 |
+| 安全 | 直链仅 https，DNS 全部解析结果须为公网地址，实际连接固定为已校验 IP；重定向逐跳复检、5 MB 上限、PNG 魔数校验 |
 | 可回滚 | 写入前自动留恢复点（原文件内容或「原本不存在」）；还原时若文件被外部改过则跳过 |
 | 缓存 | 该目录响应头 `expires 1h`，换完图标必要时强刷 |
 
@@ -332,6 +332,9 @@ class MyPatch(Patch):
 - **回滚语义**：修改/删除的文件 → 还原；补丁新增的文件 → 删除；
   若文件在补丁后被外部改过 → 跳过并提示（需 `--force` 才强制）
 - **内容去重**：相同内容只存一份，避免反复备份撑爆磁盘
+- **事务恢复**：受管写入前持久化恢复意图；未提交、失败待恢复的记录也可重试回滚。无法确认崩溃后的文件归属时先跳过，需明确强制还原。
+- **并发与图标**：生命周期、文件恢复和图标操作共用跨进程锁；连续换图保留首次原图恢复点。检测到系统升级覆盖时，下一次受管换图以新官方图作为恢复点。
+- **图片直链代理**：安全下载支持 HTTP 转发/CONNECT 代理，代理请求同样固定已校验目标 IP；TLS 仍校验原始域名。此下载入口不支持 HTTPS/SOCKS 代理。
 - **卸载保护**：卸载应用时自动执行 `rollback-all`，还原已跟踪的文件。停用海报同步不会自动恢复远端图片。
 - **凭据**：Emby / 影视 Token 仅存本机 `config.json`（权限 600），面板展示时打码；若启用管理令牌，令牌单独保存在 `admin_token`，不会通过 HTTP 返回。免令牌模式允许能访问 NAS 18080 端口的设备管理本应用。
 
@@ -436,18 +439,28 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-当前本地测试共 **454 项**，分布在 18 个套件中，全部通过。NAS 的 Python 3.11 验证与真实接口验收范围见 [修复记录](docs/repair-2026-09-17.md)；JavaScript 执行测试需要开发机 Node.js，前端脚本目前以静态契约断言覆盖：
+2026-10-02 验证：**35 个 Python 套件、734 项测试/断言，以及 29 项 shell 生命周期检查全部通过**，合计 763 项。Python 套件由独立进程、临时数据目录运行。NAS Python 3.11.2 同组 35 套运行成功，722 项通过、12 项 Node.js 用例因环境缺少 Node.js 跳过（开发机已通过）。0.5.3 已在 NAS 安装，并使用独立浏览器完成关键页面与交互验收；范围、额外发现及回滚快照见 [实机验收记录](docs/live-acceptance-2026-10-02.md)，源码修复见 [本轮修复记录](docs/repair-2026-10-02.md)。
 
 ```bash
+# 从 fntools/ 目录运行全部 Python 套件，输出逐套日志及 summary.json
+python3 tools/test_local.py
+
 # 内核与框架
-python3 tests/test_core.py                    # 82 项：内核（备份/回滚/漂移/去重）
-python3 tests/test_patch_transaction.py       #  9 项：补丁事务
-bash    tests/test_lifecycle.sh               #  23 项：应用启停与重启（cmd/main）
+python3 tests/test_core.py                    # 96 项：内核（备份/回滚/漂移/去重）
+python3 tests/test_patch_transaction.py       # 19 项：补丁事务
+bash    tests/test_lifecycle.sh               # 29 项：应用启停与重启（cmd/main）
+
+# 本轮审计回归
+python3 tests/test_audit_recovery.py          # 13 项：崩溃意图、失败恢复、并发、顺序、凭据
+python3 tests/test_poster_safety.py           #  9 项：身份、歧义匹配、停用等待与取消
+python3 tests/test_icon_recovery.py           # 17 项：首次原图、历史链、漂移、并发
+python3 tests/test_secure_download.py         # 20 项：固定连接 IP、重定向、代理、TLS
+python3 tests/test_compose_origin.py          #  3 项：脚本来源地址、会话与 CORS
 
 # 补丁 1：Emby 海报同步
-python3 tests/test_poster_sync.py             # 152 项：完整链路（mock Emby + mock 影视）
-python3 tests/test_sync_retry.py              #   6 项：失败重试与轮询兜底
-python3 tests/test_media_contract.py          #  11 项：影视接口契约（含 photo_type 单复数）
+python3 tests/test_poster_sync.py             # 154 项：完整链路（mock Emby + mock 影视）
+python3 tests/test_sync_retry.py              #  10 项：失败重试与轮询兜底
+python3 tests/test_media_contract.py          #  12 项：影视接口契约（含 photo_type 单复数）
 python3 tests/test_emby_probe_timeout.py      #   6 项：Emby 探测超时（不得拖慢启动）
 
 # 补丁 2：海报三源切换
@@ -455,17 +468,17 @@ python3 tests/test_tmdb_poster.py             #  15 项：TMDB 图片源（部�
 python3 tests/test_fanart_poster.py           #  19 项：Fanart 图片源
 python3 tests/test_native_poster_route.py     #  11 项：飞牛原生路线
 python3 tests/test_fn_cloud.py                #  22 项：原生云端客户端与兼容性自检
-python3 tests/test_poster_search.py           #  14 项：历史注入清理与平滑升级
+python3 tests/test_poster_search.py           #  15 项：历史注入清理与平滑升级
 python3 tests/test_poster_cors.py             #  11 项：跨源限制与凭据脱敏
 
 # 影视其余补丁、音乐功能与面板
 python3 tests/test_hide_no_avatar_actors.py   #  11 项：无头像演员过滤
-python3 tests/test_music_artist_enhancer.py   #  24 项：音乐共享能力（封面/搜图/净化/网页加载器）
+python3 tests/test_music_artist_enhancer.py   #  32 项：音乐共享能力、还原身份与依赖冲突
 python3 tests/test_music_metadata_drift.py    #  24 项：元数据差异、刷新与年份补齐
-python3 tests/test_music_features.py          #   8 项：音乐三功能开关、网页脚本联动、迁移与全部还原
+python3 tests/test_music_features.py          #  11 项：音乐开关、网页依赖失败、迁移与全部还原
 python3 tests/test_ui_and_silent_auth.py      #   5 项：面板结构、功能分组与静默认证
 python3 tests/test_ui_boot_and_cache.py       #  33 项：前端契约 + 启动兜底 + 缓存 + 自愈 + UI 契约
-python3 tests/test_wizard_and_restart.py      #  11 项：向导文案一致性 + 升级自动重启
+python3 tests/test_wizard_and_restart.py      #  13 项：向导文案一致性 + 升级自动重启
 ```
 
 **`test_core.py`（内核）**

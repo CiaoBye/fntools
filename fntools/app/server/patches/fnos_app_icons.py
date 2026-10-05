@@ -30,6 +30,8 @@ from clients.icon_library import IconLibrary, IconLibraryError, is_png
 from core import backup as _backup
 from core import env as _env
 from core import store as _store
+from core import icon_recovery as _icon_recovery
+from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
 LOG = logging.getLogger("fntools.appicons")
@@ -156,6 +158,7 @@ class FnosAppIcons(Patch):
     def on_start(self, ctx: PatchContext) -> None:
         return
 
+    @operation_locked
     def restore_missing(self) -> int:
         """把被系统重置的图标按副本写回，返回恢复数量。"""
         count = 0
@@ -175,11 +178,9 @@ class FnosAppIcons(Patch):
                 if not is_png(data):
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                mode = (target.stat().st_mode & 0o777) if target.exists() else 0o644
-                _backup.atomic_write(str(target), data, mode=mode)
-                self._save_assignment(appid, {**entry, "sha256": _sha256(data),
-                                              "at": int(time.time()),
-                                              "recovered_at": int(time.time())})
+                updated = self._write_icon(appid, data, source=str(entry.get("source") or ""),
+                                           name=str(entry.get("name") or ""))
+                self._save_assignment(appid, {**updated, "recovered_at": int(time.time())})
                 count += 1
             except OSError as exc:
                 LOG.warning("恢复应用图标失败 %s：%s", appid, exc)
@@ -206,12 +207,7 @@ class FnosAppIcons(Patch):
 
     @staticmethod
     def _save_assignment(appid: str, entry: dict[str, Any] | None) -> None:
-        assignments = dict(FnosAppIcons._assignments())
-        if entry is None:
-            assignments.pop(appid, None)
-        else:
-            assignments[appid] = entry
-        _store.set_patch_state(PATCH_ID, assignments=assignments)
+        _store.update_patch_mapping(PATCH_ID, "assignments", appid, entry)
 
     def _state_of(self, appid: str) -> dict[str, Any]:
         """返回该应用图标的当前状态（含「被系统覆盖」检测）。"""
@@ -290,6 +286,7 @@ class FnosAppIcons(Patch):
         return True, ""
 
     # ---- 写入 / 还原 --------------------------------------------------------
+    @operation_locked
     def _write_icon(self, appid: str, data: bytes, *, source: str, name: str) -> dict[str, Any]:
         safe = _safe_appid(appid)
         if not safe:
@@ -303,6 +300,7 @@ class FnosAppIcons(Patch):
             raise ValueError("图标内容不是 PNG 图片")
         if len(data) > MAX_ICON_BYTES:
             raise ValueError("图标不能超过 5 MB")
+        previous = self._assignments().get(safe) or {}
 
         mgr = _backup.BackupManager(PATCH_ID, reason=f"替换系统应用图标：{safe}")
         mgr.track(target)
@@ -320,6 +318,8 @@ class FnosAppIcons(Patch):
                 LOG.exception("系统应用图标写入失败后回滚也失败：%s", target)
             raise
 
+        recovery = _icon_recovery.finish_write(PATCH_ID, target, previous, mgr)
+
         # 另外留一份副本：/usr/trim/www 会被飞牛从 www.zip 整体重建，
         # 届时官方图标会覆盖我们的改动，靠这份副本自动写回。
         try:
@@ -335,11 +335,12 @@ class FnosAppIcons(Patch):
             "name": name,
             "sha256": digest,
             "at": int(time.time()),
-            "backup_id": mgr.record.backup_id if mgr.record else None,
+            "backup_id": recovery.backup_id,
         }
         self._save_assignment(safe, entry)
         return entry
 
+    @operation_locked
     def _restore_apps(self, appids: list[str]) -> dict[str, Any]:
         results: list[dict[str, Any]] = []
         done: list[str] = []
@@ -348,10 +349,15 @@ class FnosAppIcons(Patch):
             if not entry:
                 results.append({"app": appid, "status": "skipped", "message": "没有该图标的记录"})
                 continue
-            record = _backup.find_record(entry.get("backup_id")) if entry.get("backup_id") else None
+            if not _safe_appid(appid) or self._target(appid).is_symlink():
+                results.append({"app": appid, "status": "skipped", "message": "目标路径不安全，未修改"})
+                continue
+            record = _icon_recovery.normalize(PATCH_ID, self._target(appid), entry)
             if record is None:
                 results.append({"app": appid, "status": "skipped", "message": "找不到恢复点"})
                 continue
+            if record.backup_id != entry.get("backup_id"):
+                self._save_assignment(appid, {**entry, "backup_id": record.backup_id})
             mgr = _backup.BackupManager.__new__(_backup.BackupManager)
             mgr.record = record
             mgr._counter = 0
