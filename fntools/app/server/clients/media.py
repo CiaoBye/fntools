@@ -396,6 +396,38 @@ class MediaClient:
         }
         return self.request("/image/temp/getFromCloud", method="POST", body=body)
 
+    # ---- 媒体库封面（契约来自影视前端 JS：GET /mdb/list、POST /mdb/getPoster|setPoster）----
+    def mdb_list(self) -> ApiResponse:
+        return self.request("/mdb/list")
+
+    def mdb_libraries(self) -> list[dict]:
+        """返回 [{guid, title, dirs}]；兼容 data 为列表或 {list|items: [...]} 两种结构。"""
+        resp = self.mdb_list()
+        if not resp.ok:
+            raise MediaApiError(resp.error or "读取媒体库列表失败")
+        data = (resp.data or {}).get("data")
+        if isinstance(data, dict):
+            data = data.get("list") or data.get("items") or []
+        out = []
+        for entry in data if isinstance(data, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            guid = str(entry.get("guid") or "").strip()
+            title = str(entry.get("title") or entry.get("name") or "").strip()
+            if guid and title:
+                dirs = entry.get("dir_list") if isinstance(entry.get("dir_list"), list) else []
+                out.append({"guid": guid, "title": title,
+                            "dirs": [str(d) for d in dirs if d]})
+        return out
+
+    def mdb_get_poster(self, guid: str) -> ApiResponse:
+        return self.request("/mdb/getPoster", method="POST", body={"guid": guid})
+
+    def mdb_set_poster(self, guid: str, *, custom: bool, poster: str = "") -> ApiResponse:
+        """custom=True 使用自定义封面（poster 为上传返回的 hash_path）；False 恢复默认拼图。"""
+        body = {"guid": guid, "poster_type": 1 if custom else 0, "poster": poster}
+        return self.request("/mdb/setPoster", method="POST", body=body)
+
     def save_edit_detail(self, payload: dict) -> ApiResponse:
         return self.request("/item/saveEditDetail", method="POST", body=payload)
 

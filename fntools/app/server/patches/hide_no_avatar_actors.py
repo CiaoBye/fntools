@@ -63,7 +63,7 @@ class HideNoAvatarActors(Patch):
         group="media",
         id="hide-no-avatar-actors",
         name="隐藏无头像演员",
-        desc="详情页演职人员列表默认仅隐藏无头像演员（保留无头像导演/编剧等主创）；可选「同时隐藏无头像幕后人员」。",
+        desc="隐藏详情页中没有头像的演员（保留导演、编剧等主创），可选同时隐藏无头像幕后人员。",
         version="1.0.1",
         mode="inject",
         risk="low",

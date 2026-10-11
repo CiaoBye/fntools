@@ -96,8 +96,7 @@ class DockerIconManager(Patch):
         id=PATCH_ID,
         group="docker",
         name="镜像图标",
-        desc="按本地镜像换图标（图标是镜像级的，使用该镜像的容器会一起生效）："
-             "内置高清图标库、支持上传与直链，写入前自动留恢复点，可随时还原。",
+        desc="按镜像换图标，使用该镜像的容器同步生效；内置高清图标库，支持上传与直链，可随时还原。",
         version="1.0.0",
         mode="inject",
         risk="low",

@@ -245,6 +245,34 @@ class EmbyClient:
                 return collected
         raise EmbyFetchError("Emby 媒体列表分页过多，已保留原同步基线")
 
+    def virtual_folders(self) -> list[dict]:
+        """媒体库（虚拟文件夹）及其目录：[{name, locations}]。"""
+        ok, folders, err = self.api("/Library/VirtualFolders")
+        if not ok or not isinstance(folders, list):
+            raise EmbyFetchError(f"读取 Emby 媒体库失败：{err or '响应格式异常'}")
+        return [{"name": str(f.get("Name") or ""),
+                 "locations": [str(x) for x in (f.get("Locations") or []) if x]}
+                for f in folders if isinstance(f, dict) and f.get("Name")]
+
+    def library_covers(self) -> list[dict]:
+        """媒体库（虚拟文件夹）及其 Primary 封面标记：[{name, id, tag}]；tag 为空表示无封面。"""
+        ok, folders, err = self.api("/Library/VirtualFolders")
+        if not ok or not isinstance(folders, list):
+            raise EmbyFetchError(f"读取 Emby 媒体库失败：{err or '响应格式异常'}")
+        libs = [{"name": str(f.get("Name") or ""), "id": str(f.get("ItemId") or "")}
+                for f in folders if isinstance(f, dict) and f.get("Name") and f.get("ItemId")]
+        if not libs:
+            return []
+        ok, data, err = self.api("/Items", {"Ids": ",".join(x["id"] for x in libs),
+                                            "Fields": "ImageTags"})
+        if not ok or not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+            raise EmbyFetchError(f"读取 Emby 媒体库封面失败：{err or '响应格式异常'}")
+        tags = {str(i.get("Id")): str((i.get("ImageTags") or {}).get("Primary") or "")
+                for i in data["Items"] if isinstance(i, dict)}
+        for lib in libs:
+            lib["tag"] = tags.get(lib["id"], "")
+        return libs
+
     def image_url(self, item_id: str, image_type: str = "Primary", *,
                   tag: str = "", max_width: int = 2000, quality: int = 90) -> str:
         q: dict[str, Any] = {"maxWidth": max_width, "quality": quality}

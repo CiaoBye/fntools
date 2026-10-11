@@ -283,7 +283,7 @@ class PosterSearchAllLanguages(Patch):
     meta = PatchMeta(
         group="media",
         id="poster-search-all-langs", name="海报搜索（飞牛 / TMDB / Fanart）",
-        desc="飞牛原生海报默认合并中英文（自适应影视新版），保留中文元数据；另可切换 TMDB 所有语言与 Fanart 高清海报。",
+        desc="合并中英文原生海报，并可切换 TMDB、Fanart 高清海报来源。",
         version="0.4.2", mode="inject", risk="medium", needs_root=True,
         config_schema={
             "tmdb_token": {"type": "string", "title": "TMDB API Key / Read Access Token", "secret": True},

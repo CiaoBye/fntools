@@ -94,6 +94,7 @@
   }
   .brand img { width: 30px; height: 30px; border-radius: 8px; display: block; }
   .brand h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
+  html.embedded .brand { display: none; }
   .sidebar nav { display: flex; flex-direction: column; gap: 2px; }
   #nav-groups { display: flex; flex-direction: column; gap: 2px; }
   .nav-label {
@@ -899,6 +900,7 @@
     padding: 10px 12px;
     border-bottom: 1px solid var(--line);
   }
+  th, .nowrap { white-space: nowrap; }
   th {
     color: var(--fg3);
     font-weight: 500;
@@ -1237,14 +1239,14 @@
           </button>
         </div>
       </div>
-      <div class="desc">每次修改系统文件或前端资源前都会自动留下精确快照。可按需单独还原或删除无用记录。</div>
+      <div class="desc">每次改动前自动留下快照，可单独还原或删除无用记录。</div>
       <table>
         <thead>
           <tr>
-            <th>备份 ID</th>
-            <th>补丁名称</th>
+            <th>编号</th>
+            <th>功能</th>
             <th>创建时间</th>
-            <th>条目数</th>
+            <th>项数</th>
             <th>状态</th>
             <th>操作</th>
           </tr>
@@ -1284,6 +1286,8 @@
 <div class="toast" id="toast"></div>
 
 <script>
+// 嵌在飞牛桌面窗口里时，窗口标题栏已有图标和名称，侧边栏不再重复显示品牌区
+try { if (window.self !== window.top) document.documentElement.classList.add('embedded'); } catch (_) { document.documentElement.classList.add('embedded'); }
 const $ = (s) => document.querySelector(s);
 let adminLoginPromise = null;
 function requestAdminSession() {
@@ -1560,6 +1564,7 @@ const NAV_GROUPS = [
 const KNOWN_GROUPS = {
   'hide-no-avatar-actors': 'media',
   'emby-poster-sync': 'media',
+  'library-cover-sync': 'media',
   'poster-search-all-langs': 'media',
   'music-artist-cover': 'music',
   'music-metadata-sync': 'music',
@@ -1606,6 +1611,20 @@ const FEATURE_UI = {
     ],
     note: 'Emby 地址与 API Key 在「设置」中配置。',
   },
+  'library-cover-sync': {
+    icon: 'image',
+    needsEnabled: true,
+    primary: { act: 'libcover-sync', label: '立即同步' },
+    ops: [
+      { act: 'libcover-sync', label: '立即同步' },
+      { act: 'libcover-plan', label: '预览匹配' },
+      { act: 'libcover-restore', label: '还原默认封面' },
+    ],
+    settings: [
+      { k: 'library_cover_interval', label: '检查间隔（秒，0 为关闭）', type: 'number' },
+    ],
+    note: '以 Emby 库封面为来源，按库名同步。Emby 地址与 API Key 在「设置」中配置，可先「预演」查看匹配；停用后已设置的封面保留。',
+  },
   'poster-search-all-langs': {
     icon: 'image',
     note: 'TMDB / Fanart 的 API Key 与出站代理在「设置」中配置。',
@@ -1634,17 +1653,17 @@ const FEATURE_UI = {
       { act: 'music-metadata-drift', label: '检测元数据差异' },
       { act: 'music-fill-missing-years', label: '补齐空缺年份' },
     ],
-    note: '开关控制飞牛音乐扫描完成后是否自动补齐空缺年份；检测差异与手动补齐随时可用。',
+    note: '开关控制扫描后是否自动补年份；检测差异和手动补齐随时可用。',
   },
   'music-auto-refresh': {
     icon: 'tag',
-    note: '默认关闭。开启时只建立基线，之后每 30 秒检测新的音频 / 同名歌词文件变更，稳定后自动刷新。无需保持浏览器打开；音乐管理员会话失效后需重新登录。关闭停止监听，已刷新的内容与歌词备份保留。',
+    note: '默认关闭。开启后建立基线，每 30 秒检测变更并自动刷新；音乐管理员会话失效后需重新登录。关闭后已刷新的内容保留。',
   },
   'music-artist-align': {
     icon: 'users',
     tag: { cls: 'warn', text: '改数据库' },
     confirmToggle: true,
-    note: '开启即净化：合唱曲目归入专辑艺术家，移除没有独立专辑的客串歌手；关闭即按净化时的逐行记录还原。开关前会再次确认。',
+    note: '开启即净化，关闭按记录还原；开关前会再次确认。',
   },
   'docker-icon-manager': {
     icon: 'docker',
@@ -1662,12 +1681,7 @@ const FEATURE_UI = {
       { k: 'icon_local_dir', label: '自备图标目录', type: 'text', placeholder: '留空则用数据目录下的 icons-local' },
       { k: 'icon_cache_dir', label: '下载缓存目录', type: 'text', placeholder: '留空则用数据目录下的 icon-cache' },
     ],
-    note: '图标是**按镜像**设置的（飞牛读 /docker/images/<镜像名>.png）：给一个镜像换好图标，'
-        + '用它建的所有容器、以及「本地镜像」页里同一个镜像都会一起生效——所以没有容器的镜像也能先配好图。'
-        + '图标写入 /usr/trim/var/dockermgr/resources/images/，刷新飞牛 Docker 页面即可看到'
-        + '（该目录有 1 小时浏览器缓存，必要时强刷）。'
-        + '图标可以点「下载图标库到本地」让 NAS 自己抓，也可以自己用下载工具抓好后把 PNG 放进'
-        + '「自备图标目录」（保持图标名即可，例如 emby-1.png）；命中本地后完全不联网。',
+    note: '图标按镜像设置：换好后，用该镜像的所有容器和「本地镜像」页都会生效。写入后刷新飞牛 Docker 页面即可（有 1 小时缓存，必要时强刷）。可点「下载图标库到本地」，或把 PNG（如 emby-1.png）放进「自备图标目录」，命中本地后不再联网。',
   },
   'fnos-app-icons': {
     icon: 'image',
@@ -1679,9 +1693,7 @@ const FEATURE_UI = {
     ops: [
       { act: 'appicon-manage', label: '管理系统应用图标' },
     ],
-    note: '⚠️ 应用图标位于 /usr/trim/www 目录下，而当前飞牛版本对该目录有秒级还原保护'
-        + '（写入后约 10 秒即从 www.zip 还原，实测验证），因此这里替换的图标无法保留——**建议保持关闭**。'
-        + '镜像/容器图标写在 /usr/trim/var/dockermgr/ 下，不受此限制。',
+    note: '⚠️ 当前飞牛版本会在约 10 秒内还原 /usr/trim/www，替换的图标无法保留，建议保持关闭。镜像/容器图标不受影响。',
   },
   'compose-icons': {
     icon: 'box',
@@ -1877,15 +1889,16 @@ function collectConfigFromTabs() {
 /* ---------- 备份列表 ---------- */
 async function loadBackups() {
   const res = await api('/api/backups');
+  const nameOf = (id) => (PATCHES.find(p => p.meta.id === id)?.meta.name) || id;
   const rows = (res.backups || []).map(b => `<tr>
-    <td class="muted" style="font-family:ui-monospace,Menlo,monospace">${esc(b.backup_id)}</td>
-    <td><b>${esc(b.patch_id)}</b></td>
-    <td class="muted">${esc(b.created_at)}</td>
-    <td>${esc(b.items)} 项</td>
-    <td>${b.reverted ? '<span class="badge off">已回滚</span>'
+    <td class="muted nowrap" style="font-family:ui-monospace,Menlo,monospace" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
+    <td><b>${esc(nameOf(b.patch_id))}</b></td>
+    <td class="muted nowrap">${esc(b.created_at)}</td>
+    <td class="nowrap">${esc(b.items)} 项</td>
+    <td class="nowrap">${b.reverted ? '<span class="badge off">已回滚</span>'
          : b.applied ? '<span class="badge ok">已应用</span>' : '<span class="badge warn">未完成</span>'}</td>
-    <td>
-      <div class="row" style="gap:6px">
+    <td class="nowrap">
+      <div class="row" style="gap:6px;flex-wrap:nowrap">
         ${b.reverted ? '' : `<button class="btn btn-sm danger" data-rb="${esc(b.backup_id)}">回滚</button>`}
         <button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>
       </div>
@@ -2095,7 +2108,7 @@ document.addEventListener('click', async (e) => {
     const force = act === 'poll-force';
     if (force && !await askConfirm({
     title: '全量重新同步 Emby 海报',
-    desc: '将忽略旧图片标记，重新处理全部 Emby 条目。已匹配影片的海报、背景和 Logo 会以 Emby 当前图片覆盖，耗时可能较长。',
+    desc: '将重新处理全部 Emby 条目，已匹配影片的海报、背景和 Logo 会被 Emby 当前图片覆盖，耗时较长。',
     confirmText: '开始重新同步',
   })) return;
     actBtn.disabled = true;
@@ -2104,6 +2117,30 @@ document.addEventListener('click', async (e) => {
       const extra = r.message ? `　${r.message}` : '';
       toast(`扫描完成：检查 ${r.checked || 0}，变化 ${r.changed || 0}，同步 ${r.synced?.length || 0}，未匹配 ${r.unmatched?.length || 0}，失败 ${r.errors?.length || 0}${extra}`,
             r.ok === false || r.errors?.length ? 'err' : 'ok');
+      await loadPatches();
+    } finally {
+      actBtn.disabled = false;
+    }
+  } else if (act === 'libcover-plan' || act === 'libcover-sync' || act === 'libcover-restore') {
+    const base = '/api/patch-custom/library-cover-sync';
+    if (act === 'libcover-restore' && !await askConfirm({
+      title: '还原默认封面',
+      desc: '已同步的媒体库将恢复为飞牛自动拼图封面；若保持启用，下次检查会再次同步。',
+      confirmText: '还原',
+    })) return;
+    actBtn.disabled = true;
+    try {
+      const r = await api(`${base}/${act === 'libcover-plan' ? 'plan' : act === 'libcover-sync' ? 'sync' : 'restore-default'}`,
+                          { method: 'POST', body: {} });
+      if (act === 'libcover-plan') {
+        if (r.ok === false) { toast('预览失败：' + (r.message || '未知原因'), 'err'); return; }
+        (r.items || []).forEach(i => toast(`${i.title} ← ${i.file ? i.file.split('/').pop() : '—'}：${i.reason || i.action}`));
+      } else if (act === 'libcover-sync') {
+        toast(`同步完成：已同步 ${r.synced?.length || 0} 个，失败 ${r.errors?.length || 0}`, r.errors?.length ? 'err' : 'ok');
+        (r.errors || []).forEach(e => toast(`! ${e.title}：${e.error}`, 'err'));
+      } else {
+        toast(`已还原 ${r.restored?.length || 0} 个，失败 ${r.errors?.length || 0}`, r.errors?.length ? 'err' : 'ok');
+      }
       await loadPatches();
     } finally {
       actBtn.disabled = false;
@@ -2444,13 +2481,14 @@ $('#log-filters').onclick = (e) => {
 function showDiagnose(r) {
   const cls = r.match_rate >= 80 ? 'ok' : 'warn';
   const rows = (list) => (list || []).map(x =>
-    `<div class="muted">· ${esc(x.name)}${x.target ? ' → ' + esc(x.target) : ''}</div>`).join('');
+    `<div class="muted">· ${esc(x.name)}${x.target ? ' → ' + esc(x.target) : ''}${x.reason && x.reason !== '飞牛影视中未找到对应条目' ? '：' + esc(x.reason) : ''}</div>`).join('');
   const html = `<div style="max-height:60vh;overflow:auto">
     <p><span class="badge ${cls}">匹配率 ${esc(r.match_rate)}%</span>
        取样 ${esc(r.emby.sampled)} / Emby 共 ${esc(r.emby.items_total)} 条 ·
        影视 ${esc(r.media.entries)} 条</p>
     <p>匹配 <b>${esc(r.matched)}</b> 条（其中 ${esc(r.matched_with_poster)} 条有海报），
        未匹配 <b>${esc(r.unmatched)}</b> 条</p>
+    ${r.libraries ? `<p class="muted">参与同步的媒体库：${esc(r.libraries.shared.join('、') || '无')}${r.libraries.emby_only.length ? '<br>跳过 Emby 独有媒体库：' + esc(r.libraries.emby_only.join('、')) : ''}</p>` : '<p class="muted">未能对应两边媒体库目录，按全部 Emby 条目匹配</p>'}
     ${r.samples && r.samples.matched.length ? '<p><b>匹配示例</b></p>' + rows(r.samples.matched) : ''}
     ${r.samples && r.samples.unmatched.length ? '<p><b>未匹配示例</b></p>' + rows(r.samples.unmatched) : ''}
     <p class="muted">${esc(r.hint || '')}</p>
@@ -2485,7 +2523,7 @@ async function refreshDriftedMetadata(items, btn) {
       '收藏、播放历史、自建歌单都不受影响（曲目记录本身不变）',
       '保留封面、歌词选择和时间偏移；在线和手动关联歌词不改动',
     ],
-    note: '当前支持更新已有歌词；新增、移除或存在歧义的歌词会保留原值并提示。库中没有的艺术家或风格会在结果里列出来。',
+    note: '仅更新已有歌词；新增、移除或有歧义的歌词保留原值并提示。库中没有的艺术家或风格会列出。',
     confirmText: '开始刷新',
   })) return;
 
@@ -2596,7 +2634,7 @@ function showMetadataDrift(data) {
          <div style="font-size:15px;margin-bottom:6px">未发现差异 🎉</div>
          <div class="muted">${data.full
             ? '在本次成功读取的标签与已有本地歌词中未发现差异；未完成的检查见上方提示。'
-            : '默认检查音频或同名歌词文件比库记录更新的曲目。若外部工具保留了修改时间，可以点「全量检查」逐个比对全部文件（约需几分钟）。'}</div>
+            : '默认检查比库记录更新的音频或歌词文件；若外部工具保留了修改时间，可点「全量检查」比对全部文件（约需几分钟）。'}</div>
        </div>`;
 
   const mask = document.createElement('div');
@@ -3268,7 +3306,7 @@ async function showComposeIconModal() {
   const renderHint = (injected) => {
     hintEl.innerHTML = injected
       ? '页面脚本已挂载：换好图标后刷新飞牛 Docker 页面即可看到。'
-      : '<span style="color:var(--warn,#e5a50a)">页面脚本未挂载——图标不会生效。请在上一个功能里保持本功能处于「开启」状态（系统升级后可能需要重新开启）。</span>';
+      : '<span style="color:var(--warn,#e5a50a)">页面脚本未挂载，图标不会生效。请保持上一个功能处于「开启」（系统升级后可能需重新开启）。</span>';
   };
 
   const renderList = () => {

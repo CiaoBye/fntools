@@ -136,6 +136,9 @@ def cmd_disable(args) -> int:
 
 def cmd_reapply_all(args) -> int:
     """重新应用所有已启用的补丁（应用升级后自动同步最新补丁代码）。"""
+    import os
+    # 本命令跑在升级回调里，会阻塞应用中心的安装进度；首轮同步交给重启后的服务。
+    os.environ["FNTOOLS_DEFER_SYNC"] = "1"
     _load()
     print(_c("── 重新应用所有已启用补丁 ────────────────────────", "b"))
     count = 0

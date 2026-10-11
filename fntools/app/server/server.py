@@ -47,7 +47,7 @@ CONFIG_WHITELIST = {
     "webhook_token", "sync_enabled", "first_run_mode", "tmdb_token", "tmdb_proxy_url", "poster_proxy_url", "assets_dir",
     "filter_crew", "fanart_token", "fanart_proxy_url",
     "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year",
-    "icon_cache_dir", "icon_local_dir",
+    "icon_cache_dir", "icon_local_dir", "library_cover_interval",
 }
 
 SECRET_KEYS = {"emby_token", "media_token", "tmdb_token", "fanart_token", "webhook_token"}
@@ -135,6 +135,28 @@ def _trusted_host(host_header: str) -> bool:
     return host in names
 
 
+def _is_private_base(base: str) -> bool:
+    """影视登录只允许发往本机/内网 IP 字面量，避免账号密码被送到任意主机。"""
+    try:
+        host = urllib.parse.urlsplit(base if "//" in base else "//" + base).hostname or ""
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def _int_arg(value: Any, default: int, lo: int = 1, hi: int = 5000) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _mask(value: str) -> str:
     if not value:
         return ""
@@ -201,6 +223,10 @@ def _film_browser_port() -> int:
         except (OSError, ValueError):
             continue
     return 8005
+
+
+class _BodyTooLarge(Exception):
+    pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -365,6 +391,8 @@ class Handler(BaseHTTPRequestHandler):
     def text(self, code: int, s: str, ctype: str = "text/plain; charset=utf-8") -> None:
         self._send(code, s.encode("utf-8"), ctype)
 
+    MAX_BODY_BYTES = 1024 * 1024
+
     def read_json(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -372,6 +400,8 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if length <= 0:
             return {}
+        if length > self.MAX_BODY_BYTES:
+            raise _BodyTooLarge()
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -429,11 +459,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._static("index.html")
             else:
                 self._static(path.lstrip("/"))
+        except _BodyTooLarge:
+            self.close_connection = True
+            self.json(413, {"error": "请求体过大"})
         except Exception as exc:
             _log.error(f"处理 {method} {path} 异常：{exc}")
             import traceback
             _log.error(traceback.format_exc()[-1000:])
-            self.json(500, {"error": str(exc)})
+            self.json(500, {"error": "服务内部错误，详见应用日志"})
 
     # ---- REST API -----------------------------------------------------------
     def _api(self, method: str, path: str, query: dict) -> None:
@@ -615,7 +648,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, {k: _mask(v) if k in SECRET_KEYS and isinstance(v, str) else v
                                        for k, v in cfg.items() if k in keys})
             if action == "logs" and method == "GET":
-                n = int(query.get("lines") or 100)
+                n = _int_arg(query.get("lines"), 100)
                 return self.json(200, {"lines": _log.tail(env.APP_LOG, n)})
             return self.json(404, {"error": f"未知操作：{action}"})
 
@@ -706,7 +739,7 @@ class Handler(BaseHTTPRequestHandler):
         # 日志
         if path == "/api/logs":
             which = query.get("type") or "app"
-            n = int(query.get("lines") or 200)
+            n = _int_arg(query.get("lines"), 200)
             target = env.AUDIT_LOG if which == "audit" else env.APP_LOG
             return self.json(200, {"type": which, "lines": _log.tail(target, n)})
 
@@ -735,7 +768,11 @@ class Handler(BaseHTTPRequestHandler):
             if not username or not password:
                 return self.json(400, {"ok": False, "message": "请填写飞牛账号与密码"})
             cfg = _store.CONFIG.all()
-            base = body.get("media_base") or cfg.get("media_base") or "http://127.0.0.1:5666"
+            configured = str(cfg.get("media_base") or "http://127.0.0.1:5666")
+            base = str(body.get("media_base") or configured)
+            if base.rstrip("/") != configured.rstrip("/") and not _is_private_base(base):
+                return self.json(400, {"ok": False,
+                                       "message": "影视地址必须是本机或内网 IP，已拒绝发送账号密码"})
             client = MediaClient(base, "")
             resp = client.login(username, password)
             if not resp.ok or not client.token:

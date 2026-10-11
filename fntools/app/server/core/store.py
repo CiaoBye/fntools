@@ -99,6 +99,8 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     # Docker 图标库的本地缓存目录；留空则用数据目录下的 icon-cache。
     # 下载过一次后，面板里的图标全部命中本地，不再逐张联网。
     "icon_cache_dir": "",
+    # 媒体库封面同步：检查间隔（秒，0 为关闭）
+    "library_cover_interval": 600,
     # 自行下载的图标目录：把「图标名.png」放进去即可被直接使用（无需改名）。
     # 适合用下载工具批量抓图标库的场景；留空则用数据目录下的 icons-local。
     "icon_local_dir": "",

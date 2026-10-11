@@ -99,8 +99,7 @@ class FnosAppIcons(Patch):
         id=PATCH_ID,
         group="docker",
         name="系统应用图标",
-        desc="替换飞牛桌面与应用中心里各应用的图标（Docker、影视、相册、文件管理…），"
-             "写入前自动备份原图标，可单个或一键还原。",
+        desc="替换飞牛桌面与应用中心的应用图标，写入前自动备份，可单个或一键还原。",
         version="1.0.0",
         mode="inject",
         risk="medium",
