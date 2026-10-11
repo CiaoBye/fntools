@@ -37,7 +37,113 @@ from clients.emby import EmbyClient, EmbyFetchError, EmbyItem, parse_webhook
 from clients.media import MediaClient, base_from_host, discover_local_token
 from core import log as _log
 from core import store as _store
-from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from core.patch import (ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
+                        defer_initial_sync, register)
+
+
+# 飞牛影视只有电影和剧集，没有合集；Emby 的 BoxSet 永远匹配不到目标，
+# 不参与同步，避免每轮都被记为「未匹配」并反复重试。
+SYNC_ITEM_TYPES = "Movie,Series"
+
+# 飞牛影视刮削/重建条目期间，写入会短暂返回「Item 不存在」「人物不存在」等错误。
+# 出现失败时按此间隔（秒）提前重试，用完后交回常规轮询。
+QUICK_RETRY_DELAYS = (120, 300, 900)
+
+MEDIA_NOT_FOUND = "飞牛影视中未找到对应条目"
+
+
+def _is_syncable(item: EmbyItem) -> bool:
+    """只同步飞牛影视能对应上的条目：电影/剧集，且不是 .strm。
+
+    .strm 只出现在榜单类库（如「电影100」），飞牛影视没有建这些库；
+    与真实库重复的会把角标海报带过去，只有 .strm 的说明本地文件还在下载，都不应同步。
+    """
+    return item.item_type in SYNC_ITEM_TYPES.split(",") and not _is_strm(item)
+
+
+def _path_parts(path: Any) -> tuple[str, ...]:
+    return tuple(x for x in str(path or "").replace("\\", "/").split("/") if x)
+
+
+def _same_dir(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    """两端看到的是不是同一个目录：末尾逐级相同，且相同部分覆盖较短一方或至少两级。
+
+    Emby 常跑在容器里（/Media/...）或别的机器上（D:\\Media\\...、\\\\nas\\share\\...），
+    飞牛影视看到的是宿主机路径（/vol2/1000/Media/...），所以只比较末尾几级。
+    """
+    common = 0
+    for x, y in zip(reversed(a), reversed(b)):
+        if x != y:
+            break
+        common += 1
+    return common > 0 and (common == min(len(a), len(b)) or common >= 2)
+
+
+class LibraryScope:
+    """Emby 与飞牛影视「两边都有」的媒体库；只有落在这些库目录下的 Emby 条目才同步。"""
+
+    def __init__(self, shared: list[dict], emby_only: list[str]):
+        self.shared = shared          # [{name, fn_name, locations: [parts]}]
+        self.emby_only = emby_only    # Emby 独有的媒体库名
+
+    def contains(self, item: EmbyItem) -> bool:
+        parts = _path_parts(item.path)
+        return any(parts[:len(loc)] == loc
+                   for lib in self.shared for loc in lib["locations"])
+
+    def summary(self) -> dict:
+        return {"shared": [lib["name"] for lib in self.shared], "emby_only": self.emby_only}
+
+
+def build_library_scope(emby_folders: list[dict], fn_libraries: list[dict]) -> LibraryScope | None:
+    """按目录（末尾逐级相同）或库名对应两边媒体库。
+
+    一个都对应不上时返回 None：多半是 Emby 不在本机、路径完全不同，
+    此时调用方退回「按全部条目匹配」，不把同步整体关掉。
+    """
+    fn = [(lib.get("title", ""), [_path_parts(d) for d in lib.get("dirs") or []])
+          for lib in fn_libraries]
+    shared, emby_only = [], []
+    for folder in emby_folders:
+        locations = [_path_parts(x) for x in folder.get("locations") or []]
+        locations = [loc for loc in locations if loc]
+        match = next((name for name, dirs in fn
+                      if any(_same_dir(loc, d) for loc in locations for d in dirs)), None)
+        if match is None:
+            match = next((name for name, _ in fn if name and name == folder.get("name")), None)
+        if match is not None and locations:
+            shared.append({"name": folder.get("name", ""), "fn_name": match, "locations": locations})
+        else:
+            emby_only.append(folder.get("name", ""))
+    return LibraryScope(shared, emby_only) if shared else None
+
+
+def _tmdb_key(item: EmbyItem) -> tuple[str, str] | None:
+    tmdb = str((item.provider_ids or {}).get("Tmdb") or "").strip()
+    return (item.item_type, tmdb) if tmdb else None
+
+
+def _is_strm(item: EmbyItem) -> bool:
+    return (item.path or "").lower().endswith(".strm")
+
+
+def drop_list_duplicates(items: list[EmbyItem]) -> tuple[list[EmbyItem], list[EmbyItem]]:
+    """同一部片在多个 Emby 库出现时，丢弃 .strm 榜单条目，只保留真实媒体文件条目。
+
+    榜单类库（如「电影100」）的海报常被加上排名、规格等角标；它们与真实库条目 TMDB 相同，
+    若也同步，会把角标海报覆盖到飞牛里的真实条目上。榜单里独有的片子（没有真实库副本）照常同步。
+    """
+    real = {_tmdb_key(i) for i in items if not _is_strm(i) and _tmdb_key(i)}
+    kept, dropped = [], []
+    for item in items:
+        (dropped if _is_strm(item) and _tmdb_key(item) in real else kept).append(item)
+    return kept, dropped
+
+
+def _is_raster_image(data: bytes) -> bool:
+    """飞牛影视只接受位图；Emby 上偶有 SVG 等矢量 Logo，上传会得到 Internal Error。"""
+    return (data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG\r\n\x1a\n") or
+            (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
 
 
 class EmbyPosterSync(Patch):
@@ -46,8 +152,7 @@ class EmbyPosterSync(Patch):
         group="media",
         id="emby-poster-sync",
         name="Emby 海报同步到飞牛影视",
-        desc="监听 Emby 的海报/背景图变更，自动写回飞牛影视，解决"
-             "「本地换了海报但飞牛影视不变」的问题。支持 Webhook 实时触发与定时兜底。",
+        desc="Emby 的海报、背景图变更后自动同步到飞牛影视，支持 Webhook 与定时扫描。",
         version="0.1.0",
         mode="service",
         file_recovery_required=False,
@@ -98,6 +203,23 @@ class EmbyPosterSync(Patch):
             base = base_from_host(cfg.get("media_host", "") or "127.0.0.1")
         return MediaClient(base, cfg.get("media_token", "").strip())
 
+    def _library_scope(self, emby: EmbyClient, media: MediaClient) -> LibraryScope | None:
+        """读取两边媒体库目录并对应；读不到或对应不上时返回 None（按全部条目匹配）。"""
+        try:
+            scope = build_library_scope(emby.virtual_folders(), media.mdb_libraries())
+        except Exception as exc:
+            _log.warn(f"读取媒体库目录失败，本次按全部 Emby 条目匹配：{exc}", tag=self.meta.id)
+            return None
+        if scope is None:
+            _log.warn("未能对应 Emby 与飞牛影视的媒体库目录，按全部 Emby 条目匹配",
+                      tag=self.meta.id)
+        return scope
+
+    def _in_scope(self, items: list[EmbyItem], emby: EmbyClient,
+                  media: MediaClient) -> list[EmbyItem]:
+        scope = self._library_scope(emby, media)
+        return [i for i in items if _is_syncable(i) and (scope is None or scope.contains(i))]
+
     # ---- 状态检查 -----------------------------------------------------------
     def check(self, ctx: PatchContext) -> PatchStatus:
         cfg = self._cfg(ctx)
@@ -141,13 +263,25 @@ class EmbyPosterSync(Patch):
             last_result = st.get("last_result") or {}
             # 旧版把「影视库里不存在」也记作失败；它不代表已匹配影片的写入失败。
             previous_errors = last_result.get("errors") or []
-            missing = lambda e: isinstance(e, dict) and e.get("error") == "飞牛影视中未找到对应条目"
+            missing = lambda e: isinstance(e, dict) and e.get("error") == MEDIA_NOT_FOUND
             failures = [e for e in previous_errors if not missing(e)]
-            unmatched = len(last_result.get("unmatched") or []) + sum(
+            unmatched_items = last_result.get("unmatched") or []
+            ambiguous = [u for u in unmatched_items if isinstance(u, dict) and u.get("ambiguous")]
+            unmatched = len(unmatched_items) - len(ambiguous) + sum(
                 missing(e) for e in previous_errors)
             if failures:
                 details["sync_errors"] = failures
-                messages.append(f"最近同步有 {len(failures)} 个条目失败，等待重试")
+                retry_at = EmbyPosterSync._retry_at
+                if retry_at and int(cfg.get("poll_interval") or 0) > 0:
+                    minutes = max(1, round((retry_at - time.monotonic()) / 60))
+                    messages.append(f"最近同步有 {len(failures)} 个条目失败，约 {minutes} 分钟后自动重试")
+                else:
+                    messages.append(f"最近同步有 {len(failures)} 个条目失败，等待重试")
+            if ambiguous:
+                details["ambiguous"] = ambiguous
+                names = "、".join(str(u.get("name")) for u in ambiguous[:3])
+                messages.append(f"{len(ambiguous)} 个条目在飞牛影视中对应多个条目（{names}），"
+                                f"可能识别错误，请在飞牛影视中修正匹配")
             if unmatched:
                 details["unmatched_count"] = unmatched
                 messages.append(f"{unmatched} 个 Emby 条目不在飞牛影视库中，已跳过")
@@ -210,8 +344,12 @@ class EmbyPosterSync(Patch):
 
             _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
-            # 启用时立刻建基线/复查一次，避免"启用后毫无动静、要等一个轮询周期"
-            if cfg.get("media_token"):
+            # 启用时立刻建基线/复查一次，避免"启用后毫无动静、要等一个轮询周期"。
+            # 升级回调里不做：整库扫描可能耗时数分钟并卡住安装进度，
+            # 服务重启后由 on_start 的启动复查完成。
+            if defer_initial_sync():
+                actions.append("首轮扫描推迟到服务启动后在后台进行")
+            elif cfg.get("media_token"):
                 try:
                     first = self.poll_once()
                     if first.get("first_run"):
@@ -295,6 +433,8 @@ class EmbyPosterSync(Patch):
     _stop_flag: threading.Event | None = None
     _startup_timer: threading.Timer | None = None
     _worker_lock = threading.RLock()
+    _retry_at: float = 0.0
+    _retry_count: int = 0
 
     def _start_worker(self) -> None:
         cls = EmbyPosterSync
@@ -330,17 +470,28 @@ class EmbyPosterSync(Patch):
         return True
 
     def _poll_loop(self, stop: threading.Event) -> None:
+        cls = EmbyPosterSync
+        next_regular = 0.0
         while not stop.is_set():
             cfg = _store.CONFIG.all()
             interval = int(cfg.get("poll_interval") or 0)
             if interval <= 0:
                 stop.wait(30)
                 continue
+            now = time.monotonic()
+            due = min(next_regular, cls._retry_at or next_regular)
+            if now < due:
+                # 分段等待：期间可能有手动扫描安排了提前重试，或间隔被修改。
+                stop.wait(min(due - now, 30))
+                continue
+            if now >= next_regular:
+                next_regular = now + interval
+            with cls._worker_lock:
+                cls._retry_at = 0.0
             try:
                 self.poll_once(stop=stop)
             except Exception as exc:
                 _log.error(f"轮询异常：{exc}", tag=self.meta.id)
-            stop.wait(interval)
 
     # ---- 核心业务 -----------------------------------------------------------
     def poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False,
@@ -349,8 +500,28 @@ class EmbyPosterSync(Patch):
             if stop is not None and stop.is_set():
                 return {"ok": False, "checked": 0, "changed": 0, "synced": [],
                         "errors": [], "message": "同步已取消"}
-            return self._poll_once(dry_run=dry_run, ignore_first_run=ignore_first_run,
-                                   force=force, stop=stop)
+            result = self._poll_once(dry_run=dry_run, ignore_first_run=ignore_first_run,
+                                     force=force, stop=stop)
+            if not dry_run and not (stop is not None and stop.is_set()):
+                self._schedule_retry(len(result.get("errors") or []))
+            return result
+
+    def _schedule_retry(self, failed: int) -> None:
+        """失败后按 QUICK_RETRY_DELAYS 提前安排重试；成功一次即重置。"""
+        cls = EmbyPosterSync
+        with cls._worker_lock:
+            if not failed:
+                cls._retry_count, cls._retry_at = 0, 0.0
+                return
+            if cls._retry_count >= len(QUICK_RETRY_DELAYS):
+                cls._retry_at = 0.0   # 连续失败：交回常规轮询，避免频繁打扰
+                return
+            delay = QUICK_RETRY_DELAYS[cls._retry_count]
+            cls._retry_count += 1
+            cls._retry_at = time.monotonic() + delay
+            attempt = cls._retry_count
+        _log.info(f"{failed} 个条目同步失败，{delay // 60} 分钟后自动重试"
+                  f"（第 {attempt}/{len(QUICK_RETRY_DELAYS)} 次）", tag=self.meta.id)
 
     def _poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False,
                    force: bool = False, stop: threading.Event | None = None) -> dict:
@@ -369,12 +540,36 @@ class EmbyPosterSync(Patch):
         compare_seen = {} if force else seen
 
         try:
-            items = emby.items(item_types="Movie,Series,BoxSet", limit=2000,
+            items = emby.items(item_types=SYNC_ITEM_TYPES, limit=2000,
                                strict=True)
         except EmbyFetchError as exc:
             _log.warn(f"Emby 扫描失败，保留原同步基线：{exc}", tag=self.meta.id)
             return {"ok": False, "checked": 0, "changed": 0, "synced": [],
                     "errors": [{"error": str(exc)}], "message": "Emby 扫描失败，已保留原基线"}
+        scope = self._library_scope(emby, media)
+        items = [it for it in items if it.item_type in SYNC_ITEM_TYPES.split(",")]
+        items, shadows = drop_list_duplicates(items)
+        strm_only = [it for it in items if _is_strm(it)]
+        items = [it for it in items if not _is_strm(it)]
+        outside: list[EmbyItem] = []
+        if scope is not None:
+            outside = [it for it in items if not scope.contains(it)]
+            items = [it for it in items if scope.contains(it)]
+            if scope.emby_only:
+                _log.info(f"只同步两边都有的 {len(scope.shared)} 个媒体库；跳过 Emby 独有媒体库："
+                          f"{'、'.join(scope.emby_only)}（{len(outside)} 个条目）", tag=self.meta.id)
+        repair: set[str] = set()
+        if shadows or strm_only:
+            _log.info(f"已忽略 {len(shadows) + len(strm_only)} 个 .strm 榜单条目"
+                      f"（{len(shadows)} 个与真实库重复，{len(strm_only)} 个尚无本地文件）",
+                      tag=self.meta.id)
+        if shadows:
+            if not st.get("shadow_repaired"):
+                # 旧版本曾把榜单条目的角标海报推到飞牛里的真实条目上；
+                # 首次扫描时让这些真实条目重新同步一次干净的海报（失败的会留在重试队列）。
+                shadow_keys = {_tmdb_key(i) for i in shadows}
+                repair = {i.id for i in items if _tmdb_key(i) in shadow_keys}
+                compare_seen = {k: v for k, v in compare_seen.items() if k not in repair}
         if not items and (seen or st.get("poll_pending")):
             _log.warn("Emby 意外返回空媒体库，保留原同步基线", tag=self.meta.id)
             return {"ok": False, "checked": 0, "changed": 0, "synced": [],
@@ -391,13 +586,17 @@ class EmbyPosterSync(Patch):
                 changed.append(it)
 
         result: dict[str, Any] = {"checked": len(items), "changed": len(changed),
-                                  "synced": [], "unmatched": [], "errors": []}
+                                  "synced": [], "unmatched": [], "errors": [],
+                                  "list_duplicates_skipped": len(shadows),
+                                  "strm_only_skipped": len(strm_only),
+                                  "outside_library_skipped": len(outside),
+                                  "libraries": scope.summary() if scope else None}
 
         # 首次运行策略：避免"刚启用就把整个媒体库处理一遍"。
         #   baseline（默认）= 只记录当前基线，不主动同步
         #   sync           = 首次即全量对齐
         # ignore_first_run=True 时跳过该策略（供"强制扫描"使用）
-        if not compare_seen and not st.get("poll_pending") and not (ignore_first_run or force):
+        if not compare_seen and not repair and not st.get("poll_pending") and not (ignore_first_run or force):
             mode = (cfg.get("first_run_mode") or "baseline").lower()
             result["first_run"] = True
             result["first_run_mode"] = mode
@@ -416,7 +615,7 @@ class EmbyPosterSync(Patch):
 
         if not changed:
             if not dry_run:
-                _store.set_patch_state(self.meta.id, emby_tags=new_seen,
+                _store.set_patch_state(self.meta.id, emby_tags=new_seen, shadow_repaired=True,
                                        poll_pending=[], last_result=result)
             result["message"] = "无变化"
             return result
@@ -433,7 +632,8 @@ class EmbyPosterSync(Patch):
 
         # 扫描到的版本不等于已成功写入的版本。未处理/失败项必须保留
         # 原基线，否则之后的轮询会把失败图片误判成「无变化」。
-        committed_seen = {key: value for key, value in seen.items() if key in new_seen}
+        committed_seen = {key: value for key, value in seen.items()
+                          if key in new_seen and key not in repair}
         changed_ids = {it.id for it in changed}
         committed_seen.update({key: value for key, value in new_seen.items()
                                if key not in changed_ids})
@@ -453,12 +653,15 @@ class EmbyPosterSync(Patch):
                                              "images": r["synced"]})
                 if r.get("unmatched"):
                     pending.append(it.id)
-                    result["unmatched"].append({"id": it.id, "name": it.name})
+                    entry = {"id": it.id, "name": it.name}
+                    if r.get("ambiguous"):
+                        entry.update(ambiguous=True, reason=r.get("message", ""))
+                    result["unmatched"].append(entry)
                     continue
                 expected = {kind for kind in (cfg.get("image_types") or ["Primary"])
                             if it.has_image(kind)}
                 completed = {str(kind).removesuffix("(dry-run)")
-                             for kind in r.get("synced", [])}
+                             for kind in r.get("synced", [])} | set(r.get("skipped", []))
                 if r.get("errors") or not expected.issubset(completed):
                     pending.append(it.id)
                     detail = r.get("errors") or [r.get("message") or "图片未全部同步"]
@@ -473,7 +676,7 @@ class EmbyPosterSync(Patch):
 
         if not dry_run:
             _store.set_patch_state(self.meta.id, emby_tags=committed_seen,
-                                   poll_pending=pending,
+                                   shadow_repaired=True, poll_pending=pending,
                                    last_poll=time.strftime("%Y-%m-%d %H:%M:%S"),
                                    last_result=result)
         return result
@@ -511,6 +714,10 @@ class EmbyPosterSync(Patch):
         item = emby.item(ev.item_id)
         if item is None:
             return {"ok": False, "message": f"Emby 中查不到条目 {ev.item_id}"}
+        if not _is_syncable(item):
+            return {"ok": True, "message": f"{item.name} 是 .strm 或飞牛影视不支持的类型，已忽略"}
+        if not self._in_scope([item], emby, media):
+            return {"ok": True, "message": f"{item.name} 不在飞牛影视也有的媒体库中，已忽略"}
 
         r = self.sync_item(item, cfg=cfg, emby=emby, media=media)
         _log.audit("poster.sync.webhook", patch=self.meta.id,
@@ -523,19 +730,22 @@ class EmbyPosterSync(Patch):
                   media: MediaClient, entries: list[dict] | None = None,
                   dry_run: bool = False, stop: threading.Event | None = None) -> dict:
         """把单个条目的图片从 Emby 同步到飞牛影视。"""
+        if not _is_syncable(item):
+            return {"synced": [], "message": ".strm 或飞牛影视不支持的类型，已忽略"}
         if not any(item.has_image(kind) for kind in (cfg.get("image_types") or ["Primary"])):
             return {"synced": [], "message": "Emby 侧无图片"}
 
         try:
-            target = self._find_media_item(item, media, entries=entries)
+            target, reason = self._match_media_item(item, media, entries=entries)
         except Exception as exc:
             return {"synced": [], "errors": [f"读取飞牛影视媒体库失败：{exc}"]}
         if target is None:
-            return {"synced": [], "unmatched": True,
-                    "message": "飞牛影视中未找到对应条目"}
+            return {"synced": [], "unmatched": True, "ambiguous": reason != MEDIA_NOT_FOUND,
+                    "message": reason}
 
         image_types = cfg.get("image_types") or ["Primary"]
         synced: list[str] = []
+        skipped: list[str] = []
         errors: list[str] = []
 
         for itype in image_types:
@@ -554,6 +764,13 @@ class EmbyPosterSync(Patch):
                 if not data:
                     _log.warn(f"{item.name} 的 {itype} 下载失败：{ctype}", tag=self.meta.id)
                     errors.append(f"{itype}: 下载失败")
+                    continue
+
+                if not _is_raster_image(data):
+                    # 不是错误：飞牛不支持该格式，重试也不会成功，记为已处理以免反复重试。
+                    skipped.append(itype)
+                    _log.info(f"{item.name} 的 {itype} 是 {ctype or '未知格式'}（非 JPG/PNG/WebP），"
+                              f"飞牛影视不支持，已跳过", tag=self.meta.id)
                     continue
 
                 if dry_run:
@@ -581,6 +798,8 @@ class EmbyPosterSync(Patch):
                 errors.append(f"{itype}: {exc}")
 
         out = {"synced": synced, "target": target.get("name", "")}
+        if skipped:
+            out["skipped"] = skipped
         if errors:
             out["errors"] = errors
         return out
@@ -629,36 +848,42 @@ class EmbyPosterSync(Patch):
         return str(entry.get("title") or entry.get("name") or entry.get("tv_title") or "")
 
     @staticmethod
-    def _tmdb_matches_trim(tmdb: str, trim_id: str) -> bool:
-        """判断影视的 trim_id 是否对应某个 Tmdb ID。
+    def _trim_tmdb(trim_id: Any) -> str:
+        """从影视的 trim_id 取出 Tmdb ID。
 
-        实测发现（/compare 端点）：飞牛的 trim_id 形如 **`tt244601`**，
-        也就是「"tt" + tmdbid」，既不是纯数字、也不是真正的 IMDb ID
-        （真正的 IMDb ID 在 `imdb_id` 字段里）。
-        这里兼容三种写法：`tt<tmdb>`、纯数字、以及带空格的情况。
+        实测：电影形如 `tm21058`，剧集形如 `tt81502`，都是「前缀 + tmdbid」，
+        不是 IMDb ID（真正的 IMDb ID 在 `imdb_id` 字段里）。也兼容纯数字写法。
         """
-        t = str(trim_id or "").strip().lower()
-        if not t or not tmdb:
-            return False
-        match = re.fullmatch(r"(?:tt)?\s*(\d+)", t)
-        return bool(match) and match.group(1) == str(tmdb).strip()
+        match = re.fullmatch(r"(?:t[tm])?\s*(\d+)", str(trim_id or "").strip().lower())
+        return match.group(1) if match else ""
+
+    @classmethod
+    def _tmdb_matches_trim(cls, tmdb: str, trim_id: str) -> bool:
+        """判断影视的 trim_id 是否对应某个 Tmdb ID。"""
+        found = cls._trim_tmdb(trim_id)
+        return bool(found and tmdb) and found == str(tmdb).strip()
 
     def _find_media_item(self, item: EmbyItem, media: MediaClient,
                          entries: list[dict] | None = None) -> dict | None:
-        """在飞牛影视中定位同一条目。
+        return self._match_media_item(item, media, entries=entries)[0]
+
+    def _match_media_item(self, item: EmbyItem, media: MediaClient,
+                          entries: list[dict] | None = None) -> tuple[dict | None, str]:
+        """在飞牛影视中定位同一条目，返回 (条目, 未匹配原因)。
 
         匹配策略按可靠性递减：
-          1. 影视 trim_id 对应 Emby 的 Tmdb ID（`tt<tmdbid>` 形态）
+          1. 影视 trim_id 对应 Emby 的 Tmdb ID（`tm<tmdbid>` / `tt<tmdbid>` 形态）
           2. 影视 imdb_id 对应 Emby 的 Imdb ID
           3. 标题完全相同
           4. 去掉年份括号后标题相同（容忍 "xxx (2024)" vs "xxx"）
           5. 条目路径末段目录名相同
-        影视不可达时返回 None，不让异常冒泡到 Webhook 路径。
+        任一层命中多个条目时拒绝写入（避免写错片子），并在原因里列出冲突条目。
         """
+        not_found = MEDIA_NOT_FOUND
         if entries is None:
             entries = self.fetch_media_entries(media)
         if not entries:
-            return None
+            return None, not_found
 
         tmdb = str(item.provider_ids.get("Tmdb") or "").strip()
         imdb = str(item.provider_ids.get("Imdb") or "").strip()
@@ -676,9 +901,8 @@ class EmbyPosterSync(Patch):
             target_kind = kind(entry.get("type") or entry.get("category"))
             if source_kind and target_kind and source_kind != target_kind:
                 continue
-            raw = str(entry.get("trim_id") or "").strip().lower()
-            match = re.fullmatch(r"(?:tt)?\s*(\d+)", raw)
-            ids = {match.group(1)} if match else set()
+            trim_tmdb = self._trim_tmdb(entry.get("trim_id"))
+            ids = {trim_tmdb} if trim_tmdb else set()
             blob = f"{entry.get('path') or ''} {self._entry_title(entry)}"
             ids.update(re.findall(r"(?i)(?<![\w])tmdbid=(\d+)(?!\d)", blob))
             target_imdb = str(entry.get("imdb_id") or "").strip().lower()
@@ -687,22 +911,30 @@ class EmbyPosterSync(Patch):
             candidates.append(entry)
             identities[id(entry)] = (ids, target_imdb)
 
-        def unique(matches):
-            return matches[0] if len(matches) == 1 else None
+        def unique(matches, basis):
+            if len(matches) == 1:
+                return matches[0], ""
+            where = "、".join(f"{self._entry_title(e)}（{e.get('ancestor_name') or '未知媒体库'}）"
+                             for e in matches[:5])
+            reason = (f"飞牛影视有 {len(matches)} 个条目{basis}：{where}，"
+                      f"可能存在识别错误，已跳过以免写错")
+            _log.info(f"{item.name} 匹配到多个影视条目：{reason}", tag=self.meta.id)
+            return None, reason
 
         strong = [entry for entry in candidates if
                   (tmdb and tmdb in identities[id(entry)][0]) or
                   (imdb and imdb.lower() == identities[id(entry)][1])]
         if strong:
-            return unique(strong)
+            basis = f"同为 tmdb={tmdb}" if tmdb else f"同为 imdb={imdb}"
+            return unique(strong, basis)
 
         want = (item.name or "").strip()
         if not want:
-            return None
+            return None, not_found
 
         exact = [e for e in candidates if self._entry_title(e).strip() == want]
         if exact:
-            return unique(exact)
+            return unique(exact, "同名")
 
         # 4) 去掉年份括号后再比
         def strip_year(s: str) -> str:
@@ -718,7 +950,7 @@ class EmbyPosterSync(Patch):
                        and not (source_year and title_year(self._entry_title(e)) and
                                 source_year != title_year(self._entry_title(e)))]
             if matches:
-                return unique(matches)
+                return unique(matches, "标题相同")
 
         # 5) 路径末段目录名
         want_dir = self._norm(item.path).rsplit("/", 1)[-1] if item.path else ""
@@ -726,11 +958,11 @@ class EmbyPosterSync(Patch):
             matches = [e for e in candidates if
                        self._norm(e.get("path")).rsplit("/", 1)[-1] == want_dir]
             if matches:
-                return unique(matches)
+                return unique(matches, "目录名相同")
 
         _log.info(f"影视中未匹配到条目：{item.name}"
                   f"（tmdb={tmdb or '-'}，影视条目 {len(entries)} 个）", tag=self.meta.id)
-        return None
+        return None, not_found
 
     # 图片类型 → 影视 saveEditDetail 的字段名。
     # 依据前端枚举：{Poster:'poster', Backdrop:'backdrop', Logo:'logo', Thumb:'thumb'}
@@ -874,7 +1106,7 @@ class EmbyPosterSync(Patch):
             return {"ok": False, "steps": steps}
 
         # 选目标条目
-        emby_items = emby.items(item_types="Movie,Series,BoxSet", limit=500)
+        emby_items = self._in_scope(emby.items(item_types=SYNC_ITEM_TYPES, limit=500), emby, media)
         step("emby_items", bool(emby_items), f"{len(emby_items)} 个条目")
         target_item = None
         if tmdb:
@@ -934,7 +1166,9 @@ class EmbyPosterSync(Patch):
             return {"ok": False, "stage": "media",
                     "error": f"飞牛影视凭据无效：{tok_msg}"}
 
-        items = emby.items(item_types="Movie,Series,BoxSet", limit=2000)
+        scope = self._library_scope(emby, media)
+        items = [i for i in emby.items(item_types=SYNC_ITEM_TYPES, limit=2000)
+                 if _is_syncable(i) and (scope is None or scope.contains(i))]
         if not items:
             return {"ok": False, "stage": "emby",
                     "error": "Emby 中没有查到影片/剧集（检查媒体库路径与权限）"}
@@ -950,7 +1184,7 @@ class EmbyPosterSync(Patch):
         matched: list[dict] = []
         unmatched: list[dict] = []
         for it in sample:
-            target = self._find_media_item(it, media, entries=entries)
+            target, reason = self._match_media_item(it, media, entries=entries)
             if target:
                 matched.append({"name": it.name, "type": it.item_type,
                                 "has_poster": it.has_image("Primary"),
@@ -958,7 +1192,7 @@ class EmbyPosterSync(Patch):
             else:
                 unmatched.append({"name": it.name, "type": it.item_type,
                                   "tmdb": it.provider_ids.get("Tmdb", ""),
-                                  "path": it.path})
+                                  "path": it.path, "reason": reason})
 
         total = len(sample)
         rate = round(len(matched) / total * 100, 1) if total else 0.0
@@ -968,6 +1202,7 @@ class EmbyPosterSync(Patch):
             "emby": {"server": emby_msg, "items_total": len(items),
                      "sampled": total},
             "media": {"entries": len(entries)},
+            "libraries": scope.summary() if scope else None,
             "matched": len(matched),
             "unmatched": len(unmatched),
             "match_rate": rate,
@@ -987,7 +1222,7 @@ class EmbyPosterSync(Patch):
             media = self._media(cfg)
             limit = int(body.get("limit") or 15)
 
-            emby_items = emby.items(item_types="Movie,Series,BoxSet", limit=500)
+            emby_items = self._in_scope(emby.items(item_types=SYNC_ITEM_TYPES, limit=500), emby, media)
             entries = self.fetch_media_entries(media)
             if not emby_items:
                 return 200, {"ok": False, "error": "Emby 未返回条目"}
@@ -996,14 +1231,10 @@ class EmbyPosterSync(Patch):
 
             emby_tmdb = {str(i.provider_ids.get("Tmdb") or ""): i
                          for i in emby_items if i.provider_ids.get("Tmdb")}
-            # 影视侧 trim_id 是 "tt<tmdbid>" 形态，规整为裸数字后比对
+            # 影视侧 trim_id 是 "tm<tmdbid>" / "tt<tmdbid>" 形态，规整为裸数字后比对
             media_tmdb: dict[str, dict] = {}
             for e in entries:
-                raw = str(e.get("trim_id") or "").strip().lower()
-                if not raw:
-                    continue
-                digits = raw[2:] if raw.startswith("tt") else raw
-                digits = re.sub(r"\D", "", digits)
+                digits = self._trim_tmdb(e.get("trim_id"))
                 if digits:
                     media_tmdb[digits] = e
 
@@ -1122,8 +1353,9 @@ class EmbyPosterSync(Patch):
             if item_id:
                 item = emby.item(item_id)
             elif tmdb:
-                # 按 Tmdb ID 找：先拿全量再筛
-                for cand in emby.items(item_types="Movie,Series,BoxSet", limit=2000):
+                # 按 Tmdb ID 找：先拿两边共有媒体库里的条目再筛
+                for cand in self._in_scope(emby.items(item_types=SYNC_ITEM_TYPES, limit=2000),
+                                           emby, self._media(cfg)):
                     if str(cand.provider_ids.get("Tmdb") or "") == tmdb:
                         item = cand
                         break

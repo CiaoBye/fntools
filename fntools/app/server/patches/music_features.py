@@ -137,7 +137,7 @@ class MusicArtistCover(_MusicFeature):
         id=COVER_ID,
         group="music",
         name="歌手封面",
-        desc="导入音乐目录里的 artist.jpg，或在线搜图更换歌手封面；可在飞牛音乐歌手页挂载换封面按钮。",
+        desc="导入目录里的 artist.jpg 或在线搜图，为歌手换封面。",
         version="1.0.0",
         mode="inject",
         risk="low",
@@ -179,8 +179,7 @@ class MusicMetadataSync(_MusicFeature):
         id=METADATA_ID,
         group="music",
         name="曲目信息同步",
-        desc="飞牛音乐扫描完成后，从歌曲内嵌的 YEAR / DATE 标签自动补齐新曲目的空缺年份；"
-             "检测元数据差异、手动补齐年份随时可用。",
+        desc="扫描后自动用歌曲内嵌的 YEAR / DATE 标签补齐空缺年份，也可手动检测差异。",
         version="1.0.0",
         mode="inject",
         risk="low",
@@ -215,8 +214,7 @@ class MusicMetadataSync(_MusicFeature):
 class MusicAutoRefresh(_MusicFeature):
     meta = PatchMeta(
         id=AUTO_REFRESH_ID, group="music", name="自动刷新元数据",
-        desc="每 30 秒检测已入库音频及同名歌词文件的变化，写入稳定后自动刷新标签与已有歌词。"
-             "首次开启仅建立基线，不覆盖现有差异；使用飞牛音乐现有的有效管理员会话。",
+        desc="每 30 秒检测音频和同名歌词的变化，稳定后自动刷新标签与歌词；首次开启只建立基线。",
         mode="service", risk="medium", needs_root=True, requires_bins=["ffprobe"],
         default_enabled=False,
     )
@@ -296,7 +294,7 @@ class MusicArtistAlign(_MusicFeature):
         id=ALIGN_ID,
         group="music",
         name="歌手列表净化",
-        desc="把合唱曲目统一归入专辑艺术家，移除没有独立专辑的客串歌手。开启即净化，关闭即按逐行记录还原。",
+        desc="合唱曲目归入专辑艺术家，移除无独立专辑的客串歌手；关闭即还原。",
         version="1.0.0",
         mode="inject",
         risk="medium",

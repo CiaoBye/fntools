@@ -144,6 +144,8 @@ run_test "Compose 图标" "python3 tests/test_compose_icons.py"
 run_test "图标恢复与并发" "python3 tests/test_icon_recovery.py"
 run_test "Compose 来源与鉴权" "python3 tests/test_compose_origin.py"
 run_test "下载连接安全" "python3 tests/test_secure_download.py"
+run_test "接口加固" "python3 tests/test_server_hardening.py"
+run_test "媒体库封面同步" "python3 tests/test_library_cover_sync.py"
 
 # ---- 4. 打包 ---------------------------------------------------------------
 step "打包 .fpk"

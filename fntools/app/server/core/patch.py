@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import pkgutil
 import sys
 import time
@@ -31,6 +32,15 @@ from . import log as _log
 from . import store as _store
 from .exec import ExecResult, Runner
 from .locking import operation_locked
+
+def defer_initial_sync() -> bool:
+    """升级回调（`fntools reapply-all`）里重新启用补丁时，不在回调中同步等待首轮同步。
+
+    回调是短命的 CLI 进程且会阻塞应用中心的安装进度，真正的首轮同步
+    由随后重启的服务在 on_start / 工作线程里完成。
+    """
+    return os.environ.get("FNTOOLS_DEFER_SYNC") == "1"
+
 
 # ---- 元数据 -----------------------------------------------------------------
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}

@@ -460,7 +460,7 @@ class MusicArtistEnhancer(Patch):
         group="music",
         id="music-artist-enhancer",
         name="飞牛音乐网页入口",
-        desc="在飞牛音乐网页端挂载工具箱脚本（歌手页换封面按钮、扫描后补年份），由音乐功能按需自动启停。",
+        desc="在飞牛音乐网页挂载工具箱脚本，由音乐功能按需启停。",
         version="2.0.0",
         mode="inject",
         risk="low",

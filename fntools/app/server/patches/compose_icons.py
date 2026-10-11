@@ -177,8 +177,7 @@ class ComposeIcons(Patch):
         id=PATCH_ID,
         group="docker",
         name="Compose 项目图标",
-        desc="给飞牛 Docker 界面的 Compose 项目卡片换图标：往页面注入一个小脚本完成替换，"
-             "不改动 Docker 配置、不碰 webpack bundle 与 www.zip。",
+        desc="给 Docker 的 Compose 项目卡片换图标，通过注入页面脚本实现，不改动 Docker 配置。",
         version="1.0.0",
         mode="inject",
         risk="medium",
