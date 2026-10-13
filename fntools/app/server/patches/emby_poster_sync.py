@@ -66,7 +66,10 @@ def _path_parts(path: Any) -> tuple[str, ...]:
 
 
 def _same_dir(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
-    """两端看到的是不是同一个目录：末尾逐级相同，且相同部分覆盖较短一方或至少两级。
+    """两端看到的是不是同一个目录：末尾至少两级相同，或两个路径完全一致。
+
+    只有一级相同（如 /Media 对 /vol1/x/Media）太宽泛，会把无关目录当成同一个库；
+    这种情况交给调用方按库名对应。
 
     Emby 常跑在容器里（/Media/...）或别的机器上（D:\\Media\\...、\\\\nas\\share\\...），
     飞牛影视看到的是宿主机路径（/vol2/1000/Media/...），所以只比较末尾几级。
@@ -76,7 +79,7 @@ def _same_dir(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
         if x != y:
             break
         common += 1
-    return common > 0 and (common == min(len(a), len(b)) or common >= 2)
+    return common >= 2 or (common > 0 and common == len(a) == len(b))
 
 
 class LibraryScope:
@@ -781,10 +784,7 @@ class EmbyPosterSync(Patch):
                     errors.append("同步已取消，未上传或保存图片")
                     break
 
-                source_url = emby.image_url(item.id, itype, tag=tag,
-                                            max_width=int(cfg.get("max_width") or 2000))
-                resp = self._write_image(media, target, itype, data, cfg,
-                                         source_url=source_url)
+                resp = self._write_image(media, target, itype, data, cfg)
                 if resp.get("ok"):
                     synced.append(itype)
                     _log.info(f"{item.name} 的 {itype} 已同步", tag=self.meta.id)
@@ -1019,7 +1019,7 @@ class EmbyPosterSync(Patch):
         return actual.lstrip("/") == expected.lstrip("/")
 
     def _write_image(self, media: MediaClient, target: dict, itype: str,
-                     data: bytes, cfg: dict, *, source_url: str = "") -> dict:
+                     data: bytes, cfg: dict) -> dict:
         """上传 Emby 实际图片并保存，读回确认后才返回成功。"""
         guid = target.get("guid") or target.get("item_guid") or ""
         if not guid:

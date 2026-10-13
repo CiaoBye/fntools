@@ -117,6 +117,10 @@ class PosterSafetyTests(unittest.TestCase):
         self.assertFalse(same(parts("/Media/Link/Filmlink/欧美电影2"),
                               parts("/vol2/1000/Media/Link/Filmlink/欧美电影")))
         self.assertFalse(same(parts("/"), parts("/vol1")))
+        # 只有末级一级相同太宽泛，不能当成同一个库目录
+        self.assertFalse(same(parts("/Media"), parts("/vol1/x/Media")))
+        self.assertFalse(same(parts("/Movies"), parts("/vol1/1000/Movies")))
+        self.assertTrue(same(parts("/Movies"), parts("/Movies/")))
 
     def test_webhook_outside_shared_libraries_is_ignored(self):
         item = EmbyItem(id="9", name="片单", item_type="Movie", image_tags={"Primary": "p"},

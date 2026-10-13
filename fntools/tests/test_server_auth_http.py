@@ -1,6 +1,7 @@
 """HTTP-level admin authentication regression (loopback only)."""
 
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -53,6 +54,27 @@ class AuthHttpTests(unittest.TestCase):
         with response:
             return response.status, response.headers, json.loads(response.read())
 
+    def raw(self, request: bytes) -> bytes:
+        with socket.create_connection(self.base[len("http://"):].split(":"), timeout=5) as conn:
+            conn.sendall(request)
+            return conn.recv(4096)
+
+    def test_non_ascii_credentials_are_rejected_not_500(self):
+        head = b"GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        bearer = self.raw(head + b"Authorization: Bearer \xe9\xe9\r\n\r\n")
+        self.assertIn(b" 401 ", bearer.split(b"\r\n")[0])
+        cookie = self.raw(head + b"Cookie: fntools_session=1700000000.\xe9\r\n\r\n")
+        self.assertIn(b" 401 ", cookie.split(b"\r\n")[0])
+        session = self.raw(b"POST /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           b"Content-Length: 0\r\nConnection: close\r\n"
+                           b"Authorization: Bearer \xe9\r\n\r\n")
+        self.assertIn(b" 401 ", session.split(b"\r\n")[0])
+
+    def test_safe_equal_handles_non_ascii(self):
+        self.assertTrue(server._safe_equal("令牌", "令牌"))
+        self.assertFalse(server._safe_equal("令牌", "token"))
+        self.assertFalse(server._safe_equal("\udce9", "abc"))
+
     def test_session_and_csrf_gate(self):
         status, _, _ = self.request("/api/config")
         self.assertEqual(status, 401)
@@ -91,6 +113,28 @@ class AuthHttpTests(unittest.TestCase):
             self.assertEqual(self.request("/api/config", method="POST", body={})[0], 200)
             self.assertEqual(self.request("/api/config", method="POST",
                                           headers={"Origin": "http://evil.test"}, body={})[0], 403)
+
+
+
+
+class SlowClientTests(unittest.TestCase):
+    def test_idle_connection_is_closed_instead_of_holding_a_thread(self):
+        self.assertGreater(server.Handler.timeout, 0)
+
+        class Fast(server.Handler):
+            timeout = 0.5
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Fast)
+        httpd.daemon_threads = True
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5) as conn:
+                conn.sendall(b"GET /api/health HTTP/1.1\r\nHost: x\r\n")   # 请求头始终不结束
+                self.assertEqual(conn.recv(1024), b"")                          # 服务端超时后主动断开
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

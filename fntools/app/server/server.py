@@ -82,6 +82,12 @@ def _admin_token() -> str:
         return token
 
 
+def _safe_equal(a: str, b: str) -> bool:
+    """常量时间比较；先编码成字节，避免非 ASCII 输入让 compare_digest 抛 TypeError（变成 500）。"""
+    return hmac.compare_digest(str(a).encode("utf-8", "surrogateescape"),
+                               str(b).encode("utf-8", "surrogateescape"))
+
+
 def _session_value(token: str, issued_at: int | None = None) -> str:
     issued_at = int(time.time()) if issued_at is None else issued_at
     digest = hmac.new(token.encode("ascii"),
@@ -97,7 +103,7 @@ def _valid_session(token: str, value: str) -> bool:
     issued_at = int(timestamp)
     if not 0 <= time.time() - issued_at <= 86400:
         return False
-    return hmac.compare_digest(value, _session_value(token, issued_at))
+    return _safe_equal(value, _session_value(token, issued_at))
 
 
 #: fnOS 远程访问（FN Connect）使用的域名后缀；这些域名的解析不受第三方网页控制。
@@ -232,6 +238,9 @@ class _BodyTooLarge(Exception):
 class Handler(BaseHTTPRequestHandler):
     server_version = f"FnTools/{env.APP_VERSION}"
     protocol_version = "HTTP/1.1"
+    #: 单次读写的超时（秒）。没有它，慢速或半开连接会永久占住一个线程；
+    #: 读请求发生在鉴权之前，令牌模式也一样会受影响。
+    timeout = 30
 
     CORS_ALLOWED_PATHS = {
         "/api/patch-custom/poster-search-all-langs/images",
@@ -316,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
     def _auth_kind(self) -> str:
         token = _admin_token()
         auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), token):
+        if auth.startswith("Bearer ") and _safe_equal(auth[7:].strip(), token):
             return "bearer"
         cookie_header = self.headers.get("Cookie", "")
         for part in cookie_header.split(";"):
@@ -480,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization", "")
             token = _admin_token()
             if not (auth.startswith("Bearer ") and
-                    hmac.compare_digest(auth[7:].strip(), token)):
+                    _safe_equal(auth[7:].strip(), token)):
                 return self.json(401, {"error": "管理员令牌无效"})
             cookie = (f"{SESSION_COOKIE}={_session_value(token)}; Path=/api/; "
                       "HttpOnly; SameSite=Strict; Max-Age=86400")
@@ -851,7 +860,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(segs) >= 4 and segs[2] == "emby":
             token = segs[3]
             expected = _store.CONFIG.get("webhook_token")
-            if not expected or not hmac.compare_digest(token, expected):
+            if not expected or not _safe_equal(token, expected):
                 _log.warn("webhook token 不匹配，已拒绝", tag="hook")
                 return self.json(403, {"error": "token 无效"})
             payload = self.read_json()

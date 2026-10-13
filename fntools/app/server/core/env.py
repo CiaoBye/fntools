@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.5.12"
+APP_VERSION = "0.5.13"
 SERVER_PORT_DEFAULT = 18080
 
 
