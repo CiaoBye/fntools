@@ -57,8 +57,16 @@ def copy_xattrs(src: Path, dest: str | os.PathLike) -> None:
 
 
 def owner_for(path: Path) -> tuple[int, int] | None:
-    """沿目标或其现存祖先目录读取属主 (uid, gid)，供 root 写盘后恢复原属主。"""
-    cur = path
+    """替换已有普通文件时沿用其属主，新建时沿现存祖先目录读取属主 (uid, gid)。"""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode):
+            return st.st_uid, st.st_gid
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    cur = path.parent
     for _ in range(6):
         try:
             st = cur.stat()
@@ -74,11 +82,16 @@ def apply_owner(path: Path, owner: tuple[int, int] | None, *, strict_root: bool 
     """按给定 (uid, gid) 设置属主；root 模式下默认严格失败，非 root 忽略权限不足。"""
     if owner is None or not hasattr(os, "chown"):
         return
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
     try:
-        os.chown(path, owner[0], owner[1], follow_symlinks=False)
-    except (OSError, NotImplementedError) as exc:
-        if strict_root and hasattr(os, "geteuid") and os.geteuid() == 0:
-            raise OSError(f"无法还原属主 {owner} 到 {path}: {exc}") from exc
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return
+        if (st.st_uid, st.st_gid) != owner:
+            os.chown(path, owner[0], owner[1])
+    except OSError:
+        if strict_root and is_root:
+            raise
 
 
 def preserve_file_meta(src: Path, dest: str | os.PathLike, *, mode: int | None = None) -> None:

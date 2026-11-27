@@ -7,16 +7,14 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
-import os
 from pathlib import Path
-import sqlite3
-import stat
-import tempfile
 import threading
 import time
 from typing import Callable
 
+from core import fs as _fs
 from core import log as _log
+from patches._music import common as _music_common
 
 
 #: 默认检测间隔：每轮要 stat 全库音频与歌词，30 秒一轮在大曲库上开销偏大
@@ -87,14 +85,11 @@ class MusicFileWatcher:
 
     @staticmethod
     def _valid_signature(value) -> bool:
-        return isinstance(value, list) and len(value) == 5 and all(type(x) is int for x in value)
+        return _music_common.valid_signature(value)
 
     @staticmethod
     def _signature(path: Path) -> list[int]:
-        st = path.stat()
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError("目标不是普通文件")
-        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+        return _music_common.file_signature(path)
 
     def _update_status(self, **values) -> None:
         with self._status_lock:
@@ -122,21 +117,7 @@ class MusicFileWatcher:
 
     @staticmethod
     def _directory_sidecars(directory: Path) -> dict[str, dict[str, list[int]]]:
-        result: dict[str, dict[str, list[int]]] = {}
-        # Reading the directory once also detects ambiguous case variants.
-        for entry in directory.iterdir():
-            if entry.suffix.lower() not in (".lrc", ".txt"):
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                continue
-            result.setdefault(entry.stem.casefold(), {})[str(entry)] = [
-                st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-            ]
-        return result
+        return _music_common.directory_sidecars(directory)
 
     def _snapshot(self, path: str, sidecars: dict | None = None) -> dict:
         audio = Path(path)
@@ -146,22 +127,9 @@ class MusicFileWatcher:
                 "sidecars": sidecars.get(audio.stem.casefold(), {})}
 
     def _persist(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.state_path.parent,
-                                             prefix=".music-watch-", delete=False) as stream:
-                temporary = Path(stream.name)
-                os.chmod(temporary, 0o600)
-                json.dump({"version": 1, "database": self._db, "files": self._baseline}, stream,
-                          ensure_ascii=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.state_path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        payload = json.dumps({"version": 1, "database": self._db, "files": self._baseline},
+                             ensure_ascii=False)
+        _fs.atomic_write(self.state_path, payload, mode=0o600, fsync_parent=True)
 
     @staticmethod
     def _successful(result: dict) -> bool:
@@ -242,7 +210,7 @@ class MusicFileWatcher:
                 if not db_path:
                     raise OSError("未找到飞牛音乐数据库")
                 database = str(Path(db_path).resolve())
-                with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)) as connection:
+                with closing(_music_common.connect_ro(db_path, timeout=10.0)) as connection:
                     rows = connection.execute("""
                         SELECT t.guid, af.path FROM track t
                         JOIN audio_file af ON af.id = t.audio_file_id

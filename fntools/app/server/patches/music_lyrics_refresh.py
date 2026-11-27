@@ -13,8 +13,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import uuid
+
+from core import fs as _fs
+from patches._music import common as _music_common
 
 MAX_CONTENT_BYTES = 1024 * 1024
 _GUID = re.compile(r"[0-9a-f]{32}\Z")
@@ -65,13 +67,15 @@ def _decode(value):
 
 
 def _stat_signature(info):
-    if not stat.S_ISREG(info.st_mode):
-        raise LyricsRefreshError("歌词或音频路径不是文件")
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return _music_common.stat_signature(
+        info, error_cls=LyricsRefreshError, error_msg="歌词或音频路径不是文件",
+    )
 
 
 def _signature(path):
-    return _stat_signature(Path(path).stat())
+    return _music_common.file_signature(
+        path, error_cls=LyricsRefreshError, error_msg="歌词或音频路径不是文件",
+    )
 
 
 class LocalLyricsStore:
@@ -138,9 +142,7 @@ class LocalLyricsStore:
 
     @staticmethod
     def _sidecar_paths(audio):
-        return [p for p in audio.parent.iterdir()
-                if p.suffix.casefold() in (".lrc", ".txt")
-                and p.stem.casefold() == audio.stem.casefold() and p.is_file()]
+        return _music_common.track_sidecar_paths(audio)
 
     @classmethod
     def _sidecars(cls, audio):
@@ -369,11 +371,7 @@ class LocalLyricsStore:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            dir_fd = os.open(self.backup_dir, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _fs.fsync_dir(self.backup_dir)
         except Exception:
             # An incomplete journal is never accepted as a successful backup.
             path.unlink(missing_ok=True)

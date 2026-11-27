@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import sqlite3
 import re
 from pathlib import Path
@@ -23,6 +24,8 @@ from core import patch as _patch
 from core import store as _store
 from core import env as _env
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from patches._music import album_align as _album_align
+from patches._music import common as _music_common
 
 from .music_artist_enhancer import MusicArtistEnhancer, _setting_enabled
 from .music_auto_refresh import DEFAULT_INTERVAL as _AUTO_REFRESH_DEFAULT_INTERVAL, MusicFileWatcher
@@ -54,23 +57,8 @@ def auto_refresh_interval() -> int:
 
 
 def _align_journal(db_path: Path | None) -> tuple[bool, bool]:
-    """(是否有可还原的逐行净化记录, 是否残留旧版全表快照)。
-
-    开关状态只看逐行记录：旧版全表快照无法区分净化后新增的数据，不能自动还原，
-    因此只作为提示，不让开关显示为「已净化」。"""
-    if not db_path:
-        return False, False
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
-        try:
-            names = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-                "('_fntools_align_journal', '_fntools_backup_track_artist')")}
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return False, False
-    return "_fntools_align_journal" in names, "_fntools_backup_track_artist" in names
+    """(是否有可还原的逐行净化记录, 是否残留旧版全表快照)。"""
+    return _album_align.align_journal_status(db_path)
 
 
 def _enabled(pid: str) -> bool:
@@ -253,15 +241,12 @@ class MusicAutoRefresh(_MusicFeature):
         if not db:
             return ""
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-            try:
+            with closing(_music_common.connect_ro(db, timeout=5.0)) as conn:
                 rows = conn.execute(
                     "SELECT ut.token FROM user_token ut JOIN user u ON u.id=ut.user_id "
                     "WHERE u.role='admin' AND u.status='active' "
                     "AND julianday(ut.expired_at)>julianday('now') "
                     "ORDER BY ut.updated_at DESC, ut.id DESC LIMIT 5").fetchall()
-            finally:
-                conn.close()
             return next((token for (token,) in rows if isinstance(token, str) and
                          re.fullmatch(r"[A-Za-z0-9._~-]{16,512}", token)), "")
         except sqlite3.Error:
