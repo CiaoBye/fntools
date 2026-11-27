@@ -12,9 +12,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
 import json
 import logging
 import time
@@ -27,8 +24,11 @@ from core import backup as _backup
 from core import docker_web_mount as _docker_web
 from core import env as _env
 from core import store as _store
+from core.fs import sha256_bytes as _sha256
 from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from patches._icons import common as _icon_common
+from patches._icons import web_map as _web_map
 
 LOG = logging.getLogger("fntools.composeicons")
 
@@ -38,14 +38,10 @@ FNOS_DOCKER_INDEX = Path("/usr/trim/www/apps/docker/index.html")
 #: Compose 项目清单（飞牛自己维护，界面显示的就是它）
 DOCKERMGR_CONF = Path("/usr/trim/etc/dockermgr.conf")
 #: 与容器图标共用的图标索引
-LIBRARY_INDEX = Path(__file__).resolve().parent.parent / "data" / "docker_icons.json"
+LIBRARY_INDEX = _icon_common.LIBRARY_INDEX
 
-MAX_ICON_BYTES = 5 * 1024 * 1024
-DEFAULT_SOURCE = "hd"
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+MAX_ICON_BYTES = _icon_common.MAX_ICON_BYTES
+DEFAULT_SOURCE = _icon_common.DEFAULT_SOURCE
 
 
 def safe_project(name: str) -> str:
@@ -85,14 +81,7 @@ class ComposeIcons(Patch):
             if not isinstance(entry, dict):
                 continue
             stem = str(entry.get("project") or proj)
-            stored = self._icon_path(stem)
-            static = self._static_icon_path(stem)
-            if stored.is_file() and not static.is_file():
-                try:
-                    static.parent.mkdir(parents=True, exist_ok=True)
-                    _backup.atomic_write(static, stored.read_bytes(), mode=0o644)
-                except OSError:
-                    pass
+            _icon_common.sync_static_copy(self._icon_path(stem), self._static_icon_path(stem))
 
     def on_start(self, ctx: PatchContext) -> None:
         if self._enabled():
@@ -113,27 +102,16 @@ class ComposeIcons(Patch):
 
     @staticmethod
     def _cache_dir() -> Path:
-        configured = str(_store.CONFIG.get("icon_cache_dir") or "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_absolute():
-                return candidate
-        return Path(_env.DATA_ROOT) / "icon-cache"
+        return _icon_common.cache_dir()
 
     @staticmethod
     def _local_dir() -> Path:
-        configured = str(_store.CONFIG.get("icon_local_dir") or "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_absolute():
-                return candidate
-        return Path(_env.DATA_ROOT) / "icons-local"
+        return _icon_common.local_dir()
 
     def _library(self) -> IconLibrary:
-        return IconLibrary(self._cache_dir(), LIBRARY_INDEX,
-                           proxy_url=str(_store.CONFIG.get("poster_proxy_url") or ""),
-                           local_dir=self._local_dir(),
-                           overlay_index_path=Path(_env.DATA_ROOT) / "icon-index-overlay.json")
+        return _icon_common.build_library(
+            cache=self._cache_dir(), local=self._local_dir(), index_path=LIBRARY_INDEX
+        )
 
     def _projects(self) -> list[dict[str, str]]:
         """读取飞牛的 Compose 项目清单（界面显示的就是这份）。"""
@@ -185,7 +163,7 @@ class ComposeIcons(Patch):
         enabled = self._enabled()
         assignments = self._assignments()
         assigned = len(assignments)
-        inherited_map = _docker_web.resolve_compose_inherited(projects)
+        inherited_map = _web_map.resolve_compose_inherited(projects)
         inherited = sum(
             1 for p in projects
             if p["name"] not in assignments and (
@@ -280,11 +258,7 @@ class ComposeIcons(Patch):
         safe = safe_project(project)
         if not safe:
             raise ValueError("非法的项目名")
-        if len(data) > MAX_ICON_BYTES:
-            raise ValueError("图标不能超过 5 MB")
-        problem = png_problem(data)
-        if problem:
-            raise ValueError(f"图标内容不合格：{problem}")
+        _icon_common.validate_png_icon(data, max_bytes=MAX_ICON_BYTES)
         icons_dir = self._icons_dir()
         icons_dir.mkdir(parents=True, exist_ok=True)
         target = self._icon_path(safe)
@@ -323,30 +297,7 @@ class ComposeIcons(Patch):
         return entry
 
     def _resolve(self, body: dict) -> tuple[bytes, str, str]:
-        source = str(body.get("source") or "").strip()
-        name = str(body.get("name") or body.get("filename") or "").strip()
-        b64_raw = body.get("data_base64") or body.get("image_base64")
-        if b64_raw:
-            raw = str(b64_raw)
-            if raw.startswith("data:"):
-                _, _, raw = raw.partition(",")
-            try:
-                return base64.b64decode(raw, validate=True), source or "upload", name
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError("图标 base64 无法解码") from exc
-        if body.get("url"):
-            proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
-            return (secure_download.download_image(str(body["url"]), proxy_url=proxy),
-                    source or "url", name or Path(str(body["url"])).name)
-        if body.get("reuse_source") and body.get("reuse_name"):
-            reused = _docker_web.read_existing_icon_bytes(
-                str(body["reuse_source"]), str(body["reuse_name"]))
-            if not reused:
-                raise ValueError("未找到可复用的本地图标")
-            return reused, source or "reuse", name or str(body["reuse_name"])
-        if source and name:
-            return self._library().ensure_cached(source, name).read_bytes(), source, name
-        raise ValueError("请提供图标库条目、上传内容或图片直链")
+        return _icon_common.resolve_icon_payload(body, library_fn=self._library)
 
     # ---- HTTP 接口 ----------------------------------------------------------
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
@@ -395,7 +346,7 @@ class ComposeIcons(Patch):
     def _api_projects(self) -> tuple[int, Any]:
         assignments = self._assignments()
         proj_list = self._projects()
-        inherited_map = _docker_web.resolve_compose_inherited(proj_list)
+        inherited_map = _web_map.resolve_compose_inherited(proj_list)
         out = []
         for project in proj_list:
             name = project["name"]

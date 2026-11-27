@@ -11,9 +11,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
 import logging
 import os
 import time
@@ -24,11 +21,12 @@ from clients import secure_download
 from clients.icon_library import IconLibrary, IconLibraryError, is_png, png_problem
 from core import backup as _backup
 from core import bind_mount as _bind_mount
-from core import docker_web_mount as _docker_web
 from core import env as _env
 from core import store as _store
+from core.fs import sha256_bytes as _sha256
 from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from patches._icons import common as _icon_common
 
 LOG = logging.getLogger("fntools.appicons")
 
@@ -37,9 +35,9 @@ PATCH_ID = "fnos-app-icons"
 #: 飞牛应用的图标目录（<appid>/icon.png）
 FNOS_APP_ICONS_DIR = Path("/usr/trim/www/static/app/icons")
 #: 内置图标索引（与容器图标共用）
-LIBRARY_INDEX = Path(__file__).resolve().parent.parent / "data" / "docker_icons.json"
-MAX_ICON_BYTES = 5 * 1024 * 1024
-DEFAULT_SOURCE = "hd"
+LIBRARY_INDEX = _icon_common.LIBRARY_INDEX
+MAX_ICON_BYTES = _icon_common.MAX_ICON_BYTES
+DEFAULT_SOURCE = _icon_common.DEFAULT_SOURCE
 #: 自愈检查间隔（秒）：www 被系统重建后最多等这么久自动写回
 WATCH_INTERVAL = 120.0
 #: 不参与替换的文件（macOS 元数据 / 目录级图标）
@@ -71,10 +69,6 @@ APP_TITLES = {
     "trim.vm": "虚拟机 · 管理",
     "trim.vm.vnc": "虚拟机 · VNC",
 }
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _safe_appid(appid: str) -> str:
@@ -112,28 +106,16 @@ class FnosAppIcons(Patch):
 
     # ---- 内部工具 -----------------------------------------------------------
     def _cache_dir(self) -> Path:
-        configured = str(_store.CONFIG.get("icon_cache_dir") or "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_absolute():
-                return candidate
-        return Path(_env.DATA_ROOT) / "icon-cache"
+        return _icon_common.cache_dir()
 
     @staticmethod
     def _local_dir() -> Path:
-        """用户自行下载图标的目录（与容器图标功能共用）。"""
-        configured = str(_store.CONFIG.get("icon_local_dir") or "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_absolute():
-                return candidate
-        return Path(_env.DATA_ROOT) / "icons-local"
+        return _icon_common.local_dir()
 
     def _library(self) -> IconLibrary:
-        return IconLibrary(self._cache_dir(), LIBRARY_INDEX,
-                           proxy_url=str(_store.CONFIG.get("poster_proxy_url") or ""),
-                           local_dir=self._local_dir(),
-                           overlay_index_path=Path(_env.DATA_ROOT) / "icon-index-overlay.json")
+        return _icon_common.build_library(
+            cache=self._cache_dir(), local=self._local_dir(), index_path=LIBRARY_INDEX
+        )
 
     def _target(self, appid: str) -> Path:
         return FNOS_APP_ICONS_DIR / appid / "icon.png"
@@ -360,11 +342,7 @@ class FnosAppIcons(Patch):
             raise ValueError(f"应用目录不存在：{safe}")
         if target.parent.is_symlink() or target.is_symlink():
             raise ValueError("目标图标是符号链接，已拒绝覆盖")
-        if len(data) > MAX_ICON_BYTES:
-            raise ValueError("图标不能超过 5 MB")
-        problem = png_problem(data)
-        if problem:
-            raise ValueError(f"图标内容不合格：{problem}")
+        _icon_common.validate_png_icon(data, max_bytes=MAX_ICON_BYTES)
 
         stored = self._stored_path(safe)
         digest = _sha256(data)
@@ -482,31 +460,7 @@ class FnosAppIcons(Patch):
         return 200, {"apps": out, "total": len(out)}
 
     def _resolve(self, body: dict) -> tuple[bytes, str, str]:
-        source = str(body.get("source") or "").strip()
-        name = str(body.get("name") or body.get("filename") or "").strip()
-        b64_raw = body.get("data_base64") or body.get("image_base64")
-        if b64_raw:
-            raw = str(b64_raw)
-            if raw.startswith("data:"):
-                _, _, raw = raw.partition(",")
-            try:
-                return base64.b64decode(raw, validate=True), source or "upload", name
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError("图标 base64 无法解码") from exc
-        if body.get("url"):
-            proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
-            return (secure_download.download_image(str(body["url"]), proxy_url=proxy),
-                    source or "url", name or Path(str(body["url"])).name)
-        if body.get("reuse_source") and body.get("reuse_name"):
-            reused = _docker_web.read_existing_icon_bytes(
-                str(body["reuse_source"]), str(body["reuse_name"]))
-            if not reused:
-                raise ValueError("未找到可复用的本地图标")
-            return reused, source or "reuse", name or str(body["reuse_name"])
-        if source and name:
-            lib = self._library()
-            return lib.ensure_cached(source, name).read_bytes(), source, name
-        raise ValueError("请提供图标库条目、上传内容或图片直链")
+        return _icon_common.resolve_icon_payload(body, library_fn=self._library)
 
     @staticmethod
     def _enabled() -> bool:

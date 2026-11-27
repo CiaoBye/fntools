@@ -17,14 +17,10 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
 import logging
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +31,14 @@ from clients.icon_library import IconLibrary, IconLibraryError, is_png, png_prob
 from core import backup as _backup
 from core import docker_web_mount as _docker_web
 from core import env as _env
-from core import store as _store
 from core import icon_recovery as _icon_recovery
+from core import store as _store
+from core.fs import sha256_bytes as _sha256
 from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from patches._icons import auto_detect as _auto_detect
+from patches._icons import common as _icon_common
+from patches._icons import web_map as _web_map  # noqa: F401 - 注册 docker_web_mount 映射提供者
 
 LOG = logging.getLogger("fntools.dockericons")
 
@@ -49,23 +49,23 @@ FNOS_ICONS_DIR = Path("/usr/trim/var/dockermgr/resources/images")
 #: Docker daemon socket
 DOCKER_SOCKET = Path("/var/run/docker.sock")
 #: 内置图标索引
-LIBRARY_INDEX = Path(__file__).resolve().parent.parent / "data" / "docker_icons.json"
+LIBRARY_INDEX = _icon_common.LIBRARY_INDEX
 #: 单张图标体积上限
-MAX_ICON_BYTES = 5 * 1024 * 1024
+MAX_ICON_BYTES = _icon_common.MAX_ICON_BYTES
 #: 容器清单缓存时长（秒），避免面板每次刷新都打 Docker API
 LIST_CACHE_TTL = 5.0
 #: 默认图标源：HD-Icons（中文社区常用，尺寸统一、风格整齐）
-DEFAULT_SOURCE = "hd"
-#: 批量下载图标库时的并发数：太高会被图源限流，太低又太慢
-CACHE_WORKERS = 6
-#: 自动探测失败后的冷却时长（秒），避免对无 Web 界面的容器反复探测
-AUTO_PROBE_COOLDOWN = 600.0
-#: 服务启动后延迟执行首次自动扫描（秒），不阻塞启动流程
-AUTO_STARTUP_DELAY = 5.0
-#: 容器 start 事件触发后的等待时间（秒），留给容器内 Web 服务完成监听
-AUTO_EVENT_DELAY = 3.0
+DEFAULT_SOURCE = _icon_common.DEFAULT_SOURCE
+#: 批量下载图标库时的并发数
+CACHE_WORKERS = _auto_detect.CACHE_WORKERS
+#: 自动探测失败后的冷却时长（秒）
+AUTO_PROBE_COOLDOWN = _auto_detect.AUTO_PROBE_COOLDOWN
+#: 服务启动后延迟执行首次自动扫描（秒）
+AUTO_STARTUP_DELAY = _auto_detect.AUTO_STARTUP_DELAY
+#: 容器 start 事件触发后的等待时间（秒）
+AUTO_EVENT_DELAY = _auto_detect.AUTO_EVENT_DELAY
 #: 图标库索引自动在线更新周期（秒，默认 7 天）
-INDEX_REFRESH_INTERVAL = 7 * 86400
+INDEX_REFRESH_INTERVAL = _auto_detect.INDEX_REFRESH_INTERVAL
 
 #: 批量下载进度（进程内状态：面板刷新即可看到，不写状态文件避免频繁落盘）
 _CACHE_JOB: dict[str, Any] = {
@@ -78,10 +78,6 @@ _CACHE_LOCK = threading.Lock()
 def _cache_snapshot() -> dict[str, Any]:
     with _CACHE_LOCK:
         return dict(_CACHE_JOB)
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _probe_writable(path: Path) -> bool:
@@ -135,23 +131,11 @@ class DockerIconManager(Patch):
 
     @staticmethod
     def _cache_dir() -> Path:
-        """图标缓存目录：可在「设置」里改；留空则用数据目录下的 icon-cache。"""
-        configured = str(_store.CONFIG.get("icon_cache_dir") or "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_absolute():
-                return candidate
-        return Path(_env.DATA_ROOT) / "icon-cache"
+        return _icon_common.cache_dir()
 
     @staticmethod
     def _local_dir() -> Path:
-        """用户自行下载图标的目录：把 `<图标名>.png` 放进去即可被直接使用。"""
-        configured = str(_store.CONFIG.get("icon_local_dir") or "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_absolute():
-                return candidate
-        return Path(_env.DATA_ROOT) / "icons-local"
+        return _icon_common.local_dir()
 
     def _local_count(self) -> int:
         try:
@@ -175,8 +159,7 @@ class DockerIconManager(Patch):
 
     @staticmethod
     def _overlay_index_path() -> Path:
-        """在线自动刷新后的图标库覆盖索引（存于数据目录，不触碰只读包文件）。"""
-        return Path(_env.DATA_ROOT) / "icon-index-overlay.json"
+        return _icon_common.overlay_index_path()
 
     def _library(self, ctx: PatchContext | None = None) -> IconLibrary:
         proxy = ""
@@ -358,27 +341,15 @@ class DockerIconManager(Patch):
             if not isinstance(entry, dict):
                 continue
             stem = str(entry.get("stem") or "")
-            if not stem:
-                continue
-            stored = self._container_stored_path(stem)
-            static = self._container_static_path(stem)
-            if stored.is_file() and not static.is_file():
-                try:
-                    static.parent.mkdir(parents=True, exist_ok=True)
-                    _atomic_write(static, stored.read_bytes(), mode=0o644)
-                except OSError:
-                    pass
+            if stem:
+                _icon_common.sync_static_copy(
+                    self._container_stored_path(stem), self._container_static_path(stem)
+                )
         for stem, entry in self._fallback_assignments().items():
-            if not isinstance(entry, dict):
-                continue
-            stored = self._fallback_stored_path(stem)
-            static = self._fallback_static_path(stem)
-            if stored.is_file() and not static.is_file():
-                try:
-                    static.parent.mkdir(parents=True, exist_ok=True)
-                    _atomic_write(static, stored.read_bytes(), mode=0o644)
-                except OSError:
-                    pass
+            if isinstance(entry, dict):
+                _icon_common.sync_static_copy(
+                    self._fallback_stored_path(stem), self._fallback_static_path(stem)
+                )
 
     def _known_fallback_images(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
@@ -512,7 +483,7 @@ class DockerIconManager(Patch):
     def on_stop(self, ctx: PatchContext) -> None:
         self._stop_auto_watcher()
 
-    # ---- 自建容器图标自动发现（后台事件监听 + 启动扫描） ----------------------
+    # ---- 自建容器图标自动发现（委托 patches._icons.auto_detect） --------------
     def _start_auto_watcher(self) -> None:
         if not DOCKER_SOCKET.exists():
             return
@@ -548,422 +519,30 @@ class DockerIconManager(Patch):
             thread.join(timeout=3.0)
 
     def _maybe_auto_refresh_index(self) -> None:
-        """若启用自动更新且超过刷新周期，静默同步一次上游图标库索引。"""
-        if not self._index_auto_update_enabled():
-            return
-        last = int(_store.patch_state(PATCH_ID).get("index_last_checked") or 0)
-        now = int(time.time())
-        if last and (now - last) < INDEX_REFRESH_INTERVAL:
-            return
-        try:
-            res = self._library().refresh_index(self._overlay_index_path())
-            _store.set_patch_state(PATCH_ID, index_last_checked=now)
-            LOG.info("自动更新图标库索引完成：新增 %d 个图标", int(res.get("total_added") or 0))
-        except Exception as exc:  # noqa: BLE001
-            _store.set_patch_state(PATCH_ID, index_last_checked=now - INDEX_REFRESH_INTERVAL + 6 * 3600)
-            LOG.debug("自动更新图标库索引跳过：%s", exc)
+        _auto_detect.maybe_auto_refresh_index(self, PATCH_ID)
 
     def _auto_watch_loop(self, stop: threading.Event, gen: int = 0) -> None:
-        if stop.wait(AUTO_STARTUP_DELAY):
-            return
-        need_rescan = True
-        if self._enabled() and not stop.is_set():
-            self._maybe_auto_refresh_index()
-
-        backoff = 5.0
-        while not stop.is_set():
-            if self._enabled():
-                self._maybe_auto_refresh_index()
-            if not (self._enabled() and self._auto_detect_enabled()):
-                if stop.wait(30.0):
-                    break
-                continue
-            if need_rescan:
-                try:
-                    res = self.auto_detect_once(
-                        stop=stop, require_auto_setting=True, watcher_gen=gen
-                    )
-                    if res.get("applied"):
-                        LOG.info("自动识别自建容器图标（启动/重连补扫）：已应用 %d 个", res["applied"])
-                    if _store.patch_state("compose-icons").get("enabled"):
-                        _docker_web.sync_docker_web_mount(dry_run=False)
-                except Exception as exc:  # noqa: BLE001
-                    LOG.debug("启动/重连自动识别容器图标失败：%s", exc)
-                need_rescan = False
-            try:
-                docker = self._docker()
-                backoff = 5.0
-                for evt in docker.iter_container_start_events(stop, read_timeout=10.0):
-                    if stop.is_set():
-                        break
-                    if not (self._enabled() and self._auto_detect_enabled()):
-                        break
-                    cid = str(evt.get("id") or (evt.get("Actor") or {}).get("ID") or "").strip()
-                    if not cid:
-                        continue
-                    # 等待容器内 Web 服务监听端口就绪后再探测
-                    if stop.wait(AUTO_EVENT_DELAY):
-                        break
-                    try:
-                        res = self.auto_detect_once(
-                            container_ids={cid, cid[:12]}, force=True, stop=stop,
-                            require_auto_setting=True, watcher_gen=gen,
-                        )
-                        if res.get("applied"):
-                            LOG.info("新启动容器图标自动识别成功：%s",
-                                     ", ".join(i.get("container", "") for i in res.get("items") or [] if i.get("status") == "applied"))
-                        elif _store.patch_state("compose-icons").get("enabled"):
-                            # 即使新容器复用已有镜像图标无需写盘，也要刷新 Compose 继承 map.json
-                            _docker_web.sync_docker_web_mount(dry_run=False)
-                    except Exception as exc:  # noqa: BLE001
-                        LOG.debug("容器启动事件探测图标失败 (%s)：%s", cid[:12], exc)
-                need_rescan = True
-            except DockerUnavailable as exc:
-                need_rescan = True
-                LOG.debug("Docker 事件流暂不可用，%.0fs 后重试：%s", backoff, exc)
-                if stop.wait(backoff):
-                    break
-                backoff = min(backoff * 2.0, 30.0)
-            except Exception as exc:  # noqa: BLE001
-                need_rescan = True
-                LOG.debug("容器图标事件监听异常，%.0fs 后重试：%s", backoff, exc)
-                if stop.wait(backoff):
-                    break
-                backoff = min(backoff * 2.0, 30.0)
+        _auto_detect.auto_watch_loop(self, PATCH_ID, stop, gen)
 
     @staticmethod
     def _container_image_key(c: Any) -> str:
-        """用于共享镜像计数的真实镜像身份（优先真实 ImageID，避免 sha256 回退容器名误判独占）。"""
-        img_id = str(getattr(c, "image_id", "") or "").strip()
-        if img_id:
-            return img_id
-        img = str(getattr(c, "image", "") or "").strip()
-        if img:
-            return img
-        return f"container:{getattr(c, 'name', '')}"
+        return _auto_detect.container_image_key(c)
 
     @operation_locked
     def _migrate_exclusive_auto_to_container(
-        self,
-        slug: str,
-        entry: dict[str, Any],
-        containers: list[Any],
+        self, slug: str, entry: dict[str, Any], containers: list[Any],
     ) -> bool:
-        """当原本独占镜像自动识别落盘的图标新增了同镜像容器时，迁回原容器独立图标并撤掉镜像级自动图，防串图。"""
-        orig_cname = str(entry.get("container") or "").strip()
-        if not orig_cname or not str(entry.get("source") or "").startswith("auto-"):
-            return False
-        target = self._icons_dir() / f"{slug}.png"
-        if not target.is_file() or target.is_symlink():
-            return False
-        try:
-            raw = target.read_bytes()
-        except OSError:
-            return False
-        if _sha256(raw) != entry.get("sha256"):
-            return False
-        # 原容器仍存在且尚未有独立图标时先迁移保留其专属图标；若原容器已有手动独立图标或已移除，
-        # 保留原容器现有独立图标，同时仍必须独立撤掉过时的镜像级自动图，避免串给新容器。
-        if orig_cname in {c.name for c in containers} and orig_cname not in self._container_assignments():
-            self._write_container_icon(
-                orig_cname,
-                raw,
-                source=str(entry.get("source") or "auto-migrated"),
-                name=str(entry.get("name") or orig_cname),
-            )
-        self._restore_slugs([slug], mark_skipped=False)
-        return True
+        return _auto_detect.migrate_exclusive_auto_to_container(self, slug, entry, containers)
 
     @operation_locked
-    def _commit_auto_icon(
-        self,
-        *,
-        container_name: str,
-        slug: str,
-        native_slug: str,
-        exclusive_image: bool,
-        data: bytes,
-        source: str,
-        allow_skipped: bool = False,
-        require_auto_setting: bool = False,
-        container_id: str = "",
-        image_id: str = "",
-        watcher_gen: int | None = None,
-        prefer_container: bool = False,
-    ) -> tuple[bool, str]:
-        """在操作锁内复核开关、代次、最新容器拓扑（容器 ID/镜像 ID/共享计数）、已有图标与主动还原标记后条件提交。"""
-        if not self._enabled():
-            return False, "功能已停用"
-        if require_auto_setting and not self._auto_detect_enabled():
-            return False, "自动识别开关已关闭"
-        if watcher_gen is not None and watcher_gen != int(getattr(DockerIconManager, "_auto_gen", 0)):
-            return False, "后台自动识别任务已过期"
+    def _commit_auto_icon(self, **kwargs) -> tuple[bool, str]:
+        return _auto_detect.commit_auto_icon(self, cls=DockerIconManager, **kwargs)
 
-        eff_native_slug = native_slug
-        eff_exclusive = exclusive_image and not prefer_container
-        live_containers: list[Any] | None = None
-        try:
-            live_containers = self._containers(refresh=True)
-        except DockerUnavailable:
-            live_containers = None
+    def _auto_detect_container(self, c: Any, **kwargs) -> dict[str, Any]:
+        return _auto_detect.auto_detect_container(self, DockerIconManager, c, **kwargs)
 
-        if live_containers is not None and (live_containers or container_id or image_id):
-            matched = None
-            if container_id:
-                matched = next(
-                    (c for c in live_containers
-                     if c.id == container_id and (not container_name or c.name == container_name)),
-                    None,
-                )
-                if matched is None:
-                    return False, "容器已重建或不存在，放弃过时的自动识别结果"
-            elif container_name:
-                matched = next((c for c in live_containers if c.name == container_name), None)
-                if matched is None and live_containers:
-                    return False, "目标容器不存在，放弃自动识别结果"
-            if matched is not None:
-                live_ikey = self._container_image_key(matched)
-                if image_id and live_ikey != image_id and str(getattr(matched, "image_id", "") or "") != image_id:
-                    return False, "容器镜像已变化，放弃过时的自动识别结果"
-                eff_native_slug = image_slug(matched.image)
-                live_slug_counts: dict[str, int] = {}
-                live_image_counts: dict[str, int] = {}
-                for c in live_containers:
-                    ns = image_slug(c.image)
-                    if ns:
-                        live_slug_counts[ns] = live_slug_counts.get(ns, 0) + 1
-                    ik = self._container_image_key(c)
-                    live_image_counts[ik] = live_image_counts.get(ik, 0) + 1
-                eff_exclusive = (
-                    not prefer_container
-                    and bool(eff_native_slug)
-                    and live_slug_counts.get(eff_native_slug, 0) == 1
-                    and live_image_counts.get(live_ikey, 0) == 1
-                )
-
-        assignments = self._assignments()
-        container_assignments = self._container_assignments()
-        skipped_slugs = self._auto_skipped_slugs()
-        skipped_containers = self._auto_skipped_containers()
-        if not allow_skipped:
-            if (eff_native_slug and eff_native_slug in skipped_slugs) or (container_name in skipped_containers):
-                return False, "已主动还原，跳过自动识别"
-        if eff_exclusive:
-            if not eff_native_slug:
-                return False, "无原生镜像文件名"
-            if eff_native_slug in assignments or (self._icons_dir() / f"{eff_native_slug}.png").is_file():
-                return False, "目标已有图标"
-            self._write_icon(eff_native_slug, data, container=container_name, source=source, name=container_name)
-            return True, "image"
-        if container_name in container_assignments:
-            return False, "已有容器独立图标"
-        self._write_container_icon(container_name, data, source=source, name=container_name)
-        return True, "container"
-
-    def _auto_detect_container(
-        self,
-        c: Any,
-        *,
-        slug_counts: dict[str, int],
-        image_counts: dict[str, int],
-        docker: DockerClient,
-        assignments: dict[str, Any],
-        container_assignments: dict[str, Any],
-        skipped_slugs: dict[str, Any],
-        skipped_containers: dict[str, Any],
-        force: bool = False,
-        allow_skipped: bool = False,
-        include_convertible: bool = False,
-        require_auto_setting: bool = False,
-        watcher_gen: int | None = None,
-    ) -> dict[str, Any]:
-        """对单个容器尝试自动探测并应用图标（绝不覆盖已有图标、外部图标或主动还原目标）。"""
-        has_label = any(str(c.labels.get(k) or "").strip() for k in _probe.ICON_LABEL_KEYS)
-        if (c.state or "").lower() != "running" and not has_label:
-            return {"container": c.name, "slug": c.slug, "status": "skipped", "reason": "容器未运行"}
-
-        # 仅当镜像本身具有合法原生 image_slug 且按真实镜像身份计数独占时，才写镜像级目录；
-        # sha256 镜像 ID 或多容器共享基础镜像统一走容器独立图标，防止串图与容器名撞车。
-        native_slug = image_slug(c.image)
-        slug = str(c.slug or "")
-        img_key = self._container_image_key(c)
-        exclusive_image = bool(
-            native_slug
-            and slug_counts.get(native_slug, 0) == 1
-            and image_counts.get(img_key, 0) == 1
-        )
-
-        # 主动还原标记在镜像级与容器级交叉检查，防止独占/共享切换后被自动写回
-        if not allow_skipped and ((native_slug and native_slug in skipped_slugs) or c.name in skipped_containers):
-            return {"container": c.name, "slug": slug, "status": "skipped", "reason": "已主动还原，跳过自动识别"}
-
-        if exclusive_image:
-            if native_slug in assignments:
-                return {"container": c.name, "slug": native_slug, "status": "skipped", "reason": "已有自定义图标"}
-            if (self._icons_dir() / f"{native_slug}.png").is_file():
-                return {"container": c.name, "slug": native_slug, "status": "skipped", "reason": "已有系统/外部图标"}
-        else:
-            if c.name in container_assignments:
-                return {"container": c.name, "slug": slug, "status": "skipped", "reason": "已有容器独立图标"}
-            # 共用基础镜像本身已有手动/外部图标时，仅在容器显式声明 LABEL 时才单独覆盖
-            if native_slug and not has_label and (
-                native_slug in assignments or (self._icons_dir() / f"{native_slug}.png").is_file()
-            ):
-                return {"container": c.name, "slug": native_slug, "status": "skipped", "reason": "共享镜像已有图标"}
-
-        ckey = (str(c.id), str(c.image))
-        now = time.time()
-        if not force:
-            last_fail = DockerIconManager._probe_cooldown.get(ckey, 0.0)
-            if last_fail and (now - last_fail) < AUTO_PROBE_COOLDOWN:
-                return {"container": c.name, "slug": slug, "status": "skipped", "reason": "近期探测未命中（冷却中）"}
-
-        proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
-        cands = _probe.probe_container_icons(
-            c,
-            docker,
-            proxy_url=proxy,
-            png_only=not include_convertible,
-            max_candidates=3,
-        )
-        cand = next((x for x in cands if x.png_data), None)
-        if cand is None or not cand.png_data:
-            DockerIconManager._probe_cooldown[ckey] = now
-            if include_convertible and cands:
-                best_other = cands[0]
-                return {
-                    "container": c.name,
-                    "container_id": c.id,
-                    "image_id": img_key,
-                    "slug": native_slug if exclusive_image else slug,
-                    "target": "image" if exclusive_image else "container",
-                    "status": "needs_convert",
-                    "origin": best_other.origin,
-                    "mime": best_other.mime,
-                    "source_url": best_other.source_url,
-                    "data_url": best_other.to_preview_dict()["data_url"],
-                }
-            return {"container": c.name, "slug": slug, "status": "miss", "reason": "未探测到可用的 PNG/ICO 图标"}
-
-        DockerIconManager._probe_cooldown.pop(ckey, None)
-        src_tag = f"auto-{cand.origin}"
-        try:
-            ok_commit, target_kind = self._commit_auto_icon(
-                container_name=c.name,
-                slug=slug,
-                native_slug=native_slug,
-                exclusive_image=exclusive_image,
-                data=cand.png_data,
-                source=src_tag,
-                allow_skipped=allow_skipped,
-                require_auto_setting=require_auto_setting,
-                container_id=str(c.id or ""),
-                image_id=img_key,
-                watcher_gen=watcher_gen,
-            )
-            if not ok_commit:
-                return {"container": c.name, "slug": slug, "status": "skipped", "reason": target_kind}
-            if target_kind == "image":
-                assignments[native_slug] = {"source": src_tag, "container": c.name}
-            else:
-                container_assignments[c.name] = {"source": src_tag}
-            return {
-                "container": c.name,
-                "slug": native_slug if target_kind == "image" else slug,
-                "target": target_kind,
-                "origin": cand.origin,
-                "source_url": cand.source_url,
-                "status": "applied",
-            }
-        except (ValueError, OSError, RuntimeError) as exc:
-            LOG.warning("自动写入容器图标失败 %s：%s", c.name, exc)
-            return {"container": c.name, "slug": slug, "status": "failed", "reason": str(exc)}
-
-    def auto_detect_once(
-        self,
-        *,
-        container_ids: set[str] | None = None,
-        force: bool = False,
-        allow_skipped: bool = False,
-        include_convertible: bool = False,
-        stop: threading.Event | None = None,
-        require_auto_setting: bool = False,
-        watcher_gen: int | None = None,
-    ) -> dict[str, Any]:
-        """扫描本机容器，为尚未设图的自建容器自动识别并应用图标。"""
-        docker = self._docker()
-        containers = self._containers(refresh=True)
-        slug_counts: dict[str, int] = {}
-        image_counts: dict[str, int] = {}
-        for c in containers:
-            nslug = image_slug(c.image)
-            if nslug:
-                slug_counts[nslug] = slug_counts.get(nslug, 0) + 1
-            ikey = self._container_image_key(c)
-            image_counts[ikey] = image_counts.get(ikey, 0) + 1
-
-        # 独占镜像变为共享镜像时，把原先自动写入镜像目录的专有图迁回原容器，避免串给其他容器
-        cur_assignments = dict(self._assignments())
-        for nslug, cnt in slug_counts.items():
-            if cnt > 1 and nslug in cur_assignments:
-                entry = cur_assignments[nslug]
-                if isinstance(entry, dict) and str(entry.get("source") or "").startswith("auto-"):
-                    try:
-                        self._migrate_exclusive_auto_to_container(nslug, entry, containers)
-                    except Exception as exc:  # noqa: BLE001
-                        LOG.debug("迁移共享镜像自动图标失败 %s：%s", nslug, exc)
-
-        assignments = dict(self._assignments())
-        container_assignments = dict(self._container_assignments())
-        skipped_slugs = self._auto_skipped_slugs()
-        skipped_containers = self._auto_skipped_containers()
-
-        items: list[dict[str, Any]] = []
-        convertible: list[dict[str, Any]] = []
-        convertible_bytes = 0
-        max_convertible_bytes = 6 * 1024 * 1024
-        max_convertible_items = 10
-        checked = 0
-        applied = 0
-        for c in containers:
-            if stop is not None and stop.is_set():
-                break
-            if container_ids is not None and c.id not in container_ids and c.short_id not in container_ids:
-                continue
-            checked += 1
-            res = self._auto_detect_container(
-                c,
-                slug_counts=slug_counts,
-                image_counts=image_counts,
-                docker=docker,
-                assignments=assignments,
-                container_assignments=container_assignments,
-                skipped_slugs=skipped_slugs,
-                skipped_containers=skipped_containers,
-                force=force,
-                allow_skipped=allow_skipped,
-                include_convertible=include_convertible,
-                require_auto_setting=require_auto_setting,
-                watcher_gen=watcher_gen,
-            )
-            if res.get("status") == "needs_convert":
-                durl = str(res.get("data_url") or "")
-                if len(convertible) < max_convertible_items and convertible_bytes + len(durl) <= max_convertible_bytes:
-                    convertible.append(res)
-                    convertible_bytes += len(durl)
-                items.append({k: v for k, v in res.items() if k != "data_url"})
-            else:
-                items.append(res)
-            if res.get("status") == "applied":
-                applied += 1
-        return {
-            "checked": checked,
-            "applied": applied,
-            "skipped": sum(1 for i in items if i.get("status") == "skipped"),
-            "missed": sum(1 for i in items if i.get("status") == "miss"),
-            "convertible": convertible,
-            "items": items,
-        }
+    def auto_detect_once(self, **kwargs) -> dict[str, Any]:
+        return _auto_detect.auto_detect_once(self, DockerIconManager, **kwargs)
 
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
         icons_dir = self._icons_dir()
@@ -1021,11 +600,7 @@ class DockerIconManager(Patch):
     def _write_icon(self, slug: str, data: bytes, *, container: str,
                     source: str, name: str) -> dict[str, Any]:
         """把图标原子写入 fnOS 图标目录，并留下可还原的恢复点。"""
-        if len(data) > MAX_ICON_BYTES:
-            raise ValueError("图标不能超过 5 MB")
-        problem = png_problem(data)
-        if problem:
-            raise ValueError(f"图标内容不合格：{problem}")
+        _icon_common.validate_png_icon(data, max_bytes=MAX_ICON_BYTES)
         raw = str(slug or "")
         # 明确拒绝任何路径成分：镜像 slug 永远不含分隔符，出现即视为异常输入。
         if not raw or "/" in raw or "\\" in raw or ".." in raw:
@@ -1499,94 +1074,10 @@ class DockerIconManager(Patch):
 
     def _api_used_icons(self) -> tuple[int, Any]:
         """汇总镜像、容器、Compose 与系统应用当前已用的自定义图标（按 sha256 去重）。"""
-        seen: dict[str, dict[str, Any]] = {}
-
-        def _add(reuse_source: str, reuse_name: str, entry: dict[str, Any], target_label: str) -> None:
-            if not isinstance(entry, dict) or not entry or not reuse_name:
-                return
-            sha = str(entry.get("sha256") or "")
-            key = sha or f"{reuse_source}:{reuse_name}"
-            src = str(entry.get("source") or "")
-            name = str(entry.get("name") or reuse_name)
-            at = int(entry.get("at") or 0)
-            if key in seen:
-                rec = seen[key]
-                if target_label and target_label not in rec["used_in"]:
-                    rec["used_in"].append(target_label)
-                if at > rec["at"]:
-                    rec["at"] = at
-                return
-            seen[key] = {
-                "reuse_source": reuse_source,
-                "reuse_name": reuse_name,
-                "source": src,
-                "name": name,
-                "label": name or target_label or reuse_name,
-                "sha256": sha,
-                "at": at,
-                "used_in": [target_label] if target_label else [],
-            }
-
-        for slug, entry in self._assignments().items():
-            if (self._icons_dir() / f"{slug}.png").is_file() or self._stored_path(slug).is_file():
-                _add("docker", slug, entry, str(entry.get("container") or slug) if isinstance(entry, dict) else slug)
-        for stem, entry in self._fallback_assignments().items():
-            if self._fallback_static_path(stem).is_file() or self._fallback_stored_path(stem).is_file():
-                _add("image-fallback", stem, entry, str(entry.get("image") or stem) if isinstance(entry, dict) else stem)
-        for cname, entry in self._container_assignments().items():
-            stem = str(entry.get("stem") or "") if isinstance(entry, dict) else ""
-            if stem and (self._container_static_path(stem).is_file() or self._container_stored_path(stem).is_file()):
-                _add("container", stem, entry, cname)
-
-        compose_assigns = _store.patch_state("compose-icons").get("assignments") or {}
-        if isinstance(compose_assigns, dict):
-            compose_dir = Path(_env.DATA_ROOT) / "compose-icons"
-            for proj, entry in compose_assigns.items():
-                stem = str(entry.get("project") or proj) if isinstance(entry, dict) else proj
-                if (compose_dir / f"{stem}.png").is_file():
-                    _add("compose", stem, entry, str(entry.get("raw_name") or proj) if isinstance(entry, dict) else proj)
-
-        app_assigns = _store.patch_state("fnos-app-icons").get("assignments") or {}
-        if isinstance(app_assigns, dict):
-            app_dir = Path(_env.DATA_ROOT) / "app-icons"
-            for appid, entry in app_assigns.items():
-                if (app_dir / f"{appid}.png").is_file():
-                    _add("app", appid, entry, appid)
-
-        items = sorted(seen.values(), key=lambda x: (-x["at"], x["label"].lower()))
-        return 200, {"items": items[:32]}
+        return 200, {"items": _icon_common.collect_used_icons(self)}
 
     def _decode_image_bytes(self, body: dict, *, fallback_name: str = "") -> tuple[bytes, str, str]:
-        source = str(body.get("source") or "").strip()
-        name = str(body.get("name") or body.get("filename") or "").strip()
-        b64_raw = body.get("data_base64") or body.get("image_base64")
-        if b64_raw:
-            raw = str(b64_raw)
-            if raw.startswith("data:"):
-                _, _, raw = raw.partition(",")
-            try:
-                data = base64.b64decode(raw, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError("图标 base64 无法解码") from exc
-            return data, source or "upload", name or fallback_name
-        if body.get("url"):
-            proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
-            data = secure_download.download_image(str(body["url"]), proxy_url=proxy)
-            return data, source or "url", name or Path(str(body["url"])).name or fallback_name
-        if body.get("reuse_source") and body.get("reuse_name"):
-            reused = _docker_web.read_existing_icon_bytes(
-                str(body["reuse_source"]), str(body["reuse_name"]))
-            if not reused:
-                raise ValueError("未找到可复用的本地图标")
-            want_sha = str(body.get("reuse_sha256") or "").strip().lower()
-            if want_sha and _sha256(reused).lower() != want_sha:
-                raise ValueError("可复用图标内容已变更，请刷新列表后重试")
-            return reused, source or "reuse", name or str(body["reuse_name"]) or fallback_name
-        if source and name:
-            lib = self._library()
-            data = lib.ensure_cached(source, name).read_bytes()
-            return data, source, name
-        raise ValueError("请提供图标库条目、上传内容或图片直链")
+        return _icon_common.resolve_icon_payload(body, library_fn=self._library, fallback_name=fallback_name)
 
     def _resolve_payload(self, body: dict) -> tuple[bytes, str, str, str, dict[str, Any] | None]:
         """从请求体取出 (图标字节, 容器名, slug, 图标名, fallback_meta)。"""
@@ -1620,16 +1111,14 @@ class DockerIconManager(Patch):
 
     @operation_locked
     def _write_fallback_image(self, meta: dict[str, Any], data: bytes, *, source: str, name: str) -> dict[str, Any]:
-        if len(data) > MAX_ICON_BYTES:
-            raise ValueError("图标不能超过 5 MB")
-        problem = png_problem(data)
-        if problem:
-            raise ValueError(f"图标内容不合格：{problem}")
+        _icon_common.validate_png_icon(data, max_bytes=MAX_ICON_BYTES)
         stem = meta["stem"]
         stored = self._fallback_stored_path(stem)
         static = self._fallback_static_path(stem)
         stored.parent.mkdir(parents=True, exist_ok=True)
         static.parent.mkdir(parents=True, exist_ok=True)
+        if stored.is_symlink() or static.is_symlink():
+            raise ValueError("目标图标为符号链接，已拒绝覆盖")
         _atomic_write(stored, data, mode=0o644)
         _atomic_write(static, data, mode=0o644)
         entry = {
@@ -1721,11 +1210,7 @@ class DockerIconManager(Patch):
 
     @operation_locked
     def _write_container_icon(self, container: str, data: bytes, *, source: str, name: str) -> dict[str, Any]:
-        if len(data) > MAX_ICON_BYTES:
-            raise ValueError("图标不能超过 5 MB")
-        problem = png_problem(data)
-        if problem:
-            raise ValueError(f"图标内容不合格：{problem}")
+        _icon_common.validate_png_icon(data, max_bytes=MAX_ICON_BYTES)
         stem = safe_icon_stem(container)
         if not stem or "/" in container or "\\" in container or ".." in container:
             raise ValueError("容器名不合法")
@@ -2096,37 +1581,4 @@ class DockerIconManager(Patch):
 
     def _cache_worker(self, source: str) -> None:
         """并发拉取；已缓存的直接跳过，因此可以随时中断再点一次继续。"""
-        lib = self._library()
-        names = lib.names(source)
-
-        def fetch(name: str) -> bool:
-            try:
-                # 用户自己放进去的图标也算「已有」，不重复下载
-                if lib.local_path(name) or lib.cache_path(source, name).exists():
-                    return True
-                lib.ensure_cached(source, name)
-                return True
-            except (IconLibraryError, OSError, ValueError) as exc:
-                LOG.debug("图标缓存失败 %s/%s：%s", source, name, exc)
-                return False
-
-        try:
-            with ThreadPoolExecutor(max_workers=CACHE_WORKERS) as pool:
-                for ok in pool.map(fetch, names):
-                    with _CACHE_LOCK:
-                        _CACHE_JOB["done"] += 1
-                        if not ok:
-                            _CACHE_JOB["failed"] += 1
-        except Exception as exc:  # noqa: BLE001 - 后台任务不能把异常抛给请求线程
-            LOG.exception("图标库批量下载失败")
-            with _CACHE_LOCK:
-                _CACHE_JOB["message"] = f"下载中断：{exc}"
-        finally:
-            with _CACHE_LOCK:
-                _CACHE_JOB["running"] = False
-                _CACHE_JOB["finished"] = time.time()
-                if not _CACHE_JOB["message"]:
-                    failed = _CACHE_JOB["failed"]
-                    _CACHE_JOB["message"] = (
-                        f"完成：{_CACHE_JOB['done'] - failed} 个可用"
-                        + (f"，{failed} 个失败" if failed else ""))
+        _auto_detect.run_cache_worker(self, source, _CACHE_JOB, _CACHE_LOCK)

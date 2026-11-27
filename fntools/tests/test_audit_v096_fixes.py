@@ -637,7 +637,8 @@ class BatchBIconsProbeComposeAndUITests(unittest.TestCase):
             "    image: decoy/from-volumes:1\n",
             encoding="utf-8",
         )
-        self.assertEqual(docker_web_mount._compose_yaml_images(tmp), ["real/nginx:1.27"])
+        from patches._icons import web_map
+        self.assertEqual(web_map.compose_yaml_images(tmp), ["real/nginx:1.27"])
 
         # 2. compose_icons._write_icon 在第二个目标写入失败时补偿回滚第一个目标且不污染 state
         patch_obj = ci_mod.ComposeIcons()

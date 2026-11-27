@@ -714,19 +714,9 @@ class IconLibrary:
                         new_overlay[src] = sorted(disk_overlay_names)
                     summary[src] = {"total": len(before_set), "added": 0, "error": errors.get(src, "")}
 
-            dest.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(new_overlay, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
-            try:
-                with open(fd, "wb") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                Path(tmp).chmod(0o644)
-                Path(tmp).replace(dest)
-            except BaseException:
-                Path(tmp).unlink(missing_ok=True)
-                raise
+            from core import fs as _core_fs
+            _core_fs.atomic_write(dest, payload, mode=0o644)
 
             self.overlay_index_path = dest
         return {
@@ -884,17 +874,8 @@ class IconLibrary:
         except OSError as exc:
             LOG.debug("读取缓存图标失败 %s：%s", target, exc)
         data = self.download(source, name)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(self.cache_dir))
-        try:
-            with open(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-            Path(tmp).chmod(0o644)
-            Path(tmp).replace(target)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        from core import fs as _core_fs
+        _core_fs.atomic_write(target, data, mode=0o644)
         _mark_valid_png(target)
         return target
 

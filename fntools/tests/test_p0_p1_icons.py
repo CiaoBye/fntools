@@ -546,7 +546,8 @@ class UnifiedIconReuseAndInheritTest(_Isolated):
             ContainerInfo(id="3" * 64, name="Emby", image="amilys/embyserver:beta",
                           state="running", compose_project="emby", compose_service="emby"),
         ]
-        with patch.object(docker_web_mount, "_list_containers", return_value=containers):
+        from patches._icons import web_map
+        with patch.object(web_map, "_list_containers", return_value=containers):
             self.dm._write_icon("diygod_rsshub", ICON_B, container="RSSHub", source="upload", name="rss.png")
             self.dm._write_icon("ghcr.io_advplyr_audiobookshelf", ICON_A, container="Audiobookshelf", source="upload", name="abs.png")
             self.dm._write_icon("amilys_embyserver", ICON_A, container="Emby", source="hd", name="emby-1")

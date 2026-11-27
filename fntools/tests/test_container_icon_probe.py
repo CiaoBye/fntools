@@ -38,6 +38,7 @@ from clients.icon_library import is_png, png_problem  # noqa: E402
 from core import docker_web_mount as _docker_web  # noqa: E402
 from core import store as _store  # noqa: E402
 from patches import docker_icon_manager as m  # noqa: E402
+from patches._icons import web_map as _web_map  # noqa: E402
 
 
 def _make_png(w: int, h: int, rgba: tuple[int, int, int, int] = (200, 40, 30, 255)) -> bytes:
@@ -536,7 +537,7 @@ class ExpandedIconSourcesAndComposeYamlTest(unittest.TestCase):
                 assignments={"lscr.io_linuxserver_plex": {"source": "hd", "name": "plex-1", "at": 12345}},
             )
             with mock.patch.object(m, "FNOS_ICONS_DIR", icons_dir):
-                resolved = _docker_web.resolve_compose_inherited(
+                resolved = _web_map.resolve_compose_inherited(
                     projects=[{"name": "plex", "raw_name": "plex", "folder": str(proj_dir)}],
                     containers=[],
                 )

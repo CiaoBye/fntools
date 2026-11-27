@@ -667,14 +667,15 @@ class SecurityAuthProbeBackupAndMountTests(unittest.TestCase):
             "containers": {},
             "images": {},
         }), encoding="utf-8")
+        from patches._icons import web_map
         with patch.object(docker_web_mount, "STATIC_DIR", tmp), \
-             patch.object(docker_web_mount, "_list_containers", side_effect=DockerUnavailable("down")), \
-             patch.object(docker_web_mount, "_store") as st:
+             patch.object(web_map, "_list_containers", side_effect=DockerUnavailable("down")), \
+             patch.object(web_map, "_store") as st:
             st.patch_state.side_effect = lambda pid: (
                 {"enabled": True, "assignments": {}} if pid == "compose-icons"
                 else {"enabled": False}
             )
-            m, _needed = docker_web_mount._build_map()
+            m, _needed = web_map.build_map()
         self.assertIn("proj-inherited", m["compose"])
         self.assertNotIn("proj-explicit", m["compose"])
 
