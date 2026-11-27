@@ -164,20 +164,10 @@ class MediaClient:
 
     # ---- 底层请求 -----------------------------------------------------------
     def _open_request(self, req: urllib.request.Request):
-        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
-            return http_ipv4.open_same_origin(
-                lambda r: urllib.request.urlopen(r, timeout=self.timeout),
-                req,
-                err_cls=MediaApiError,
-                err_msg="飞牛影视请求被跨源重定向，已拒绝",
-            )
-        handlers: list[Any] = [http_ipv4.NoRedirectHandler()]
-        if is_loopback_base(self.base):
-            handlers.insert(0, urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        return http_ipv4.open_same_origin(
-            lambda r: opener.open(r, timeout=self.timeout),
+        return http_ipv4.open_same_origin_request(
             req,
+            timeout=self.timeout,
+            loopback_no_proxy=is_loopback_base(self.base),
             err_cls=MediaApiError,
             err_msg="飞牛影视请求被跨源重定向，已拒绝",
         )
@@ -541,17 +531,7 @@ _discovery_state: dict[str, Any] = {"failed_at": {}, "found": {}, "running": Fal
 
 def is_loopback_base(base: str) -> bool:
     """影视地址是否指向本机回环（127.0.0.0/8、::1、localhost）。"""
-    import ipaddress
-    try:
-        host = urllib.parse.urlsplit(normalize_base(base)).hostname or ""
-    except ValueError:
-        return False
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return http_ipv4.is_loopback_url(normalize_base(base))
 
 
 def _reset_discovery_state() -> None:

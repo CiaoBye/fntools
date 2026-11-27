@@ -43,13 +43,9 @@ MANUAL_LOCK_TIMEOUT = 5
 
 
 def _image_kind(head: bytes) -> str:
-    if head.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "webp"
-    return ""
+    from clients import image_format
+    mime = image_format.detect_raster_mime(head)
+    return mime.removeprefix("image/") if mime else ""
 
 
 class LibraryCoverSync(Patch):

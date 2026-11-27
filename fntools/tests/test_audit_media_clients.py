@@ -140,8 +140,9 @@ class RedirectValidationTests(unittest.TestCase):
         with patch("urllib.request.build_opener", return_value=opener) as build:
             with self.assertRaisesRegex(TmdbError, "非 TMDB"):
                 TmdbClient("k").download("/a.jpg")
+        from clients.http_ipv4 import NoRedirectHandler
         self.assertEqual(opener.open.call_count, 1)
-        self.assertTrue(any(type(h).__name__ == "_NoRedirect" for h in build.call_args.args))
+        self.assertTrue(any(isinstance(h, NoRedirectHandler) for h in build.call_args.args))
 
     def test_tmdb_follows_same_host_redirect_up_to_three_hops(self):
         base = "https://image.tmdb.org/t/p/original/"

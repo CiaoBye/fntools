@@ -118,11 +118,8 @@ def _completed_types(item: EmbyItem, result: dict, kinds) -> set[str]:
 
 def _image_suffix(data: bytes) -> str:
     """按魔数决定上传文件后缀（飞牛按扩展名推断 Content-Type）。"""
-    if data.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ".webp"
-    return ".png"
+    from clients import image_format
+    return image_format.raster_extension(data, default=".png")
 
 
 def _describe_failures(failures: list, limit: int = 3) -> str:

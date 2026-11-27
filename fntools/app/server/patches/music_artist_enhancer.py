@@ -521,95 +521,38 @@ def search_all_sources(keyword: str, platform: str = "all", limit: int = 12,
 
 #: 歌手封面只接受这三种格式（飞牛音乐封面库与各端都能直接显示）
 _IMAGE_MAGIC_TYPES = ("image/jpeg", "image/png", "image/webp")
-_IMAGE_MAX_REDIRECTS = 3
 
 
 def detect_image_type(data: bytes | None) -> str:
-    """按魔数识别 JPEG / PNG / WEBP，返回 MIME；不是这三种返回空串。
+    """按魔数识别 JPEG / PNG / WEBP，返回 MIME；不是这三种返回空串。"""
+    from clients import image_format
+    return image_format.detect_raster_mime(data)
 
-    不信任响应头的 Content-Type：远端或用户上传的数据只要魔数不对就拒绝写盘，
-    避免把 HTML 错误页、脚本或任意文件当成封面写进封面库 / 媒体目录。
-    """
-    if not data or len(data) < 12:
-        return ""
-    if data[:3] == b"\xff\xd8\xff":
-        return "image/jpeg"
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "image/png"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return ""
+
+def _music_image_headers(host: str) -> dict[str, str]:
+    headers = dict(DEFAULT_HEADERS)
+    if host.endswith("126.net") or host.endswith("163.com"):
+        headers["Referer"] = "https://music.163.com/"
+    elif host.endswith("gtimg.cn") or host.endswith("qq.com"):
+        headers["Referer"] = "https://y.qq.com/"
+    elif host.endswith("kugou.com"):
+        headers["Referer"] = "http://www.kugou.com/"
+    return headers
 
 
 def download_image(image_url: str, max_size_mb: int = 15) -> tuple[bytes, str]:
-    """安全下载在线搜图结果（SSRF 防护）。
-
-    image_url 来自网页请求体，不能直接交给 urlopen：
-      · 只允许 http / https（file://、ftp:// 等一律拒绝 —— 否则可读本机任意文件）；
-      · 酷狗等搜图源仍返回 http 头像，因此保留 http；
-      · 复用 clients.secure_download 的校验：DNS 全部结果必须是公网地址、
-        只允许 80/443 端口、不带账号密码，实际连接固定为本次校验的 IP（防 DNS 重绑定）；
-      · 每跳重定向重新校验，跳数受限；流式累计大小上限；
-      · 最后按魔数校验 JPEG / PNG / WEBP（secure_download 只认 PNG，所以下载循环在这里实现）。
-    不做主机白名单：各平台 CDN 域名经常变化，过严会让搜图静默失效，公网校验 + 魔数已足够。
-    """
+    """安全下载在线搜图结果（统一复用 clients.secure_download SSRF 防护链路）。"""
     limit = max(1, int(max_size_mb)) * 1024 * 1024
-    current = (image_url or "").strip()
-    for _hop in range(_IMAGE_MAX_REDIRECTS + 1):
-        scheme = urllib.parse.urlsplit(current).scheme.lower()
-        if scheme not in ("http", "https"):
-            raise ValueError("图片链接只支持 http / https")
-        try:
-            current, host, addresses = _secure_download._validate(current, allow_http=True)
-        except _secure_download.DownloadError as exc:
-            raise ValueError(str(exc)) from exc
-
-        headers = dict(DEFAULT_HEADERS)
-        headers["Accept"] = "image/jpeg,image/png,image/webp,image/*;q=0.8"
-        if host.endswith("126.net") or host.endswith("163.com"):
-            headers["Referer"] = "https://music.163.com/"
-        elif host.endswith("gtimg.cn") or host.endswith("qq.com"):
-            headers["Referer"] = "https://y.qq.com/"
-        elif host.endswith("kugou.com"):
-            headers["Referer"] = "http://www.kugou.com/"
-        req = urllib.request.Request(current, headers=headers)
-        try:
-            opener = http_ipv4.build_pinned_opener(
-                host, addresses, "", extra_handlers=[_secure_download._NoRedirect()])
-            with opener.open(req, timeout=12) as resp:
-                declared = resp.headers.get("Content-Length")
-                if declared and declared.isdigit() and int(declared) > limit:
-                    raise ValueError("图片超出大小限制")
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = resp.read(64 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > limit:
-                        raise ValueError("图片超出大小限制")
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-        except urllib.error.HTTPError as exc:
-            try:
-                if exc.code in (301, 302, 303, 307, 308):
-                    location = exc.headers.get("Location") if exc.headers else None
-                    if not location:
-                        raise ValueError("图片重定向缺少目标地址") from exc
-                    current = urllib.parse.urljoin(current, location)
-                    continue
-                raise ValueError(f"图片下载失败：HTTP {exc.code}") from exc
-            finally:
-                exc.close()
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-            raise ValueError(f"图片下载失败：{type(exc).__name__}") from exc
-
-        content_type = detect_image_type(data)
-        if not content_type:
-            raise ValueError("下载内容不是 JPEG / PNG / WEBP 图片，已拒绝")
-        return data, content_type
-    raise ValueError("图片重定向次数过多，已放弃")
+    try:
+        return _secure_download.download_raster_image(
+            image_url,
+            max_bytes=limit,
+            allow_http=True,
+            timeout=12.0,
+            headers_for_host=_music_image_headers,
+        )
+    except _secure_download.DownloadError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

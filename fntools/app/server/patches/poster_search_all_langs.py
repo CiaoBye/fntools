@@ -631,14 +631,11 @@ class PosterSearchAllLanguages(Patch):
                     f"图片体积 {len(image) / 1_000_000:.1f} MB 超过飞牛影视 5 MB 上传上限，"
                     "请选择其他尺寸较小的图片"
                 )
-            if image.startswith(b"\xff\xd8\xff"):
-                suffix = ".jpg"
-            elif image.startswith(b"\x89PNG\r\n\x1a\n"):
-                suffix = ".png"
-            elif image.startswith(b"RIFF") and image[8:12] == b"WEBP":
-                suffix = ".webp"
-            else:
+            from clients import image_format
+            mime = image_format.detect_raster_mime(image)
+            if not mime:
                 raise ValueError("下载的内容不是有效 JPEG / PNG / WebP 图片，已拒绝导入")
+            suffix = image_format.raster_extension(image)
             fd, name = tempfile.mkstemp(suffix=suffix, prefix="fntools-poster-")
             try:
                 with os.fdopen(fd, "wb") as output:

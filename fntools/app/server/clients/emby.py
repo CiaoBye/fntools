@@ -21,7 +21,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from clients import http_ipv4
+from clients import http_ipv4, image_format
 
 IMAGE_TYPES = ("Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc", "Box")
 
@@ -31,34 +31,9 @@ _MAX_JSON_BYTES = 32 * 1024 * 1024
 _READ_CHUNK = 256 * 1024
 OVERSIZE_RETRY_QUALITIES = (90, 75, 60)
 
-
-def _is_loopback_url(url: str) -> bool:
-    try:
-        host = urllib.parse.urlsplit(url).hostname or ""
-    except ValueError:
-        return False
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def _sanitize_error(value: Any, token: str = "") -> str:
-    text = re.sub(r"(?i)([?&]api_key=)[^&\s]+", r"\1<已隐藏>", str(value or ""))
-    if token:
-        text = text.replace(token, "<已隐藏>")
-        quoted = urllib.parse.quote(token, safe="")
-        if quoted:
-            text = text.replace(quoted, "<已隐藏>")
-    return text
-
-
-def is_raster_image(data: bytes) -> bool:
-    """飞牛影视只接受位图；Emby 上偶有 SVG 等矢量 Logo，上传会得到 Internal Error。"""
-    return (data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG\r\n\x1a\n") or
-            (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+_is_loopback_url = http_ipv4.is_loopback_url
+_sanitize_error = http_ipv4.sanitize_error_text
+is_raster_image = image_format.is_raster_image
 
 
 def is_oversize_error(msg: str) -> bool:
@@ -220,20 +195,10 @@ class EmbyClient:
 
     def _open(self, req: urllib.request.Request, *, timeout: float | None = None):
         effective = self.timeout if timeout is None else timeout
-        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
-            return http_ipv4.open_same_origin(
-                lambda r: urllib.request.urlopen(r, timeout=effective),
-                req,
-                err_cls=EmbyFetchError,
-                err_msg="Emby 请求被跨源重定向，已拒绝",
-            )
-        handlers: list[Any] = [http_ipv4.NoRedirectHandler()]
-        if _is_loopback_url(self.base):
-            handlers.insert(0, urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        return http_ipv4.open_same_origin(
-            lambda r: opener.open(r, timeout=effective),
+        return http_ipv4.open_same_origin_request(
             req,
+            timeout=effective,
+            loopback_no_proxy=_is_loopback_url(self.base),
             err_cls=EmbyFetchError,
             err_msg="Emby 请求被跨源重定向，已拒绝",
         )

@@ -18,16 +18,17 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from typing import Callable
 from urllib.parse import urlparse, urljoin
 
-from clients import http_ipv4
+from clients import http_ipv4, image_format
 
 LOG = logging.getLogger("fntools.download")
 
 MAX_ICON_BYTES = 5 * 1024 * 1024
 MAX_REDIRECTS = 3
 DOWNLOAD_TIMEOUT = 15.0
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_MAGIC = image_format.PNG_MAGIC
 _USER_AGENT = "FnTools/1.0 (icon fetcher)"
 _NAT64_NETS = (
     ipaddress.IPv6Network("64:ff9b::/96"),
@@ -100,20 +101,17 @@ def _validate(url: str, *, allow_http: bool,
     return url, host, addresses
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
-        return None
-
-
 def download_image(url: str, *, allow_http: bool = False,
                    proxy_url: str = "",
                    timeout: float | None = None,
                    deadline: float | None = None,
                    allowed_hosts: set[str] | frozenset[str] | None = None,
                    require_png: bool = True,
+                   allowed_mimes: set[str] | frozenset[str] | None = None,
                    max_bytes: int | None = None,
                    user_agent: str = _USER_AGENT,
-                   accept: str = "image/png,image/*") -> bytes:
+                   accept: str = "image/png,image/*",
+                   headers_for_host: Callable[[str], dict[str, str]] | None = None) -> bytes:
     """下载并校验一张图片（默认 PNG），返回字节。失败抛 DownloadError。"""
     current = (url or "").strip()
     limit = MAX_ICON_BYTES if max_bytes is None else max_bytes
@@ -126,11 +124,13 @@ def download_image(url: str, *, allow_http: bool = False,
             raise DownloadError("下载超时")
         current, host, addresses = _validate(current, allow_http=allow_http,
                                              allowed_hosts=allowed_hosts)
-        req = urllib.request.Request(current, headers={
-            "User-Agent": user_agent, "Accept": accept})
+        headers = {"User-Agent": user_agent, "Accept": accept}
+        if headers_for_host is not None:
+            headers.update(headers_for_host(host))
+        req = urllib.request.Request(current, headers=headers)
         try:
             opener = http_ipv4.build_pinned_opener(
-                host, addresses, proxy_url, extra_handlers=[_NoRedirect()])
+                host, addresses, proxy_url, extra_handlers=[http_ipv4.NoRedirectHandler()])
             hop_timeout = max(0.2, min(base_timeout, remaining))
             with opener.open(req, timeout=hop_timeout) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -180,6 +180,34 @@ def download_image(url: str, *, allow_http: bool = False,
             raise DownloadError("下载内容为空")
         if require_png and data[:8] != _PNG_MAGIC:
             raise DownloadError("下载内容不是 PNG 图片（仅支持 PNG）")
+        if allowed_mimes is not None:
+            detected = image_format.detect_raster_mime(data)
+            if not detected or detected not in allowed_mimes:
+                raise DownloadError("下载内容不是 JPEG / PNG / WEBP 图片，已拒绝")
         return data
 
     raise DownloadError("重定向次数过多，已放弃")
+
+
+def download_raster_image(
+    url: str,
+    *,
+    max_bytes: int,
+    allow_http: bool = True,
+    proxy_url: str = "",
+    timeout: float = 12.0,
+    headers_for_host: Callable[[str], dict[str, str]] | None = None,
+) -> tuple[bytes, str]:
+    """下载并校验位图（JPEG / PNG / WebP），返回 (字节, MIME)。"""
+    data = download_image(
+        url,
+        allow_http=allow_http,
+        proxy_url=proxy_url,
+        timeout=timeout,
+        require_png=False,
+        allowed_mimes=image_format.RASTER_MIMES,
+        max_bytes=max_bytes,
+        accept="image/jpeg,image/png,image/webp,image/*;q=0.8",
+        headers_for_host=headers_for_host,
+    )
+    return data, image_format.detect_raster_mime(data)

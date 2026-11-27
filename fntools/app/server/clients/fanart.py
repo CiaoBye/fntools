@@ -7,18 +7,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from clients import http_ipv4
+from clients import http_ipv4, image_format
 
 
 class FanartError(RuntimeError):
     pass
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """不自动跟随重定向：由调用方逐跳校验主机后再请求。"""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 _MAX_IMAGE = 25 * 1024 * 1024
@@ -47,92 +40,39 @@ class FanartClient:
         self.api_key = (api_key or "").strip()
         self.client_key = (client_key or "").strip()
         self.timeout = timeout
-        self.proxy_url = proxy_url.strip()
-        if self.proxy_url:
-            parsed = urllib.parse.urlsplit(self.proxy_url)
-            if (
-                parsed.scheme not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.username
-                or parsed.password
-                or parsed.query
-                or parsed.fragment
-                or parsed.path not in {"", "/"}
-            ):
-                raise FanartError("Fanart 出站代理须为不含账号密码的 HTTP(S) 地址")
+        self.proxy_url = http_ipv4.validate_http_proxy_url(
+            proxy_url,
+            err_cls=FanartError,
+            err_msg="Fanart 出站代理须为不含账号密码的 HTTP(S) 地址",
+        )
 
     def _open(self, request):
-        if self.proxy_url:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler(
-                    {"http": self.proxy_url, "https": self.proxy_url}
-                ),
-                _NoRedirect(),
-            )
-            return http_ipv4.open_same_origin(
-                lambda r: opener.open(r, timeout=self.timeout),
-                request,
-                err_cls=FanartError,
-                err_msg="Fanart API 请求被跨源重定向，已拒绝",
-            )
-        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
-            return http_ipv4.open_same_origin(
-                lambda r: urllib.request.urlopen(r, timeout=self.timeout),
-                request,
-                err_cls=FanartError,
-                err_msg="Fanart API 请求被跨源重定向，已拒绝",
-            )
-        return http_ipv4.open_same_origin(
-            lambda r: self._open_no_redirect(r),
+        return http_ipv4.open_same_origin_request(
             request,
+            timeout=self.timeout,
+            proxy_url=self.proxy_url,
+            use_ipv4=True,
             err_cls=FanartError,
             err_msg="Fanart API 请求被跨源重定向，已拒绝",
         )
 
     def _open_no_redirect(self, request):
-        handlers = [_NoRedirect()]
-        if self.proxy_url:
-            handlers.insert(0, urllib.request.ProxyHandler(
-                {"http": self.proxy_url, "https": self.proxy_url}))
-        elif getattr(urllib.request.build_opener, "__module__", "") == "urllib.request":
-            return http_ipv4.build_opener(extra_handlers=[_NoRedirect()]).open(
-                request, timeout=self.timeout)
-        return urllib.request.build_opener(*handlers).open(request, timeout=self.timeout)
-
-    @staticmethod
-    def _check_asset_url(url: str) -> str:
-        try:
-            parsed = urllib.parse.urlsplit(url)
-            port = parsed.port
-        except ValueError:
-            raise FanartError("图片被重定向至非 Fanart 地址") from None
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname != _ASSETS_HOST
-            or port not in {None, 443}
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise FanartError("图片被重定向至非 Fanart 地址")
-        return url
+        return http_ipv4.open_with_no_redirect(
+            request, timeout=self.timeout, proxy_url=self.proxy_url
+        )
 
     def _open_image(self, url: str):
         """逐跳校验主机（仅 https://assets.fanart.tv），最多跟随 3 次重定向。"""
-        for _ in range(_MAX_REDIRECTS + 1):
-            self._check_asset_url(url)
-            try:
-                return self._open_no_redirect(urllib.request.Request(url, method="GET"))
-            except urllib.error.HTTPError as exc:
-                if exc.code not in {301, 302, 303, 307, 308}:
-                    raise
-                try:
-                    location = exc.headers.get("Location", "") if exc.headers else ""
-                finally:
-                    exc.close()
-                if not location:
-                    raise FanartError("Fanart 图片重定向缺少目标地址") from None
-                url = urllib.parse.urljoin(url, location)
-        raise FanartError("Fanart 图片重定向次数过多")
+        return http_ipv4.open_https_host_redirects(
+            url,
+            allowed_host=_ASSETS_HOST,
+            open_fn=self._open_no_redirect,
+            max_redirects=_MAX_REDIRECTS,
+            err_cls=FanartError,
+            foreign_msg="图片被重定向至非 Fanart 地址",
+            missing_loc_msg="Fanart 图片重定向缺少目标地址",
+            too_many_msg="Fanart 图片重定向次数过多",
+        )
 
     def images(
         self,
@@ -179,10 +119,9 @@ class FanartClient:
 
         try:
             with self._open(urllib.request.Request(url, headers=headers)) as response:
-                raw = response.read(_MAX_JSON + 1)
-                if len(raw) > _MAX_JSON:
-                    raise FanartError("Fanart 响应超过大小上限")
-                data = json.loads(raw)
+                data = http_ipv4.read_json_limited(
+                    response, _MAX_JSON, err_cls=FanartError, oversize_msg="Fanart 响应超过大小上限"
+                )
         except FanartError:
             raise
         except urllib.error.HTTPError as exc:
@@ -246,12 +185,7 @@ class FanartClient:
         if not data or len(data) > _MAX_IMAGE:
             raise FanartError("Fanart 图片为空或超过 25 MB")
 
-        is_valid_magic = (
-            data.startswith(b"\xff\xd8\xff")  # JPEG
-            or data.startswith(b"\x89PNG\r\n\x1a\n")  # PNG
-            or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")  # WEBP
-        )
-        if not is_valid_magic:
+        if not image_format.is_raster_image(data):
             raise FanartError("Fanart 返回的内容不是有效图片")
 
         return data

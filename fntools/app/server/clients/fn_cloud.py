@@ -14,13 +14,11 @@ import urllib.parse
 import urllib.request
 
 
+from clients import http_ipv4, image_format
+
+
 class FnCloudError(RuntimeError):
     pass
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 AUDITED_SHA256S = {
@@ -201,7 +199,9 @@ class FnCloudClient:
 
     def _open(self, request):
         # 原生直连，不继承系统代理，也不将签名转发到重定向地址。
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), http_ipv4.NoRedirectHandler()
+        )
         return opener.open(request, timeout=self.timeout)
 
     def images(self, category: str, trim_id: str, language: str) -> dict:
@@ -288,10 +288,7 @@ class FnCloudClient:
                 'image/png', 'image/webp',
                 'application/octet-stream', 'binary/octet-stream'
             } or mime.startswith('image/')
-            is_jpeg = data.startswith(b'\xff\xd8\xff') and is_valid_mime
-            is_png = data.startswith(b'\x89PNG\r\n\x1a\n') and is_valid_mime
-            is_webp = data.startswith(b'RIFF') and data[8:12] == b'WEBP' and is_valid_mime
-            if not (is_jpeg or is_png or is_webp):
+            if not (is_valid_mime and image_format.is_raster_image(data)):
                 raise FnCloudError('飞牛云返回的内容不是有效图片')
             return data
         except FnCloudError:

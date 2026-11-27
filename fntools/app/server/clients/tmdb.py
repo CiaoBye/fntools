@@ -6,17 +6,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from clients import http_ipv4
+from clients import http_ipv4, image_format
 
 
 class TmdbError(RuntimeError):
     pass
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """不自动跟随重定向：由调用方逐跳校验主机后再请求。"""
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 _MAX_IMAGE = 25 * 1024 * 1024
@@ -33,99 +27,61 @@ class TmdbClient:
     def __init__(self, credential: str, *, timeout: int = 30, proxy_url: str = ''):
         self.credential = (credential or '').strip()
         self.timeout = timeout
-        self.proxy_url = proxy_url.strip()
-        if self.proxy_url:
-            parsed = urllib.parse.urlsplit(self.proxy_url)
-            if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
-                    or parsed.username or parsed.password or parsed.query or parsed.fragment
-                    or parsed.path not in {'', '/'}):
-                raise TmdbError('TMDB 出站代理须为不含账号密码的 HTTP(S) 地址')
+        self.proxy_url = http_ipv4.validate_http_proxy_url(
+            proxy_url,
+            err_cls=TmdbError,
+            err_msg='TMDB 出站代理须为不含账号密码的 HTTP(S) 地址',
+        )
 
     def _open(self, request):
-        if self.proxy_url:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler(
-                    {'http': self.proxy_url, 'https': self.proxy_url}),
-                _NoRedirect(),
-            )
-            return http_ipv4.open_same_origin(
-                lambda r: opener.open(r, timeout=self.timeout),
-                request,
-                err_cls=TmdbError,
-                err_msg='TMDB API 请求被跨源重定向，已拒绝',
-            )
-        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
-            return http_ipv4.open_same_origin(
-                lambda r: urllib.request.urlopen(r, timeout=self.timeout),
-                request,
-                err_cls=TmdbError,
-                err_msg='TMDB API 请求被跨源重定向，已拒绝',
-            )
-        return http_ipv4.open_same_origin(
-            lambda r: self._open_no_redirect(r),
+        return http_ipv4.open_same_origin_request(
             request,
+            timeout=self.timeout,
+            proxy_url=self.proxy_url,
+            use_ipv4=True,
             err_cls=TmdbError,
             err_msg='TMDB API 请求被跨源重定向，已拒绝',
         )
 
     def _open_no_redirect(self, request):
-        handlers = [_NoRedirect()]
-        if self.proxy_url:
-            handlers.insert(0, urllib.request.ProxyHandler(
-                {'http': self.proxy_url, 'https': self.proxy_url}))
-        elif getattr(urllib.request.build_opener, "__module__", "") == "urllib.request":
-            return http_ipv4.build_opener(extra_handlers=[_NoRedirect()]).open(
-                request, timeout=self.timeout)
-        return urllib.request.build_opener(*handlers).open(request, timeout=self.timeout)
-
-    @staticmethod
-    def _check_image_url(url: str) -> str:
-        try:
-            parsed = urllib.parse.urlsplit(url)
-            port = parsed.port
-        except ValueError:
-            raise TmdbError('图片被重定向至非 TMDB 地址') from None
-        if (parsed.scheme != 'https' or parsed.hostname != _IMAGE_HOST or port not in {None, 443}
-                or parsed.username is not None or parsed.password is not None):
-            raise TmdbError('图片被重定向至非 TMDB 地址')
-        return url
+        return http_ipv4.open_with_no_redirect(
+            request, timeout=self.timeout, proxy_url=self.proxy_url
+        )
 
     def _open_image(self, url: str):
         """逐跳校验主机（仅 https://image.tmdb.org），最多跟随 3 次重定向。"""
-        for _ in range(_MAX_REDIRECTS + 1):
-            self._check_image_url(url)
-            try:
-                return self._open_no_redirect(urllib.request.Request(url, method='GET'))
-            except urllib.error.HTTPError as exc:
-                if exc.code not in {301, 302, 303, 307, 308}:
-                    raise
-                try:
-                    location = exc.headers.get('Location', '') if exc.headers else ''
-                finally:
-                    exc.close()
-                if not location:
-                    raise TmdbError('TMDB 图片重定向缺少目标地址') from None
-                url = urllib.parse.urljoin(url, location)
-        raise TmdbError('TMDB 图片重定向次数过多')
+        return http_ipv4.open_https_host_redirects(
+            url,
+            allowed_host=_IMAGE_HOST,
+            open_fn=self._open_no_redirect,
+            max_redirects=_MAX_REDIRECTS,
+            err_cls=TmdbError,
+            foreign_msg='图片被重定向至非 TMDB 地址',
+            missing_loc_msg='TMDB 图片重定向缺少目标地址',
+            too_many_msg='TMDB 图片重定向次数过多',
+        )
+
+    def _auth_request(self, endpoint: str) -> urllib.request.Request:
+        headers = {'Accept': 'application/json'}
+        url = endpoint
+        if re.fullmatch(r'[0-9a-fA-F]{32}', self.credential):
+            url += '?' + urllib.parse.urlencode({'api_key': self.credential})
+        else:
+            headers['Authorization'] = 'Bearer ' + self.credential.removeprefix('Bearer ').strip()
+        return urllib.request.Request(url, headers=headers)
 
     def images(self, category: str, tmdb_id: str) -> dict:
         if category not in {'movie', 'tv', 'collection', 'person'} or not str(tmdb_id).isdigit():
             raise TmdbError('不支持的媒体类型或无效 TMDB ID')
         if not self.credential:
             raise TmdbError('请先配置 TMDB API Key 或 Read Access Token')
-        url = f'{self.API}/{category}/{tmdb_id}/images'
-        headers = {'Accept': 'application/json'}
-        if re.fullmatch(r'[0-9a-fA-F]{32}', self.credential):
-            url += '?' + urllib.parse.urlencode({'api_key': self.credential})
-        else:
-            headers['Authorization'] = 'Bearer ' + self.credential.removeprefix('Bearer ').strip()
+        req = self._auth_request(f'{self.API}/{category}/{tmdb_id}/images')
         # 不传 language：官方接口返回所有语言，不受影视界面语言限制。
         try:
-            with self._open(urllib.request.Request(url, headers=headers)) as response:
-                raw = response.read(_MAX_JSON + 1)
-                if len(raw) > _MAX_JSON:
-                    raise TmdbError('TMDB 响应超过大小上限')
-                data = json.loads(raw)
+            with self._open(req) as response:
+                data = http_ipv4.read_json_limited(
+                    response, _MAX_JSON, err_cls=TmdbError, oversize_msg='TMDB 响应超过大小上限'
+                )
         except TmdbError:
             raise
         except urllib.error.HTTPError as exc:
@@ -142,22 +98,15 @@ class TmdbClient:
             raise TmdbError('不支持的媒体类型或无效 TMDB ID')
         if not self.credential:
             return {}
-        url = f'{self.API}/{category}/{tmdb_id}/external_ids'
-        headers = {'Accept': 'application/json'}
-        if re.fullmatch(r'[0-9a-fA-F]{32}', self.credential):
-            url += '?' + urllib.parse.urlencode({'api_key': self.credential})
-        else:
-            headers['Authorization'] = 'Bearer ' + self.credential.removeprefix('Bearer ').strip()
+        req = self._auth_request(f'{self.API}/{category}/{tmdb_id}/external_ids')
         try:
-            with self._open(urllib.request.Request(url, headers=headers)) as response:
-                raw = response.read(_MAX_JSON + 1)
-                if len(raw) > _MAX_JSON:
-                    return {}
-                data = json.loads(raw)
+            with self._open(req) as response:
+                data = http_ipv4.read_json_limited(
+                    response, _MAX_JSON, err_cls=TmdbError, oversize_msg='TMDB 响应超过大小上限'
+                )
                 return data if isinstance(data, dict) else {}
         except Exception:
             return {}
-
 
     @classmethod
     def image_url(cls, path: str, size: str = 'w500') -> str:
@@ -179,12 +128,7 @@ class TmdbClient:
                 data = response.read(_MAX_IMAGE + 1)
             if not data or len(data) > _MAX_IMAGE:
                 raise TmdbError('图片为空或超过 25 MB')
-            is_valid_magic = (
-                data.startswith(b'\xff\xd8\xff')
-                or data.startswith(b'\x89PNG\r\n\x1a\n')
-                or (data.startswith(b'RIFF') and data[8:12] == b'WEBP')
-            )
-            if not is_valid_magic:
+            if not image_format.is_raster_image(data):
                 raise TmdbError('TMDB 返回的内容不是有效位图')
             return data
         except TmdbError:

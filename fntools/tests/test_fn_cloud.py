@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app/server'))
-from clients.fn_cloud import FnCloudClient, FnCloudError, _credentials, _NoRedirect
+from clients.fn_cloud import FnCloudClient, FnCloudError, _credentials
+from clients.http_ipv4 import NoRedirectHandler
 
 
 class Response(io.BytesIO):
@@ -55,11 +56,11 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(actual, f'nonce=100001&timestamp=1234&sign={expected}')
 
     def test_redirects_and_environment_proxies_disabled(self):
-        self.assertIsNone(_NoRedirect().redirect_request(None, None, None, None, None, None))
+        self.assertIsNone(NoRedirectHandler().redirect_request(None, None, None, None, None, None))
         with patch('clients.fn_cloud.urllib.request.build_opener') as builder:
             self.client._open(Mock())
             self.assertEqual(builder.call_args.args[0].proxies, {})
-            self.assertIsInstance(builder.call_args.args[1], _NoRedirect)
+            self.assertIsInstance(builder.call_args.args[1], NoRedirectHandler)
             self.assertEqual(builder.return_value.open.call_args.kwargs['timeout'], 30)
 
     def test_cloud_errors_are_sanitized(self):

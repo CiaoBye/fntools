@@ -833,6 +833,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # 仅代理固定 TMDB CDN 的图片路径，不接受任意 URL。
         if path == "/api/tmdb-preview" and method == "GET":
+            from clients import image_format
             from clients.tmdb import TmdbClient, TmdbError
             if not is_poster_search_enabled():
                 return self.json(409, {"error": "海报搜索补丁未启用"})
@@ -841,11 +842,11 @@ class Handler(BaseHTTPRequestHandler):
                 content = client.download(query.get("path", ""), size="w500")
             except (TmdbError, ValueError):
                 return self.json(502, {"error": "TMDB 预览下载失败"})
-            ctype = "image/png" if content.startswith(b"\x89PNG") else (
-                "image/webp" if content.startswith(b"RIFF") else "image/jpeg")
-            return self._send(200, content, ctype, extra={"Cache-Control": "private, max-age=3600"})
+            return self._send(200, content, image_format.guess_preview_content_type(content),
+                              extra={"Cache-Control": "private, max-age=3600"})
 
         if path == "/api/fn-preview" and method == "GET":
+            from clients import image_format
             from clients.fn_cloud import FnCloudClient, FnCloudError
             if not is_poster_search_enabled():
                 return self.json(409, {"error": "海报搜索补丁未启用"})
@@ -855,11 +856,11 @@ class Handler(BaseHTTPRequestHandler):
                 content = FnCloudClient().download(query.get("path", ""), **kwargs)
             except (FnCloudError, ValueError):
                 return self.json(502, {"error": "飞牛原生海报预览下载失败"})
-            ctype = "image/png" if content.startswith(b"\x89PNG") else (
-                "image/webp" if content.startswith(b"RIFF") else "image/jpeg")
-            return self._send(200, content, ctype, extra={"Cache-Control": "private, max-age=3600"})
+            return self._send(200, content, image_format.guess_preview_content_type(content),
+                              extra={"Cache-Control": "private, max-age=3600"})
 
         if path == "/api/fanart-preview" and method == "GET":
+            from clients import image_format
             from clients.fanart import FanartClient, FanartError
             if not is_poster_search_enabled():
                 return self.json(409, {"error": "海报搜索补丁未启用"})
@@ -869,9 +870,8 @@ class Handler(BaseHTTPRequestHandler):
                 content = client.download(query.get("path", ""), preview=True)
             except (FanartError, ValueError):
                 return self.json(502, {"error": "Fanart 预览下载失败"})
-            ctype = "image/png" if content.startswith(b"\x89PNG") else (
-                "image/webp" if content.startswith(b"RIFF") else "image/jpeg")
-            return self._send(200, content, ctype, extra={"Cache-Control": "private, max-age=3600"})
+            return self._send(200, content, image_format.guess_preview_content_type(content),
+                              extra={"Cache-Control": "private, max-age=3600"})
 
         # 图标缩略图（按 source 精确分派，不再逐个补丁轮询——
         # 轮询会让 compose/app 名字落到图标库去联网下载，同名时还会返回错图）：
