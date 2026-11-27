@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""架构防回归守卫（Enforceable Architecture）。
+
+通过 AST 与文件系统静态检查把已确立的架构规范转化为机器可执行约束：
+  1. 分层单向依赖（core -> 无向上依赖；clients -> 不依赖 patches/server；patches -> 不依赖 server）
+  2. 服务端模块零内部循环依赖（含顶层与函数内惰性导入）
+  3. 唯一权威实现（禁止重复 _NoRedirect / _fsync_dir / _sha256 / _read_regular_nofollow /
+     BackupManager.__new__ / SECRET_KEYS / CONFIG_WHITELIST / 私有符号越界引用 / 僵尸键 sync_images）
+  4. 补丁内部包约定（patches/ 下子包均须以下划线开头，不污染自动发现注册表）
+  5. 生命周期脚本共享 cmd/_common.sh 且全部通过 bash -n 语法检查
+  6. 单文件行数棘轮（防止巨石模块回潮；新增模块默认不超过 650 行）
+  7. 前端静态资产完整性、?v=__ASSET_V__ 版本占位、#boot-mask 防白屏与 JS 语法检查
+  8. core.env.CODE_WATCH_FILES 全量覆盖 server/**/*.py
+  9. tests/test_*.py 全部登记在 tools/deploy.sh
+ 10. danmaku_overlay.js 与 clients/media.py 签名密钥同步
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER_DIR = ROOT / "app" / "server"
+UI_DIR = ROOT / "app" / "ui"
+ASSETS_DIR = UI_DIR / "assets"
+CMD_DIR = ROOT / "cmd"
+TESTS_DIR = ROOT / "tests"
+DEPLOY_SH = ROOT / "tools" / "deploy.sh"
+
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+
+# 单文件行数棘轮上限（新增或常规模块默认 <= 650 行；存量较大模块按当前基线封顶，只许减不许增）
+DEFAULT_SERVER_PY_LIMIT = 650
+SERVER_PY_CEILINGS: dict[str, int] = {
+    "patches/docker_icon_manager.py": 1620,
+    "patches/emby_poster_sync.py": 1430,
+    "patches/music_artist_enhancer.py": 1260,
+    "core/backup.py": 1040,
+    "clients/icon_library.py": 1040,
+    "clients/container_icon_probe.py": 1030,
+    "server.py": 860,
+    "core/patch.py": 780,
+    "clients/media.py": 680,
+}
+
+DEFAULT_UI_ASSET_LIMIT = 650
+UI_ASSET_CEILINGS: dict[str, int] = {
+    "assets/icon-workbench.js": 1600,
+    "assets/views.js": 980,
+    "assets/components.css": 860,
+}
+
+
+def _iter_server_py() -> list[tuple[str, Path]]:
+    items: list[tuple[str, Path]] = []
+    for path in sorted(SERVER_DIR.rglob("*.py")):
+        rel_parts = path.relative_to(SERVER_DIR).parts
+        if any(p == "__pycache__" or p.startswith(".") for p in rel_parts):
+            continue
+        items.append(("/".join(rel_parts), path))
+    return items
+
+
+def _leaf_modules() -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for rel, path in _iter_server_py():
+        if path.name == "__init__.py":
+            continue
+        mod = ".".join(Path(rel).with_suffix("").parts)
+        out[mod] = path
+    return out
+
+
+def _resolve_import_target(cur_mod: str, is_init: bool, level: int, module: str | None) -> str:
+    if level == 0:
+        return module or ""
+    pkg = cur_mod if is_init else ".".join(cur_mod.split(".")[:-1])
+    parts = pkg.split(".") if pkg else []
+    up = level - 1
+    if up > len(parts):
+        return ""
+    base = parts[:len(parts) - up] if up else parts
+    if module:
+        base = base + module.split(".")
+    return ".".join(base)
+
+
+def _match_leaf(target: str, leaves: dict[str, Path]) -> str | None:
+    if not target:
+        return None
+    if target in leaves:
+        return target
+    parts = target.split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        cand = ".".join(parts[:i])
+        if cand in leaves:
+            return cand
+    return None
+
+
+def _tarjan_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
+    idx = 0
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    cycles: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal idx
+        index[v] = low[v] = idx
+        idx += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(graph.get(v, ())):
+            if w not in index:
+                strongconnect(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                cycles.append(sorted(comp))
+
+    for node in sorted(graph):
+        if node not in index:
+            strongconnect(node)
+    return cycles
+
+
+class ArchitectureGuardsTest(unittest.TestCase):
+    def test_layer_boundaries_no_upward_imports(self) -> None:
+        """禁止向下层反向依赖：core 不得依赖 clients/patches/server；clients 不得依赖 patches/server；patches 不得依赖 server*。"""
+        violations: list[str] = []
+        for rel, path in _iter_server_py():
+            is_init = path.name == "__init__.py"
+            mod = ".".join(Path(rel).parts[:-1]) if is_init else ".".join(Path(rel).with_suffix("").parts)
+            layer = rel.split("/")[0]
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+
+            for node in ast.walk(tree):
+                targets: list[str] = []
+                if isinstance(node, ast.Import):
+                    targets = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    base = _resolve_import_target(mod, is_init, node.level, node.module)
+                    if base:
+                        targets.append(base)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            targets.append(f"{base}.{alias.name}" if base else alias.name)
+
+                for target in targets:
+                    if layer == "core":
+                        # 仅允许 core/patch.py 插件加载器执行 `import patches`（不得导入具体补丁模块）
+                        if rel == "core/patch.py" and target == "patches":
+                            continue
+                        if target == "clients" or target.startswith("clients.") \
+                                or target == "patches" or target.startswith("patches.") \
+                                or target in ("server", "server_auth", "server_routes"):
+                            violations.append(
+                                f"{rel}:{node.lineno} 违规向上导入 `{target}`"
+                                "（core 层必须零向上依赖，请通过依赖注入回调或上移业务至 patches/_<domain>/ 解决）"
+                            )
+                    elif layer == "clients":
+                        if target == "patches" or target.startswith("patches.") \
+                                or target in ("server", "server_auth", "server_routes"):
+                            violations.append(
+                                f"{rel}:{node.lineno} 违规向上导入 `{target}`"
+                                "（clients 层不得依赖 patches 或 server*）"
+                            )
+                    elif layer == "patches":
+                        if target in ("server", "server_auth", "server_routes"):
+                            violations.append(
+                                f"{rel}:{node.lineno} 违规向上导入 `{target}`"
+                                "（patches 层不得反向导入 server* 入口层）"
+                            )
+
+                # 禁止 core/* 使用 sys.modules.get("patches...") / sys.modules.get("clients...") 反射绕过分层
+                if layer == "core" and isinstance(node, ast.Call):
+                    func = node.func
+                    if isinstance(func, ast.Attribute) and func.attr == "get":
+                        val = func.value
+                        if isinstance(val, ast.Attribute) and val.attr == "modules" \
+                                and isinstance(val.value, ast.Name) and val.value.id == "sys":
+                            if node.args and isinstance(node.args[0], ast.Constant) \
+                                    and isinstance(node.args[0].value, str):
+                                probed = node.args[0].value
+                                if probed.startswith(("patches", "clients", "server")):
+                                    violations.append(
+                                        f"{rel}:{node.lineno} 禁止通过 sys.modules.get({probed!r}) 反射窥探上层模块"
+                                    )
+
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_no_internal_circular_dependencies(self) -> None:
+        """服务端所有叶模块间（含函数内惰性导入）不得存在任何循环依赖。"""
+        leaves = _leaf_modules()
+        graph: dict[str, set[str]] = {m: set() for m in leaves}
+        for mod, path in leaves.items():
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        target = _match_leaf(alias.name, leaves)
+                        if target and target != mod:
+                            graph[mod].add(target)
+                elif isinstance(node, ast.ImportFrom):
+                    base = _resolve_import_target(mod, False, node.level, node.module)
+                    t1 = _match_leaf(base, leaves)
+                    if t1 and t1 != mod:
+                        graph[mod].add(t1)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            cand = f"{base}.{alias.name}" if base else alias.name
+                            t2 = _match_leaf(cand, leaves)
+                            if t2 and t2 != mod:
+                                graph[mod].add(t2)
+        cycles = _tarjan_cycles(graph)
+        self.assertEqual(cycles, [], f"检测到服务端模块循环依赖（请提取公共下层模块或用依赖注入断开）: {cycles}")
+
+    def test_canonical_implementations_no_duplicates(self) -> None:
+        """禁止重新引入已归一消除的重复实现、私有符号越界引用与已下线配置键。"""
+        violations: list[str] = []
+        forbidden_fs_defs = {
+            "_fsync_dir", "_sha256", "_sha256_bytes", "_sha256_file", "_read_regular_nofollow",
+        }
+        forbidden_store_privates = {
+            "_LOCK", "_save", "_parse_auth_toggle", "_sync_auth_sentinel_file",
+        }
+        forbidden_dl_privates = {"_validate", "_NoRedirect"}
+
+        for rel, path in _iter_server_py():
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text, str(path))
+
+            if '"sync_images"' in text or "'sync_images'" in text:
+                violations.append(f"{rel} 出现已删除的僵尸配置键 sync_images")
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name == "_NoRedirect":
+                    violations.append(
+                        f"{rel}:{node.lineno} 禁止重复定义 class _NoRedirect（请复用 clients.http_ipv4.NoRedirectHandler）"
+                    )
+                if isinstance(node, ast.FunctionDef) and rel != "core/fs.py":
+                    if node.name in forbidden_fs_defs:
+                        violations.append(
+                            f"{rel}:{node.lineno} 禁止重复定义 {node.name}（请复用 core.fs 权威实现）"
+                        )
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            if tgt.id in ("SECRET_KEYS", "CONFIG_WHITELIST") and rel != "core/store.py":
+                                if isinstance(node.value, (ast.Set, ast.Tuple, ast.List, ast.Dict)):
+                                    violations.append(
+                                        f"{rel}:{node.lineno} 禁止重复硬编码 {tgt.id}（请从 core.store 导入单一权威定义）"
+                                    )
+                            if tgt.id == "PREVIEW_API_PATHS" and rel == "server.py":
+                                violations.append(
+                                    f"{rel}:{node.lineno} 禁止在 server.py 重复定义 PREVIEW_API_PATHS（请复用 server_routes.PREVIEW_PATHS）"
+                                )
+                if isinstance(node, ast.Attribute):
+                    if node.attr == "__new__" and rel != "core/backup.py":
+                        if isinstance(node.value, ast.Name) and node.value.id == "BackupManager" \
+                                or (isinstance(node.value, ast.Attribute) and node.value.attr == "BackupManager"):
+                            violations.append(
+                                f"{rel}:{node.lineno} 禁止使用 BackupManager.__new__（请改用 BackupManager.for_record(record)）"
+                            )
+                    if rel in ("server.py", "server_auth.py", "server_routes.py"):
+                        if node.attr in forbidden_store_privates and isinstance(node.value, ast.Name) \
+                                and node.value.id in ("store", "_store"):
+                            violations.append(
+                                f"{rel}:{node.lineno} 禁止访问 core.store 私有符号 `{node.attr}`（请使用公开 API）"
+                            )
+                    if rel.startswith("patches/"):
+                        if node.attr in forbidden_dl_privates and isinstance(node.value, ast.Name) \
+                                and "download" in node.value.id:
+                            violations.append(
+                                f"{rel}:{node.lineno} 禁止访问 secure_download 私有符号 `{node.attr}`"
+                            )
+
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_patch_discovery_excludes_internal_packages(self) -> None:
+        """patches/ 下的内部协作者子包必须以 `_` 开头，避免被 core.patch.load_patches 误注册。"""
+        bad = [
+            p.name
+            for p in sorted((SERVER_DIR / "patches").iterdir())
+            if p.is_dir() and p.name != "__pycache__" and not p.name.startswith("_")
+        ]
+        self.assertEqual(bad, [], f"patches/ 下发现非下划线前缀子目录（请命名为 _<domain>/）: {bad}")
+
+    def test_lifecycle_scripts_use_shared_common_and_syntax(self) -> None:
+        """cmd/ 全部生命周期脚本必须复用 _common.sh、消除重复 SERVER_DIR 循环，且通过 bash -n。"""
+        common = CMD_DIR / "_common.sh"
+        self.assertTrue(common.is_file(), "缺少共享生命周期脚本 cmd/_common.sh")
+        scripts = ["main", "install_callback", "upgrade_callback", "uninstall_init", "uninstall_callback"]
+        for name in scripts:
+            path = CMD_DIR / name
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("_common.sh", text, f"cmd/{name} 未引入共享库 cmd/_common.sh")
+            self.assertNotIn("for cand in", text, f"cmd/{name} 仍含重复的 SERVER_DIR 候选探测循环，请改用 fntools_resolve_server_dir")
+        for path in [common, *(CMD_DIR / n for n in scripts)]:
+            proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"bash -n {path.name} 失败:\n{proc.stderr}")
+
+    def test_module_line_count_ratchet(self) -> None:
+        """单文件行数棘轮：防止巨型文件回潮（新增服务端模块默认 <= 650 行，存量模块只许减不许增）。"""
+        violations: list[str] = []
+        existing_server = {rel for rel, _ in _iter_server_py()}
+        for stale in sorted(set(SERVER_PY_CEILINGS) - existing_server):
+            violations.append(f"SERVER_PY_CEILINGS 存在已删除文件 `{stale}`，请移除过时豁免")
+
+        for rel, path in _iter_server_py():
+            lines = len(path.read_text(encoding="utf-8").splitlines())
+            limit = SERVER_PY_CEILINGS.get(rel, DEFAULT_SERVER_PY_LIMIT)
+            if lines > limit:
+                violations.append(
+                    f"app/server/{rel} 达 {lines} 行，超过棘轮上限 {limit} 行（请拆分职责而非继续堆积）"
+                )
+
+        index_lines = len((UI_DIR / "index.html").read_text(encoding="utf-8").splitlines())
+        if index_lines > 450:
+            violations.append(f"app/ui/index.html 达 {index_lines} 行，超过薄入口上限 450 行")
+
+        for path in sorted(ASSETS_DIR.iterdir()):
+            if not path.is_file() or path.suffix not in (".css", ".js"):
+                continue
+            rel = f"assets/{path.name}"
+            lines = len(path.read_text(encoding="utf-8").splitlines())
+            limit = UI_ASSET_CEILINGS.get(rel, DEFAULT_UI_ASSET_LIMIT)
+            if lines > limit:
+                violations.append(
+                    f"app/ui/{rel} 达 {lines} 行，超过棘轮上限 {limit} 行（请按视图/领域继续拆分）"
+                )
+
+        for name, limit in (("music_enhancer.js", 2400), ("danmaku_overlay.js", 650)):
+            lines = len((UI_DIR / name).read_text(encoding="utf-8").splitlines())
+            if lines > limit:
+                violations.append(f"app/ui/{name} 达 {lines} 行，超过棘轮上限 {limit} 行")
+
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_ui_assets_integrity_and_js_syntax(self) -> None:
+        """校验 index.html 资产引用完整、均带 ?v=__ASSET_V__、保留防白屏内联样式、无孤儿资产且 JS 语法正确。"""
+        html = (UI_DIR / "index.html").read_text(encoding="utf-8")
+        boot_idx = html.find("#boot-mask")
+        first_link_idx = html.find('<link rel="stylesheet"')
+        self.assertGreater(boot_idx, 0, "index.html 缺少关键内联 #boot-mask 防白屏样式")
+        self.assertGreater(first_link_idx, boot_idx, "#boot-mask 内联样式必须位于外部 CSS <link> 之前")
+
+        refs = re.findall(r'(?:href|src)="(/assets/[^"]+)"', html)
+        self.assertGreaterEqual(len(refs), 10, "index.html 静态资产引用数量异常偏少")
+
+        referenced_names: set[str] = set()
+        for ref in refs:
+            self.assertTrue(
+                ref.endswith("?v=__ASSET_V__"),
+                f"静态资产引用 `{ref}` 缺少 `?v=__ASSET_V__` 缓存版本占位符",
+            )
+            rel = ref.split("?", 1)[0].lstrip("/")
+            target = UI_DIR / rel
+            self.assertTrue(target.is_file(), f"index.html 引用了不存在的资产文件: {rel}")
+            referenced_names.add(target.name)
+
+        actual_assets = {
+            p.name for p in ASSETS_DIR.iterdir()
+            if p.is_file() and p.suffix in (".css", ".js")
+        }
+        orphans = sorted(actual_assets - referenced_names)
+        self.assertEqual(orphans, [], f"app/ui/assets/ 存在未被 index.html 引用的孤儿文件: {orphans}")
+
+        node = shutil.which("node")
+        if node:
+            js_files = sorted([*ASSETS_DIR.glob("*.js"), UI_DIR / "danmaku_overlay.js", UI_DIR / "music_enhancer.js"])
+            for js in js_files:
+                proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"node --check {js.relative_to(UI_DIR)} 失败:\n{proc.stderr}")
+
+    def test_code_watch_files_covers_all_server_modules(self) -> None:
+        """core.env.CODE_WATCH_FILES 必须动态覆盖 server/ 下全部 Python 模块，避免 NAS 升级自愈漏检。"""
+        from core import env as _env
+        expected = {rel for rel, _ in _iter_server_py()}
+        actual = set(_env.CODE_WATCH_FILES)
+        missing = sorted(expected - actual)
+        self.assertEqual(missing, [], f"CODE_WATCH_FILES 漏掉服务端模块: {missing}")
+
+    def test_all_python_tests_registered_in_deploy_sh(self) -> None:
+        """tests/ 下每个 test_*.py 都必须登记在 tools/deploy.sh，避免部署门禁漏跑测试。"""
+        deploy_text = DEPLOY_SH.read_text(encoding="utf-8")
+        missing = [
+            p.name
+            for p in sorted(TESTS_DIR.glob("test_*.py"))
+            if p.name not in deploy_text
+        ]
+        self.assertEqual(missing, [], f"以下测试套件未登记在 tools/deploy.sh: {missing}")
+
+    def test_danmaku_and_media_signing_key_in_sync(self) -> None:
+        """飞牛影视签名密钥在 clients/media.py 与 danmaku_overlay.js 之间保持一致（PD-04 防漂移守卫）。"""
+        media_text = (SERVER_DIR / "clients" / "media.py").read_text(encoding="utf-8")
+        dm_text = (UI_DIR / "danmaku_overlay.js").read_text(encoding="utf-8")
+        m_py = re.search(r'^SIGN_SECRET\s*=\s*["\']([^"\']+)["\']', media_text, re.M)
+        m_js = re.search(r"var\s+SIGN_SECRET\s*=\s*['\"]([^'\"]+)['\"]", dm_text)
+        self.assertIsNotNone(m_py, "未在 clients/media.py 中找到 SIGN_SECRET 定义")
+        self.assertIsNotNone(m_js, "未在 danmaku_overlay.js 中找到 SIGN_SECRET 定义")
+        self.assertEqual(
+            m_py.group(1),
+            m_js.group(1),
+            "clients/media.py 与 app/ui/danmaku_overlay.js 的 SIGN_SECRET 不一致，请同步更新",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

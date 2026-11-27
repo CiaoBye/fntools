@@ -222,25 +222,6 @@ def download_image(image_url: str, max_size_mb: int = 15) -> tuple[bytes, str]:
         raise ValueError(str(exc)) from exc
 
 
-def _read_regular_nofollow(file_path: Path | str, max_bytes: int | None = None) -> bytes:
-    """只读取非符号链接的普通文件，并避免打开 FIFO 阻塞。"""
-    p = Path(file_path)
-    lst = os.lstat(p)
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        raise OSError("目标不是普通文件")
-    with open(p, "rb", opener=lambda path, flags: os.open(
-            path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as fp:
-        fst = os.fstat(fp.fileno())
-        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
-            raise OSError("读取期间文件发生变化")
-        if max_bytes is not None:
-            data = fp.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise ValueError("图片文件过大")
-            return data
-        return fp.read()
-
-
 def is_valid_image_file(file_path: Path | str | None) -> bool:
     """核验是否为真实有效的图片文件（拒绝符号链接与 FIFO，通过魔数识别 JPEG/PNG/WEBP/GIF）。"""
     if not file_path:
@@ -620,7 +601,7 @@ class MusicArtistEnhancer(Patch):
                 except OSError:
                     pass
             try:
-                data = _read_regular_nofollow(local_cover, max_bytes=25 * 1024 * 1024)
+                data = _fs.read_regular_nofollow(Path(local_cover), max_bytes=25 * 1024 * 1024)
                 if not data or len(data) < 24:
                     continue
                 cover_guid = hashlib.md5(

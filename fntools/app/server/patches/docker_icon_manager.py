@@ -685,9 +685,7 @@ class DockerIconManager(Patch):
                     entry = {**entry, "backup_id": record.backup_id,
                              "existed_before": record.items[0].existed}
                     self._save_assignment(slug, entry)
-                mgr = _backup.BackupManager.__new__(_backup.BackupManager)
-                mgr.record = record
-                mgr._counter = 0
+                mgr = _backup.BackupManager.for_record(record)
                 res = mgr.rollback(force=False)
                 skipped = res.get("skipped") or []
                 errors = res.get("errors") or []
