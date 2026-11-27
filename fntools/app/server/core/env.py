@@ -197,40 +197,25 @@ def version_drift() -> tuple[bool, str]:
     return True, found
 
 
-#: 参与「代码是否已更新」判定的文件（相对 server 目录）
-CODE_WATCH_FILES = (
-    "server.py",
-    "core/env.py",
-    "core/patch.py",
-    "core/backup.py",
-    "core/store.py",
-    "core/locking.py",
-    "core/icon_recovery.py",
-    "core/bind_mount.py",
-    "core/docker_web_mount.py",
-    "patches/music_artist_enhancer.py",
-    "patches/music_lyrics_refresh.py",
-    "patches/music_features.py",
-    "patches/music_auto_refresh.py",
-    "patches/poster_search_all_langs.py",
-    "patches/emby_poster_sync.py",
-    "patches/hide_no_avatar_actors.py",
-    "patches/danmaku.py",
-    "patches/library_cover_sync.py",
-    "patches/docker_icon_manager.py",
-    "patches/fnos_app_icons.py",
-    "patches/compose_icons.py",
-    "clients/docker_api.py",
-    "clients/container_icon_probe.py",
-    "clients/icon_library.py",
-    "clients/secure_download.py",
-    "clients/http_ipv4.py",
-    "clients/emby.py",
-    "clients/media.py",
-    "clients/tmdb.py",
-    "clients/fanart.py",
-    "clients/fn_cloud.py",
-)
+def _discover_code_watch_files(server_dir: Path | None = None) -> tuple[str, ...]:
+    """动态枚举 server/ 下参与版本漂移判定的全部 Python 源码文件（单一事实来源）。"""
+    root = server_dir or Path(__file__).resolve().parent.parent
+    files: list[str] = []
+    try:
+        for path in root.rglob("*.py"):
+            rel_parts = path.relative_to(root).parts
+            if any(part == "__pycache__" or part.startswith(".") for part in rel_parts):
+                continue
+            if path.is_file():
+                files.append("/".join(rel_parts))
+    except OSError:
+        return ()
+    files.sort()
+    return tuple(files)
+
+
+#: 参与「代码是否已更新」判定的文件（相对 server 目录，自动覆盖新增与拆分模块）
+CODE_WATCH_FILES: tuple[str, ...] = _discover_code_watch_files()
 
 
 def code_fingerprint() -> str:
@@ -248,7 +233,7 @@ def code_fingerprint() -> str:
     server_dir = here.parent.parent          # .../server
     digest = hashlib.sha256()
     found_any = False
-    for rel in CODE_WATCH_FILES:
+    for rel in _discover_code_watch_files(server_dir):
         path = server_dir / rel
         try:
             if not path.is_file():

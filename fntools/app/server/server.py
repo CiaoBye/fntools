@@ -41,29 +41,10 @@ _AUTO_RESTART_PID = 0
 # 最近一次发出 restart 的时间：用于判断它是否真的把服务停掉了
 _RESTART_ATTEMPT_TS = 0.0
 
-# 允许从面板直接修改的配置项（白名单，避免任意写入）
-CONFIG_WHITELIST = {
-    "emby_url", "emby_token", "media_base", "media_host", "media_token",
-    "image_types", "sync_mode", "max_width", "poll_interval",
-    "webhook_token", "sync_enabled", "first_run_mode", "tmdb_token", "tmdb_proxy_url", "poster_proxy_url", "assets_dir",
-    "filter_crew", "fanart_token", "fanart_proxy_url",
-    "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year",
-    "icon_cache_dir", "icon_local_dir", "library_cover_interval",
-    "music_auto_refresh_interval", "danmaku_url", "docker_auto_detect_icons",
-    "icon_index_auto_update",
-}
-
-SECRET_KEYS = {"emby_token", "media_token", "tmdb_token", "fanart_token", "webhook_token",
-               "danmaku_url"}
-#: 地址类配置 → 会随请求发往该地址的凭据。地址变了而同一请求没给新凭据，
-#: 必须清空旧凭据，否则后台轮询会把旧密钥带到新地址（可能是攻击者主机）。
-#: tmdb/fanart 的出站代理是 HTTP 正向代理，访问的是 https 接口，经 CONNECT 隧道
-#: 传输，代理看不到明文 api_key / Authorization，因此改代理不清 tmdb/fanart 令牌；
-#: poster_proxy_url 只是浏览器访问工具箱的地址，不携带任何服务端凭据。
-ADDRESS_CREDENTIALS = {
-    "emby_url": "emby_token",
-    "media_base": "media_token",
-}
+# 配置白名单、敏感键与地址-凭据联动均以 core.store 为唯一权威来源
+CONFIG_WHITELIST = _store.CONFIG_WHITELIST
+SECRET_KEYS = _store.SECRET_KEYS
+ADDRESS_CREDENTIALS = _store.ADDRESS_CREDENTIALS
 ADMIN_TOKEN_FILE = env.DATA_ROOT / "admin_token"
 AUTH_POLICY_SENTINEL = env.DATA_ROOT / ".auth_required"
 SESSION_COOKIE = "fntools_session"
@@ -81,7 +62,7 @@ def _auth_policy_sentinel() -> Path:
 def _sync_auth_policy_sentinel(explicit_value: Any) -> None:
     """将磁盘配置里的令牌模式同步到独立哨兵，防止 config.json 丢失或损坏时静默降级为免令牌。"""
     try:
-        _store._sync_auth_sentinel_file(_store.CONFIG.path, explicit_value)
+        _store.sync_auth_sentinel_file(_store.CONFIG.path, explicit_value)
     except OSError:
         pass
 
@@ -103,7 +84,7 @@ def _admin_auth_required() -> bool:
         if not isinstance(disk_cfg, dict):
             return True
         if "require_admin_token" in disk_cfg:
-            parsed = _store._parse_auth_toggle(disk_cfg.get("require_admin_token"))
+            parsed = _store.parse_auth_toggle(disk_cfg.get("require_admin_token"))
             if parsed is None:
                 # 鉴权字段存在但畸形（如 null / 非法字符串）：fail-closed 要求令牌
                 return True
@@ -119,7 +100,7 @@ def _admin_auth_required() -> bool:
     elif sentinel.exists():
         # 已开启过令牌模式的实例如果 config.json 缺失，绝不降级成免令牌
         return True
-    parsed_raw = _store._parse_auth_toggle(raw)
+    parsed_raw = _store.parse_auth_toggle(raw)
     return True if parsed_raw is None else parsed_raw
 
 
@@ -193,7 +174,7 @@ def _revoke_session(value: str) -> None:
         data = {k: v for k, v in existing.items()
                 if isinstance(v, (int, float)) and now - v <= SESSION_TTL}
         data[_session_key(value)] = issued_at
-        _store._save(SESSION_REVOKE_FILE, data)
+        _store.save_json_atomic(SESSION_REVOKE_FILE, data)
 
 
 def _valid_session(token: str, value: str) -> bool:
@@ -287,24 +268,11 @@ def _int_arg(value: Any, default: int, lo: int = 1, hi: int = 5000) -> int:
         return default
 
 
-def _mask(value: str) -> str:
-    if not value:
-        return ""
-    if len(value) <= 8:
-        return "*" * len(value)
-    return f"{value[:4]}{'*' * 8}{value[-4:]}"
+_mask = _store.mask_secret
 
 
 def public_config() -> dict:
-    cfg = _store.CONFIG.all()
-    out = {}
-    for k, v in cfg.items():
-        if k in SECRET_KEYS and isinstance(v, str):
-            out[k] = _mask(v)
-            out[f"{k}_set"] = bool(v)
-        else:
-            out[k] = v
-    return out
+    return _store.public_config()
 
 
 def patch_view(p: _patch.Patch) -> dict:
@@ -1086,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
                 if invalid:
                     return self.json(400, {"ok": False, "invalid": invalid,
                                            "error": "；".join(invalid.values())})
-                with _store._LOCK:
+                with _store.STATE_LOCK:
                     cleared = self._clear_credentials_for_new_address(updates)
                     if updates:
                         _store.CONFIG.update(updates)
@@ -1272,32 +1240,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _clear_credentials_for_new_address(updates: dict, *, current_cfg: dict | None = None) -> list[str]:
-        """地址变了而同一请求没有给新凭据：清空旧凭据（就地写入 updates），返回被清的键。
-
-        与 /api/test/emby、/api/test/media 的「换地址须重新提供凭据」保持一致。
-        """
-        cfg = current_cfg if current_cfg is not None else _store.CONFIG.all()
-
-        def norm(value: Any) -> str:
-            return str(value or "").strip().rstrip("/").lower()
-
-        cleared: list[str] = []
-        for addr_key, secret_key in ADDRESS_CREDENTIALS.items():
-            if addr_key not in updates or norm(updates[addr_key]) == norm(cfg.get(addr_key)):
-                continue
-            if secret_key in updates:          # 同一请求给了新凭据（掩码值已被跳过）
-                continue
-            if cfg.get(secret_key):
-                updates[secret_key] = ""
-                cleared.append(secret_key)
-        # media_base 为空时，影视凭据发往 media_host 拼出的地址
-        if ("media_host" in updates and "media_token" not in updates and
-                not norm(updates.get("media_base", cfg.get("media_base"))) and
-                norm(updates["media_host"]) != norm(cfg.get("media_host")) and
-                cfg.get("media_token")):
-            updates["media_token"] = ""
-            cleared.append("media_token")
-        return cleared
+        return _store.clear_credentials_for_new_address(updates, current_cfg=current_cfg)
 
     # ---- Webhook ------------------------------------------------------------
     def _hook(self, method: str, path: str) -> None:

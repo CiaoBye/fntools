@@ -23,7 +23,8 @@ def _item(record: backup.BackupRecord, target: Path):
 def chain(patch_id: str, target: Path, entry: dict[str, Any],
           *, exclude_id: str | None = None) -> list[backup.BackupRecord]:
     """Return the referenced recovery point followed by its legacy ancestors."""
-    records = [rec for rec in backup.list_records()
+    all_records = backup.list_records()
+    records = [rec for rec in all_records
                if rec.patch_id == patch_id and rec.applied and not rec.reverted
                and rec.backup_id != exclude_id
                and _item(rec, target) is not None]
@@ -39,19 +40,7 @@ def chain(patch_id: str, target: Path, entry: dict[str, Any],
     head = next((r for r in records if r.backup_id == reference), None)
     if head is None:
         return []
-    result = [head]
-    visited = {head.backup_id}
-    while head.items[0].existed and head.items[0].sha256:
-        candidates = [r for r in records if r.backup_id not in visited
-                      and r.created_at <= head.created_at
-                      and r.items[0].after_sha256 == head.items[0].sha256]
-        if not candidates:
-            break
-        # Identity rewrites can share hashes; walk the closest available record.
-        head = max(candidates, key=lambda r: r.created_ns)
-        result.append(head)
-        visited.add(head.backup_id)
-    return result
+    return backup.walk_single_item_ancestors(head, records, exclude_id=exclude_id, include_ties=False)
 
 
 def retire(records: list[backup.BackupRecord], keep_id: str) -> None:

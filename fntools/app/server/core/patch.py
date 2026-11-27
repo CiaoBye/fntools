@@ -561,9 +561,7 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
                 result.ok = False
                 result.message += "；备份记录不存在，无法确认文件已恢复"
         elif not rec.reverted:
-            mgr = _backup.BackupManager.__new__(_backup.BackupManager)
-            mgr.record = rec
-            mgr._counter = 0
+            mgr = _backup.BackupManager.for_record(rec)
             retain_if = None
             if result.ok and not dry_run:
                 try:
@@ -620,10 +618,7 @@ def _invoke_on_rollback(patch_id: str, record: _backup.BackupRecord | None = Non
     try:
         ctx = build_ctx(p, with_backup=False)
         if record is not None:
-            mgr = _backup.BackupManager.__new__(_backup.BackupManager)
-            mgr.record = record
-            mgr._counter = 0
-            ctx.backup = mgr
+            ctx.backup = _backup.BackupManager.for_record(record)
         p.on_rollback(ctx)
     except Exception as exc:
         _log.warn(f"补丁 {patch_id} on_rollback 清理失败：{exc}", tag=patch_id)

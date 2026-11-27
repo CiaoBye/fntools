@@ -249,9 +249,8 @@ def cmd_config(args) -> int:
     cfg = _store.CONFIG.all()
     for k in sorted(cfg):
         v = cfg[k]
-        if k in {"emby_token", "media_token", "tmdb_token", "fanart_token",
-                 "webhook_token", "danmaku_url"} and isinstance(v, str) and v:
-            v = "*" * len(v) if len(v) <= 8 else f"{v[:4]}****{v[-4:]}"
+        if k in _store.SECRET_KEYS and isinstance(v, str) and v:
+            v = _store.mask_secret(v)
         print(f"  {k} = {v}")
     return 0
 

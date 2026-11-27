@@ -26,19 +26,11 @@ from pathlib import Path
 from typing import Any
 
 from . import env
+from . import fs as _fs
 from . import log as _log
+from .fs import CHUNK, fsync_dir as _fsync_dir, sha256_file
 from .locking import OPERATIONS, operation_locked
-from .store import _save
-
-CHUNK = 1 << 20
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(CHUNK):
-            h.update(chunk)
-    return h.hexdigest()
+from .store import save_json_atomic as _save
 
 
 def _content_digest(path: Path) -> str | None:
@@ -65,19 +57,6 @@ def _blob_digest(path: Path) -> str | None:
         return sha256_file(path)
     except OSError:
         return None
-
-
-def _fsync_dir(path: Path) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
 
 
 @dataclass
@@ -198,6 +177,15 @@ class BackupManager:
             meta=meta or {},
         )
         self._counter = 0
+
+    @classmethod
+    def for_record(cls, record: BackupRecord) -> "BackupManager":
+        """基于已有备份记录构造管理器（避免绕过构造函数的 __new__ 写法）。"""
+        mgr = cls.__new__(cls)
+        mgr.record = record
+        items = getattr(record, "items", None)
+        mgr._counter = len(items) if isinstance(items, (list, tuple)) else 0
+        return mgr
 
     # ---- 登记 ---------------------------------------------------------------
     @operation_locked
@@ -665,9 +653,7 @@ def preview_rollback(backup_id: str) -> dict[str, Any] | None:
     record = find_record(backup_id)
     if record is None:
         return None
-    manager = BackupManager.__new__(BackupManager)
-    manager.record = record
-    return manager._preview_rollback()
+    return BackupManager.for_record(record)._preview_rollback()
 
 
 @operation_locked
@@ -676,9 +662,7 @@ def rollback_record(backup_id: str, *, force: bool = False) -> dict[str, Any] | 
     record = find_record(backup_id)
     if record is None:
         return None
-    manager = BackupManager.__new__(BackupManager)
-    manager.record = record
-    return manager.rollback(force=force)
+    return BackupManager.for_record(record).rollback(force=force)
 
 
 @operation_locked
@@ -691,10 +675,7 @@ def rollback_all(force: bool = False) -> list[dict[str, Any]]:
         rec = find_record(rec.backup_id) or rec
         if rec.reverted:
             continue
-        mgr = BackupManager.__new__(BackupManager)
-        mgr.record = rec
-        mgr._counter = 0
-        res = mgr.rollback(force=force)
+        res = BackupManager.for_record(rec).rollback(force=force)
         res["backup_id"] = rec.backup_id
         res["patch_id"] = rec.patch_id
         results.append(res)
@@ -787,6 +768,51 @@ def prune(keep_days: int = 30) -> int:
     return removed
 
 
+def walk_single_item_ancestors(
+    head: BackupRecord,
+    all_records: list[BackupRecord],
+    *,
+    exclude_id: str | None = None,
+    include_ties: bool = False,
+) -> list[BackupRecord]:
+    """从单个目标文件的活跃恢复点出发，按 before/after sha256 链回溯其全部旧版连续祖先记录。
+
+    供 active_backup_owners() 与 core/icon_recovery.py 共用，确保回收保护与图标恢复链语义唯一一致。
+    """
+    if len(head.items) != 1 or not hasattr(head.items[0], "path"):
+        return [head]
+    target_path = Path(head.items[0].path)
+    same_target = [
+        r for r in all_records
+        if r.patch_id == head.patch_id and r.applied and not r.reverted
+        and r.backup_id != exclude_id
+        and len(r.items) == 1 and Path(r.items[0].path) == target_path
+    ]
+    result = [head]
+    visited = {head.backup_id}
+    cur = head
+    while getattr(cur.items[0], "existed", False) and getattr(cur.items[0], "sha256", None):
+        cands = [
+            r for r in same_target
+            if r.backup_id not in visited
+            and r.created_at <= cur.created_at
+            and getattr(r.items[0], "after_sha256", None) == cur.items[0].sha256
+        ]
+        if not cands:
+            break
+        chosen = max(cands, key=lambda r: getattr(r, "created_ns", 0))
+        if include_ties:
+            for cand in cands:
+                if cand.backup_id not in visited:
+                    result.append(cand)
+                    visited.add(cand.backup_id)
+        else:
+            result.append(chosen)
+            visited.add(chosen.backup_id)
+        cur = chosen
+    return result
+
+
 def active_backup_owners() -> dict[str, str]:
     """汇总所有当前仍在使用的恢复点 ID -> 所属补丁 ID（列表展示与删除校验共用）。
 
@@ -823,29 +849,9 @@ def active_backup_owners() -> dict[str, str]:
                 continue
             head = rec
             break
-        # 兼容旧版连续图标指派：把当前活动记录经 before/after 哈希链回溯到的所有未回滚祖先一并保护
-        if head is not None and len(head.items) == 1 and hasattr(head.items[0], "path"):
-            target_path = head.items[0].path
-            same_target = [
-                r for r in all_records
-                if r.patch_id == head.patch_id and r.applied and not r.reverted
-                and len(r.items) == 1 and getattr(r.items[0], "path", None) == target_path
-            ]
-            visited = {head.backup_id}
-            cur_rec = head
-            while getattr(cur_rec.items[0], "existed", False) and getattr(cur_rec.items[0], "sha256", None):
-                cands = [
-                    r for r in same_target
-                    if r.backup_id not in visited
-                    and r.created_at <= cur_rec.created_at
-                    and getattr(r.items[0], "after_sha256", None) == cur_rec.items[0].sha256
-                ]
-                if not cands:
-                    break
-                for cand in cands:
-                    owners.setdefault(cand.backup_id, pid)
-                cur_rec = max(cands, key=lambda r: getattr(r, "created_ns", 0))
-                visited.add(cur_rec.backup_id)
+        if head is not None:
+            for ancestor in walk_single_item_ancestors(head, all_records, include_ties=True):
+                owners.setdefault(ancestor.backup_id, pid)
 
     patches = _store_mod.STATE.get("patches", {}) or {}
     if isinstance(patches, dict):
@@ -946,21 +952,6 @@ def delete_reverted_records() -> int:
     return removed
 
 
-def _copy_xattrs(src: Path, dest: str) -> None:
-    """尽力复制扩展属性（含 POSIX ACL），原子替换后保持原文件的访问控制。"""
-    if not hasattr(os, "listxattr"):
-        return
-    try:
-        names = os.listxattr(src)
-    except OSError:
-        return
-    for name in names:
-        try:
-            os.setxattr(dest, name, os.getxattr(src, name))
-        except OSError:
-            continue
-
-
 def _restore_owner(path: Path, item: BackupItem) -> None:
     """还原时文件已不存在、只能新建：按备份记录恢复原属主（旧记录无该字段则跳过）。"""
     if item.uid is None or item.gid is None or not hasattr(os, "chown"):
@@ -974,33 +965,7 @@ def _restore_owner(path: Path, item: BackupItem) -> None:
 def atomic_write(path: str | os.PathLike, content: str | bytes,
                  *, mode: int | None = None) -> None:
     """原子替换写文件，并保留原文件的权限、属主与 ACL。"""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data = content.encode("utf-8") if isinstance(content, str) else content
-    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".fntools-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if p.exists() and not p.is_symlink():
-            st = p.stat()
-            if hasattr(os, "chown"):
-                try:
-                    os.chown(tmp_name, st.st_uid, st.st_gid)
-                except OSError:
-                    pass
-            _copy_xattrs(p, tmp_name)
-            os.chmod(tmp_name, mode if mode is not None else st.st_mode & 0o7777)
-        elif mode is not None:
-            os.chmod(tmp_name, mode)
-        os.replace(tmp_name, p)
-    except OSError:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _fs.atomic_write(path, content, mode=mode)
 
 
 @operation_locked
@@ -1027,14 +992,7 @@ def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         if d.exists() and not d.is_symlink():
-            st = d.stat()
-            if hasattr(os, "chown"):
-                try:
-                    os.chown(tmp_name, st.st_uid, st.st_gid)
-                except OSError:
-                    pass
-            _copy_xattrs(d, tmp_name)
-            os.chmod(tmp_name, mode if mode is not None else st.st_mode & 0o7777)
+            _fs.preserve_file_meta(d, tmp_name, mode=mode)
         else:
             src_st = s.stat()
             os.chmod(tmp_name, mode if mode is not None else src_st.st_mode & 0o7777)

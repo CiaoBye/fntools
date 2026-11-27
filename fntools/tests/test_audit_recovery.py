@@ -266,7 +266,7 @@ for n in range(12):
 
     def test_secret_temp_is_private_and_failure_cleans_it(self):
         config = self.root / "config.json"
-        store._save(config, {"token": "old"})
+        store.save_json_atomic(config, {"token": "old"})
         temps = []
         def denied(src, dst):
             temps.append(Path(src))
@@ -274,7 +274,7 @@ for n in range(12):
             raise OSError("disk failure")
         with patch.object(store.os, "replace", side_effect=denied):
             with self.assertRaises(OSError):
-                store._save(config, {"token": "new"})
+                store.save_json_atomic(config, {"token": "new"})
         self.assertTrue(temps)
         self.assertTrue(all(not p.exists() for p in temps))
         self.assertEqual(store._load(config), {"token": "old"})

@@ -476,10 +476,10 @@ class TestVersionDriftDetection(unittest.TestCase):
 
     def test_watch_covers_core_files(self):
         """被监视的文件必须包含补丁与本文件，否则改了它们不会触发自愈。"""
-        src = (ROOT / "app" / "server" / "core" / "env.py").read_text(encoding="utf-8")
-        for name in ("server.py", "core/env.py", "patches/music_artist_enhancer.py"):
+        from core import env as core_env
+        for name in ("server.py", "core/env.py", "core/fs.py", "patches/music_artist_enhancer.py"):
             with self.subTest(file=name):
-                self.assertIn(name, src, f"{name} 未被纳入代码指纹")
+                self.assertIn(name, core_env.CODE_WATCH_FILES, f"{name} 未被纳入代码指纹")
 
 
 if __name__ == "__main__":

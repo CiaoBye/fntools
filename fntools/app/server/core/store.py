@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from . import env
+from . import fs as _fs
 from .locking import STATE as _LOCK
 
+STATE_LOCK = _LOCK
 
 
 class StoreReadError(RuntimeError):
@@ -42,8 +44,8 @@ def _load(path: Path) -> dict:
     return data
 
 
-def _save(path: Path, data: dict, *, keep_backup: bool = False) -> None:
-    """原子写入。keep_backup=True 时先把旧文件复制为 <name>.bak（最近一次可读版本）。"""
+def save_json_atomic(path: Path, data: dict, *, keep_backup: bool = False) -> None:
+    """原子写入 JSON 对象。keep_backup=True 时先把旧文件复制为 <name>.bak（最近一次可读版本）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     if keep_backup and path.is_file():
         bak = _backup_path(path)
@@ -67,14 +69,7 @@ def _save(path: Path, data: dict, *, keep_backup: bool = False) -> None:
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, path)
-        try:
-            dfd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
+        _fs.fsync_dir(path.parent)
     finally:
         try:
             os.unlink(tmp)
@@ -82,7 +77,7 @@ def _save(path: Path, data: dict, *, keep_backup: bool = False) -> None:
             pass
 
 
-def _parse_auth_toggle(value: Any) -> bool | None:
+def parse_auth_toggle(value: Any) -> bool | None:
     """严格解析 require_admin_token：合法 True/False 返回对应布尔值，畸形值返回 None。"""
     if isinstance(value, bool):
         return value
@@ -97,9 +92,9 @@ def _parse_auth_toggle(value: Any) -> bool | None:
     return None
 
 
-def _sync_auth_sentinel_file(config_path: Path, explicit_value: Any) -> None:
+def sync_auth_sentinel_file(config_path: Path, explicit_value: Any) -> None:
     """在 config.json 写入路径可靠同步 .auth_required 哨兵（开启前落盘，仅显式合法关闭时移除）。"""
-    parsed = _parse_auth_toggle(explicit_value)
+    parsed = parse_auth_toggle(explicit_value)
     if parsed is None:
         return
     sentinel = config_path.with_name(".auth_required")
@@ -112,14 +107,7 @@ def _sync_auth_sentinel_file(config_path: Path, explicit_value: Any) -> None:
             os.fsync(out.fileno())
     else:
         sentinel.unlink(missing_ok=True)
-    try:
-        dfd = os.open(sentinel.parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    _fs.fsync_dir(sentinel.parent)
 
 
 class Store:
@@ -164,13 +152,13 @@ class Store:
 
     def _save(self, data: dict) -> None:
         has_auth = self.path.name == "config.json" and "require_admin_token" in data
-        parsed_auth = _parse_auth_toggle(data.get("require_admin_token")) if has_auth else None
+        parsed_auth = parse_auth_toggle(data.get("require_admin_token")) if has_auth else None
         # 开启令牌模式时先持久化哨兵，避免 config.json 随后丢失或首次请求前崩溃导致回退免令牌
         if parsed_auth is True:
-            _sync_auth_sentinel_file(self.path, True)
-        _save(self.path, data, keep_backup=True)
+            sync_auth_sentinel_file(self.path, True)
+        save_json_atomic(self.path, data, keep_backup=True)
         if parsed_auth is False:
-            _sync_auth_sentinel_file(self.path, False)
+            sync_auth_sentinel_file(self.path, False)
 
     def all(self) -> dict:
         with _LOCK:
@@ -226,7 +214,6 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "media_host": "192.168.1.100",
     "webhook_token": "",
     "sync_enabled": True,
-    "sync_images": ["Primary", "Backdrop", "Logo"],
     # 轮询是同步的「主力」：不配 Webhook 也能自动同步。
     # 默认 60 秒；设为 0 可关闭（仅靠 Webhook 触发）。
     "poll_interval": 60,
@@ -329,14 +316,88 @@ def commit_discovered_media_token(
     return committed
 
 
-# ---- 配置值校验（面板 /api/config 与 CLI `config --set` 共用）-------------------
+# ---- 配置策略与值校验（面板 /api/config 与 CLI 共用的唯一权威来源）-------------
 class ConfigValueError(ValueError):
     pass
 
 
+#: 允许从面板直接修改的配置项白名单
+CONFIG_WHITELIST: frozenset[str] = frozenset({
+    "emby_url", "emby_token", "media_base", "media_host", "media_token",
+    "image_types", "sync_mode", "max_width", "poll_interval",
+    "webhook_token", "sync_enabled", "first_run_mode", "tmdb_token",
+    "tmdb_proxy_url", "poster_proxy_url", "assets_dir",
+    "filter_crew", "fanart_token", "fanart_proxy_url",
+    "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year",
+    "icon_cache_dir", "icon_local_dir", "library_cover_interval",
+    "music_auto_refresh_interval", "danmaku_url", "docker_auto_detect_icons",
+    "icon_index_auto_update",
+})
+
+#: 含凭据/令牌的敏感键（对外展示统一脱敏）
+SECRET_KEYS: frozenset[str] = frozenset({
+    "emby_token", "media_token", "tmdb_token", "fanart_token",
+    "webhook_token", "danmaku_url",
+})
+
+#: 地址类配置 → 会随请求发往该地址的凭据；修改地址而未同次提供新凭据时自动清空旧凭据
+ADDRESS_CREDENTIALS: dict[str, str] = {
+    "emby_url": "emby_token",
+    "media_base": "media_token",
+}
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "*" * len(value)
+    return f"{value[:4]}{'*' * 8}{value[-4:]}"
+
+
+def public_config(cfg: dict | None = None) -> dict:
+    source = CONFIG.all() if cfg is None else cfg
+    out: dict[str, Any] = {}
+    for k, v in source.items():
+        if k in SECRET_KEYS and isinstance(v, str):
+            out[k] = mask_secret(v)
+            out[f"{k}_set"] = bool(v)
+        else:
+            out[k] = v
+    return out
+
+
+def clear_credentials_for_new_address(
+    updates: dict[str, Any], *, current_cfg: dict | None = None
+) -> list[str]:
+    """地址变了而同一请求没有给新凭据：清空旧凭据（就地写入 updates），返回被清的键。"""
+    cfg = current_cfg if current_cfg is not None else CONFIG.all()
+
+    def norm(value: Any) -> str:
+        return str(value or "").strip().rstrip("/").lower()
+
+    cleared: list[str] = []
+    for addr_key, secret_key in ADDRESS_CREDENTIALS.items():
+        if addr_key not in updates or norm(updates[addr_key]) == norm(cfg.get(addr_key)):
+            continue
+        if secret_key in updates:
+            continue
+        if cfg.get(secret_key):
+            updates[secret_key] = ""
+            cleared.append(secret_key)
+    if ("media_host" in updates and "media_token" not in updates
+            and not norm(updates.get("media_base", cfg.get("media_base")))
+            and norm(updates["media_host"]) != norm(cfg.get("media_host"))
+            and cfg.get("media_token")):
+        updates["media_token"] = ""
+        cleared.append("media_token")
+    return cleared
+
+
 #: 与 clients/emby.py 的 IMAGE_TYPES 保持一致（core 不反向依赖 clients）
 _IMAGE_TYPES = ("Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc", "Box")
-_URL_KEYS = {"emby_url", "media_base", "tmdb_proxy_url", "fanart_proxy_url", "poster_proxy_url"}
+_URL_KEYS = {"emby_url", "media_base", "tmdb_proxy_url", "fanart_proxy_url",
+             "poster_proxy_url", "danmaku_url"}
 #: 出站代理只接受「协议://主机:端口」，与 TmdbClient/FanartClient 的约束一致
 _PROXY_KEYS = {"tmdb_proxy_url", "fanart_proxy_url"}
 _PATH_KEYS = {"assets_dir", "icon_cache_dir", "icon_local_dir"}
@@ -436,6 +497,8 @@ def coerce_config_value(key: str, value: Any) -> Any:
             raise ConfigValueError(f"{key} 不能包含账号密码、空格或 # 片段")
         if key in _PROXY_KEYS and (parsed.query or parsed.path not in {"", "/"}):
             raise ConfigValueError(f"{key} 只能是「协议://主机:端口」形式的代理地址")
+        if key == "danmaku_url" and parsed.query:
+            raise ConfigValueError("danmaku_url 不能包含查询参数")
         return text
 
     if key in _PATH_KEYS:
@@ -461,8 +524,7 @@ def coerce_config_value(key: str, value: Any) -> Any:
                 raise ConfigValueError(f"allowed_hosts 含非法主机名 {host!r}")
         return text
 
-    if key in CONFIG.defaults or key in {"emby_token", "media_token", "tmdb_token",
-                                         "fanart_token", "webhook_token"}:
+    if key in CONFIG.defaults or key in SECRET_KEYS or key in {"webhook_token"}:
         default = CONFIG.defaults.get(key, "")
         if isinstance(default, str):
             return _plain_text(key, value).strip()
