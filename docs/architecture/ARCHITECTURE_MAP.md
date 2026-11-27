@@ -1,8 +1,8 @@
-# FnTools 架构地图（治理后现态 · v0.9.6）
+# FnTools 架构地图（治理后现态 · v0.9.7）
 
 > 更新时间：2026-11-28  
-> 治理分支：`refactor/arch-governance`（隔离工作树 `.worktrees/arch-governance`，基线快照 `edbf983`）  
-> 架构状态：**8 批治理全部收口**，分层单向依赖、零内部循环依赖与关键规范已由 `fntools/tests/test_architecture_guards.py` 自动化固化。
+> 所在分支：`main`（已完成全部 10 批架构治理与 6/6 产品决策收口，并上线 NAS `v0.9.7`）  
+> 架构状态：分层单向依赖、零内部循环依赖与关键规范已由 `fntools/tests/test_architecture_guards.py`（11 项守卫）自动化固化。
 
 ---
 
@@ -14,7 +14,7 @@
 | 前端运行时 | 零构建（no npm/webpack）直接由 `server.py` 托管 `app/ui/`，并嵌入 fnOS 桌面 iframe | 拆分为薄 `index.html`（396L）+ `app/ui/assets/` 10 个原生 CSS/JS 静态资产，`server.py` 动态注入 `?v=__ASSET_V__` 并折叠进 `ETag`；保留 `#boot-mask` 关键内联样式防白屏 |
 | 外部注入脚本 | `app/ui/music_enhancer.js`（注入飞牛音乐 `:5666`）、`app/ui/danmaku_overlay.js`（复制到飞牛影视 `/v/static/`） | 保持单文件自包含、零外部模块依赖；`danmaku_overlay.js` 与 `clients/media.py` 签名密钥受 `test_architecture_guards.py` 同步校验 |
 | 系统文件修改 | 所有修改通过 `core/backup.py` 内容寻址快照或 `core/bind_mount.py` 只读挂载完成 | 严守锁顺序 `OPERATIONS -> STATE`（音乐写操作 `OPERATIONS -> _music_write_lock`）与备份事务恢复点协议 |
-| 打包边界 | `tools/deploy.sh` 打包 `fntools/` 为 `fntools.fpk`；禁止包内出现 `tests`/`tools`/`__pycache__` | 架构治理文档位于仓库根 `docs/architecture/`，不影响 `.fpk` 产物；所有 `tests/test_*.py` 必须登记在 `tools/deploy.sh` |
+| 打包与部署边界 | `tools/deploy.sh` 打包 `fntools/` 为 `fntools.fpk`（禁止混入 `tests`/`tools`/`__pycache__`），`--install` 自动从干净 `.fpk` 解包并调用 `appcenter-cli install-local` 原地升级 | 架构治理文档位于仓库根 `docs/architecture/`，不影响 `.fpk` 产物；所有 `tests/test_*.py` 必须登记在 `tools/deploy.sh` |
 | 补丁自动发现 | `core/patch.py:load_patches()` 扫描 `patches/` 下非 `_` 开头模块 | 补丁内部协作者包统一以 `_` 前缀命名（`patches/_icons/`、`patches/_media_sync/`、`patches/_music/`），不污染公开补丁清单 |
 
 ---

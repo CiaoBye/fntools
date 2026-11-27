@@ -55,13 +55,13 @@
 ## ADR-006：前端面板采用零构建原生静态模块化 + 服务端内容哈希防缓存错配
 - **背景**：`app/ui/index.html` 达 6,120 行，CSS/HTML/JS 高度混编，且 5 处弹窗焦点陷阱与 2 处表单收集重复。fnOS 运行时无前端构建链，升级切换期间需防止 HTML 与外部 JS/CSS 缓存版本错配。
 - **决策**：
-  - 拆分为薄 `app/ui/index.html`（397L，保留 `#boot-mask` 关键内联样式防白屏）+ `app/ui/assets/{tokens,layout,workbench,components}.css` + `app/ui/assets/{core,patches,views,dialogs,icon-workbench,music-drawer,boot}.js`。
+  - 拆分为薄 `app/ui/index.html`（396L，保留 `#boot-mask` 关键内联样式防白屏）+ `app/ui/assets/{tokens,layout,workbench,components}.css` + `app/ui/assets/{core,patches,views,dialogs,icon-workbench,boot}.js`（初版含 `music-drawer.js`，后依 ADR-012 合并移除）。
   - `server.py:_static()` 返回 `index.html` 时动态计算 `app/ui/assets/` 内容短哈希并替换 `?v=__ASSET_V__`（同时折叠进 `ETag`）。
-  - 在 `core.js` 提取 `attachModalBehavior()`（带嵌套 `app.inert` 引用计数）统一全部 5 处弹窗焦点陷阱，在 `views.js` 提取 `collectConfigFields()` 统一表单收集，删除零引用的旧版卡片死 CSS。
+  - 在 `core.js` 提取 `attachModalBehavior()`（带嵌套 `app.inert` 引用计数）统一全部弹窗焦点陷阱，在 `views.js` 提取 `collectConfigFields()` 统一表单收集，删除零引用的旧版卡片死 CSS。
   - 新增 `tests/_ui_loader.py` 为 9 个前端单测提供稳定的资产聚合加载入口。
   - **`music_enhancer.js` 保持单文件与原 `mountWebButtons()` 结构不动**：`test_audit_music_frontend.py` 直接对 `function mountWebButtons()` 源码体做静态契约断言（`_hotUntil`、`_idleTick`、`scanDetailMarks()`），在无真实飞牛音乐 React-SPA DOM 环境下强行切片风险高于收益，故不作无谓扰动。
-- **Deletion Test**：零引入构建工具链、零新增依赖、零改变 fnOS 打包结构，同时将 6,120 行单体变为按职责清晰隔离的 12 个小文件。
-- **状态**：已实施（`378d20c`、`6d86e4c`）。
+- **Deletion Test**：零引入构建工具链、零新增依赖、零改变 fnOS 打包结构，同时将 6,120 行单体变为按职责清晰隔离的 11 个小文件。
+- **状态**：已实施（`378d20c`、`6d86e4c`、`0771f0d`）。
 
 ---
 
@@ -91,8 +91,8 @@
 
 ## ADR-010：以机器可执行 AST/静态守卫固化架构规范（Enforceable Architecture）
 - **背景**：仅靠文字文档无法防止后续多人/多 Agent 开发重新引入跨层导入、循环依赖、重复工具实现或巨石文件膨胀。
-- **决策**：建立 `fntools/tests/test_architecture_guards.py`（10 项静态守卫）并注册至 `fntools/tools/deploy.sh` 与 `tools/test_local.py` 自动发现集合，以「存量封顶棘轮 + 新代码零违规」机制守住分层、无循环、唯一权威实现、单文件行数上限、资产版本占位、JS/Shell 语法、代码指纹覆盖与部署测试门禁完整性，同时对 PD-04 的双端签名密钥施加防漂移校验。
-- **状态**：已实施（`bbd09e7`）。
+- **决策**：建立 `fntools/tests/test_architecture_guards.py`（11 项静态守卫）并注册至 `fntools/tools/deploy.sh` 与 `tools/test_local.py` 自动发现集合，以「存量封顶棘轮 + 新代码零违规」机制守住分层、无循环、唯一权威实现、单文件行数上限、资产版本占位、JS/Shell 语法、代码指纹覆盖、实例级后台线程状态与部署测试门禁完整性，同时对 PD-04 的双端签名密钥施加防漂移校验。
+- **状态**：已实施（`bbd09e7`、`f22ccac`、`40a5256`）。
 
 ---
 
@@ -110,4 +110,11 @@
 ## ADR-012：音乐歌手封面管理统一入口（PD-01 方案 B）
 - **背景**：飞牛音乐注入弹窗（`app/ui/music_enhancer.js`）已提供完整的 5 分类筛选、搜图换封面、批量导入与仅保留专辑艺术家管理能力；FnTools 面板内另存一套精简版抽屉（`assets/music-drawer.js`），形成两套平行 UI。
 - **决策**：采用方案 B，以飞牛音乐网页内嵌弹窗作为唯一权威完整管理入口，彻底删除面板精简抽屉 `app/ui/assets/music-drawer.js` 及 `music-manage` 动作；FnTools 面板保留「导入本地封面」「重导本地封面」「仅保留专辑艺术家」快捷操作与「打开飞牛音乐」（通过 `views.js:musicWebOrigin()` 跳转至 `/music/artists`）。
-- **状态**：已实施（Batch 10）。
+- **状态**：已实施（`0771f0d`）。
+
+---
+
+## ADR-013：`tools/deploy.sh --install` 基于官方 `appcenter-cli install-local` 自动升级
+- **背景**：`tools/deploy.sh` 早期注释称“应用中心安装无法脚本化”，实际 NAS 已内置官方 `/usr/local/bin/appcenter-cli`（支持 `install-local` 停服 → 替换 → 启动原地升级）。
+- **决策**：为 `fntools/tools/deploy.sh` 增加 `--install` 选项（自动隐含 `--verify`）：直接从刚通过干净校验的 `fntools.fpk` 解出纯净应用目录至 NAS 临时目录（避免混入 `tests/`/`tools`/缓存），执行 `appcenter-cli install-local -d <stage> -a yes`，随后轮询本机 `/api/health` 核验新版本上线且 `manifest` 一致，退出时自动清理全部远端临时目录。
+- **状态**：已实施。

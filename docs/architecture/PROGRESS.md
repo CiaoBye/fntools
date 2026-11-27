@@ -1,14 +1,13 @@
 # 架构治理进度追踪（PROGRESS）
 
-- **工作树**：`/Users/ayuan/Documents/Vibe/FnTools/.worktrees/arch-governance`
-- **分支**：`refactor/arch-governance`
-- **主工作区保护**：`/Users/ayuan/Documents/Vibe/FnTools`（`main` @ `d0dbc76` 及其未提交 v0.9.6 开发稿）全程零触碰
+- **当前状态**：已完成全部治理并快进合并至 `main`、推送 `origin/main`、发布并自动升级 NAS 至 **`v0.9.7`**；临时工作树/分支/stash 已清理完毕
 - **基线提交**：`edbf983`（v0.9.6 完整快照）
 - **基线 → 终态测试指标**：
-  - Python 测试套件：56/56（1,131 项）→ **57/57（1,144 项，新增 11 项架构防回归守卫 + 前端资产哈希路由与 `/upload-test` 下线测试）**
+  - Python 测试套件：56/56（1,131 项）→ **57/57（1,145 项，新增 11 项架构防回归守卫 + 前端资产哈希路由、`/upload-test` 下线及 `deploy.sh --install` 语法检查）**
   - 生命周期测试（`test_lifecycle.sh`）：30/30 通过
-  - Node 前端脚本校验：`danmaku_overlay_check.cjs`、`docker_web_patch_check.cjs` 全部通过，`node --check` 覆盖全部 9 个 UI JS 文件
-  - 向导/清单一致性（`sync_wizard_changelog.py --check`）：通过（`v0.9.6`）
+  - Node 前端脚本校验：`danmaku_overlay_check.cjs`、`docker_web_patch_check.cjs` 全部通过，`node --check` 覆盖全部 8 个 UI JS 文件
+  - 向导/清单一致性（`sync_wizard_changelog.py --check`）：通过（`v0.9.7`）
+  - NAS 实机验收（`fnos`）：58 套远端测试全绿，`appcenter-cli install-local` 自动升级至 `0.9.7`，`/api/health` 与 11 个已启用补丁全部健康在线
 
 ---
 
@@ -28,4 +27,6 @@
 | Batch 8A | `bbd09e7` | 自动化架构防回归守卫 | 新增 `tests/test_architecture_guards.py`（10 项静态守卫）并接入 `tools/deploy.sh`；收尾清理残留 `BackupManager.__new__` 与 `_read_regular_nofollow` | 57/57 PASS (1,142 tests) |
 | Batch 8B | `f22ccac` | 独立复审收口与终版归档 | 补齐全部 9 个 `cmd/*` 脚本共享 `_common.sh`、加固 AST 守卫（`AnnAssign`/`sys.modules[...]`/`import_module`/可执行 `run_test` 匹配）、完善 `music-drawer.js` Esc 清理并归档终版 4 份治理文档 | 57/57 PASS (1,142) + lifecycle 30/30 + 2 Node + changelog check |
 | Batch 9 | `40a5256` | 移除 `/upload-test` 与 `media_host`，后台线程状态实例化 | 删除 `/upload-test`、全仓移除 `media_host` 与 `base_from_host`、`EmbyPosterSync`/`LibraryCoverSync` 后台状态迁入实例并迁移 4 套测试夹具，新增防回退守卫并确认 PD-04/05 维持现状 | 57/57 PASS (1,144) + lifecycle 30/30 + 2 Node + changelog check |
-| Batch 10 | PD-01 方案 B | 移除面板精简音乐抽屉并合并主分支 | 删除 `app/ui/assets/music-drawer.js` 与 `music-manage` 入口，保留快捷按钮与「打开飞牛音乐」；全量验证后快进合并至 `main` | 57/57 PASS (1,144) + lifecycle 30/30 + 2 Node + changelog check |
+| Batch 10 | `0771f0d` | 移除面板精简音乐抽屉并合并主分支 | 删除 `app/ui/assets/music-drawer.js` 与 `music-manage` 入口，保留快捷按钮与「打开飞牛音乐」；全量验证后快进合并至 `main` | 57/57 PASS (1,144) + lifecycle 30/30 + 2 Node + changelog check |
+| Release | `feb51ee` | 发布 `v0.9.7` 并实机升级 NAS | 更新版本号与向导日志，NAS 58 套测试全绿构建下载 `fntools.fpk`（503,155 字节），推送 `origin/main` 并经 `appcenter-cli install-local` 升级线上验证通过 | NAS 58/58 PASS + `/api/health` v0.9.7 OK |
+| Tooling & Docs | 本次提交 | `deploy.sh --install` 与全仓文档同步 | 为 `tools/deploy.sh` 增加 `--install` 自动升级安装能力与语法测试，全面更新 `README.md` 与 `docs/architecture/*.md` | 57/57 PASS + `bash -n deploy.sh` |

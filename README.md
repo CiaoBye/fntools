@@ -33,22 +33,27 @@ fntools/
 ├── config/
 │   ├── privilege               # root 权限声明
 │   └── resource                # usr-local-linker：把 CLI 链到 /usr/local/bin
-├── cmd/                        # 生命周期脚本（main + 安装/升级/卸载/配置回调）
-├── wizard/                     # 安装与升级向导文案
+├── cmd/                        # 生命周期脚本（_common.sh + main + 安装/升级/卸载/配置回调）
+├── wizard/                     # 安装与升级向导文案（由 CHANGELOG 自动同步）
 ├── app/
-│   ├── server/                 # 后端（Python 3.11，仅标准库 + requests）
-│   │   ├── core/               # ★ 内核：补丁框架 / 备份回滚 / 日志 / 配置
-│   │   ├── clients/            # ★ 外部客户端：飞牛影视（含签名）/ Emby / TMDB / Fanart / 原生云端
-│   │   ├── patches/            # ★ 补丁目录：新增痛点只需加一个文件（影视 4 个 + 音乐 3 个）
+│   ├── server/                 # 后端（Python 3.11+，仅标准库 + requests）
+│   │   ├── core/               # ★ 核心底座：补丁框架 / 备份回滚 / 安全 I/O(fs) / 只读挂载 / JS 包读写 / 配置与日志
+│   │   ├── clients/            # ★ 外部客户端：飞牛影视 / Emby / TMDB / Fanart / Docker / 图标库与容器探测
+│   │   ├── patches/            # ★ 补丁目录（13 个补丁）+ 内部协作者包 patches/_{icons,media_sync,music}/
 │   │   ├── bin/fntools         # 命令行工具
-│   │   └── server.py           # HTTP 服务 + REST API + Webhook 接收
-│   └── ui/                     # Web 管理面板（零依赖单页 + 音乐前端注入脚本）
-├── tools/deploy.sh             # 一键：同步 → NAS 跑测试 → 打包 → 下载 → 校验
-└── tests/                      # 内核 / 链路 / 生命周期 / 安全 / 各补丁专项测试
+│   │   ├── server.py           # HTTP 服务外壳与生命周期管理
+│   │   ├── server_auth.py      # 会话、管理员令牌与 CSRF 防护
+│   │   └── server_routes.py    # REST API 与统一预览路由分发
+│   └── ui/                     # 零构建前端面板（薄 index.html + assets/ 10 个原生 CSS/JS + 独立注入脚本）
+├── tools/
+│   ├── deploy.sh               # 一键：同步 → NAS 全量测试 → 打包校验 → 下载（加 --install 自动升级安装）
+│   ├── test_local.py           # 本地并行运行全部 Python 测试套件
+│   └── sync_wizard_changelog.py # 以 CHANGELOG.md 为单源自动同步 manifest 与向导文案
+└── tests/                      # 57 套 Python 回归（含架构防回归守卫）+ 生命周期 Shell + Node 前端校验
 ```
 
-> 开发调试时 `python3 server.py` 会在本地起服务；
-> 发布走 `bash tools/deploy.sh --verify`，它会替你把除「应用中心点击安装」以外的环节全部做完。
+> 详细架构分层、状态所有权与决策记录见 [docs/architecture/ARCHITECTURE_MAP.md](docs/architecture/ARCHITECTURE_MAP.md) 与 [ADR.md](docs/architecture/ADR.md)。  
+> 开发调试时 `python3 server.py` 会在本地起服务；发布打包走 `bash tools/deploy.sh --verify`，需要一步自动升级安装到 NAS 时直接运行 `bash tools/deploy.sh --install`。
 
 ---
 
@@ -68,9 +73,9 @@ fntools/
 ### Web 面板
 点击桌面「飞牛工具箱」图标，或访问 `http://<NAS_IP>:18080`。
 
-左侧导航按应用分组（影视 / 音乐），系统页（备份 / 日志 / 设置）在其下方；
+左侧导航按场景分组（总览 / 影视 / 音乐 / 图标），系统页（备份 / 日志 / 设置）在其下方；
 右侧是当前分组的功能列表，一个功能一栏，栏上是开关与常用操作，
-展开后是该功能的全部操作与专属选项。「设置」页只放 Emby、图片源密钥、代理等跨功能的连接配置；
+展开后是该功能的全部操作与专属选项。「设置」页只放 Emby、飞牛影视地址、图片源密钥、代理等跨功能的连接配置；
 「全部还原」在「备份」页。新增其他应用的功能时，补丁声明 `group` 即出现在对应分组下。
 备份列表里的「预演回滚」会先列出各文件的还原、删除、跳过或校验错误。升级后补丁失效时，
 总览会显示原因，支持的网页补丁可先预演再重新应用。
@@ -153,6 +158,10 @@ POST /v/api/v2/user/loginByPassword
 > 若需手动填写，支持 `localStorage["Trim-MC-token"]` 的值、
 > 或 `Authorization` 头，或整行 `Cookie`（程序自动识别形态）。
 
+### 1b. `library-cover-sync` — 媒体库封面同步到飞牛影视
+
+以 Emby 媒体库封面（如 MoviePilot `MediaCoverGenerator` 生成的封面）为权威来源，按同名媒体库同步为飞牛影视自定义封面。支持预演匹配计划、超过 5 MB 自动转码压缩、写入后读回校验、按间隔自动轮询以及一键「还原默认封面」。
+
 ### 2. `poster-search-all-langs` — 海报三源切换（飞牛 / TMDB / Fanart）
 
 在影视原「封面搜索」弹窗内注入与 Semi-UI 一致的分段胶囊选择器，
@@ -197,17 +206,18 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 **怎么做**：直读直写官方底层数据库（`music.db`）与封面库
 （`/vol*/@appmeta/trim.music/cover/artist/`），需要时在飞牛音乐网页里挂载脚本。
-三项功能各自有开关：
+四项功能各自有开关：
 
 | 功能 | 补丁 ID | 开关打开 | 开关关闭 |
 |------|---------|----------|----------|
-| 歌手封面 | `music-artist-cover` | 可在歌手详情页用相机按钮换图（可在展开区关掉按钮） | 移除网页按钮，已换好的封面保留 |
+| 歌手封面 | `music-artist-cover` | 在飞牛音乐页挂载完整歌手封面与分类管理弹窗及歌手详情页换图按钮（可在展开区关掉按钮） | 移除网页按钮，已换好的封面保留 |
 | 曲目信息同步 | `music-metadata-sync` | 飞牛音乐扫描完成后自动补齐新曲目的空缺年份（默认开启） | 不自动写入；检测差异、手动补齐仍可用 |
-| 自动刷新元数据 | `music-auto-refresh` | 默认关闭；开启后每 30 秒检测新的音频和同名歌词文件变更，稳定后自动刷新 | 停止监听；已刷新内容和歌词备份保留 |
+| 自动刷新元数据 | `music-auto-refresh` | 默认关闭；开启后按配置间隔（默认 300 秒，最低 30 秒）检测音频和同名歌词变更，稳定后自动刷新 | 停止监听；已刷新内容和歌词备份保留 |
 | 歌手列表净化 | `music-artist-align` | 执行净化（改数据库，开关前确认） | 按逐行记录还原原始歌手 |
 
 - 飞牛音乐网页入口文件只由内部补丁 `music-artist-enhancer` 写入：
   上面任一功能需要网页脚本时自动挂载，都不需要时自动移除，面板不单独显示它。
+  完整歌手封面与分类管理统一在**飞牛音乐网页内嵌弹窗**中操作（含 5 分类筛选、搜图换图与一键清理）；FnTools 面板保留「导入本地封面」「重导本地封面」「仅保留专辑艺术家」快捷操作及「打开飞牛音乐」直达入口。
   原有接口 `/api/patch-custom/music-artist-enhancer/*` 保持不变。
 - **本地封面导入**：自动关联音频与歌手目录，扫描 `artist.jpg` 批量导入，可选写回本地媒体目录；
   导入是增量的，「重导本地封面」忽略时间戳全量重导（用外部软件改过歌手图后使用）。
@@ -218,7 +228,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
   用户歌词选择和时间偏移；不修改在线或手动关联的歌词。新增、移除、歧义文件或解码失败会保留原值并提示。
   在差异清单中勾选需要刷新的曲目，点击「刷新选中曲目」；默认不选中，避免无意刷新全库。
   本地歌词更新前保存逐行备份到数据目录的 `backups/music-lyrics/`；回滚核对记录身份和当前值，避免覆盖后续修改。
-  目前存储契约以飞牛音乐 1.0.10 实测为依据，遇到不同表结构会拒绝歌词写入并提示；基本标签仍使用官方接口。
+  已适配飞牛音乐 1.0.10～1.1.19 数据库结构（含 `lyric.path` 外置歌词列校验），遇到未知表结构会拒绝歌词写入并提示；基本标签仍使用官方接口。
 - **本地歌词待导入**：按批查找没有歌词记录且有唯一同名 LRC 的普通曲目，显示候选和异常路径。此操作只读。
 - **自动刷新**首次开启只建立签名基线，不覆盖已有差异；之后比较设备、inode、大小、mtime 和 ctime，外部编辑保留修改时间也可识别。连续两轮稳定至少 5 秒才刷新，每轮最多 10 首；完整成功后推进基线，失败等待 60 秒重试。基线保存在数据目录 `music-auto-refresh.json`，重启可继续检测；重新开启建立新基线。
   后台只复用音乐库中有效的活跃管理员会话，不创建或保存新的令牌，无需保持浏览器打开；会话失效后显示等待登录。所有刷新记录在应用及审计日志，含结果和歌词备份路径，不含令牌和歌词正文。
@@ -245,56 +255,21 @@ fntools music-diagnose --json     # 输出 JSON，便于复制上报
 
 ---
 
-### 8. `docker-icon-manager` — Docker 容器图标
+### 8–10. 统一图标工作台：`docker-icon-manager` / `compose-icons` / `fnos-app-icons`
 
-给飞牛 Docker 界面里的容器换自定义图标：打开面板「图标」分组 → 选择容器 →
-从图标库挑选 / 上传 PNG / 粘贴直链，**选中即替换**，刷新飞牛 Docker 页面即可看到。
+四标签统一工作台（`镜像`｜`容器`｜`Compose`｜`系统应用`），共用同一套内置图标库、本地自备目录与「已用图标」跨目标零下载复用：
 
-| 能力 | 说明 |
+| 补丁 | 说明与实现机制 |
 |---|---|
-| 图标写入位置 | `/usr/trim/var/dockermgr/resources/images/<镜像slug>.png` |
-| 生效方式 | 飞牛 Docker 界面按 `<镜像slug>` 请求 `/docker/images/*.png`，nginx 把该路径 alias 到上述目录；**不改 Docker 配置、不重启任何服务、不碰 www 资源** |
-| 图标来源 | 内置图标库 6126 个（HD-Icons 1754 为主，Dashboard 4372 备选，含 103 个中文别名）、本地上传 PNG、https 直链 |
-| 一键自动匹配 | 按容器名 / 镜像名匹配图标库，可在确认前预览匹配结果 |
-| 图标库本地化 | 「下载图标库到本地」一次抓取整套图标到 NAS，之后浏览与替换全部命中本地缓存（毫秒级）；已缓存的跳过，中断可续；缓存目录可在设置里改 |
-| 安全 | 直链仅 https，DNS 全部解析结果须为公网地址，实际连接固定为已校验 IP；重定向逐跳复检、5 MB 上限、PNG 魔数校验 |
-| 可回滚 | 写入前自动留恢复点（原文件内容或「原本不存在」）；还原时若文件被外部改过则跳过 |
-| 缓存 | 该目录响应头 `expires 1h`，换完图标必要时强刷 |
+| **`docker-icon-manager`**（镜像与容器图标） | 独占镜像直写 `/usr/trim/var/dockermgr/resources/images/<镜像slug>.png`（不改 Docker 配置、不重启容器）；同镜像多容器支持单容器独立图标；支持自建容器全自动识别（`LABEL` → 本机端口网页图标 → 只读 Docker archive 静态目录，后端自动将 SVG/WebP/JPEG 转为 256×256 PNG） |
+| **`compose-icons`**（Compose 项目图标） | 采用单文件只读挂载（`mount --bind`）+ 同源静态资产，**零写入 `/usr/trim/www`**；未单独设图的项目自动通过 `com.docker.compose.project`（及停止态 `docker-compose.yml` 的 `image:`）继承镜像图标，支持按需覆盖与一键恢复继承 |
+| **`fnos-app-icons`**（系统应用图标） | 替换飞牛桌面 / 应用中心 23 个系统应用图标，同样采用单文件只读 `mount --bind` 方案，零写入 `/usr/trim/www`，服务重启自动恢复挂载，停用或卸载即解除挂载（系统大版本在线升级前建议先关闭） |
 
-几个容易踩的点，实现时都已处理：
+- **图标库规模与更新**：内置 **14,072 个在线图标**（HD-Icons + Selfh.st 8,027 + Dashboard Icons 4,960，含 431 条中文别名），支持每 7 天后台自动在线更新索引，同时支持「本地」自备 PNG 目录（`icon_local_dir`）、本地上传 PNG 与 https 直链。
+- **性能与安全**：内置图标缩略图经 `/api/docker-icon` 本机代理并长期缓存，直链下载强制 IPv4 + 公网 DNS 校验 + 固定 IP 连接 + 逐跳重定向复检 + 5 MB 上限 + PNG 有效块校验；支持「下载图标库到本地」全量本地化。
+- **可回滚与用户数据**：每次写入前自动保留首次原图恢复点；关闭「镜像与容器图标」不删除已替换图标，可在工作台逐项还原或通过备份页回滚。
 
-- **文件名是镜像 slug，不是容器名**：`plexinc/pms-docker:latest` → `plexinc_pms-docker.png`
-  （去掉 tag / digest，`/` 换成 `_`）。历史上按容器名 + 镜像名同时扩散写入会导致图标互相覆盖，
-  因此这里只写飞牛真正会请求的那一个文件。
-- **共享镜像**：`Sing-box` 与 `Singbox` 用同一个镜像时图标文件也是同一个，
-  面板会在容器上明确提示「与 X 共用同一镜像，换图标会一起生效」。
-- **缩略图走本机代理**（`/api/docker-icon`）：图标库里只有名称索引（85 KB），
-  图片本体按需下载并长期缓存到数据目录，所以浏览器不需要能直连 GitHub，安装包也不膨胀。
-- **强制 IPv4 下载**（`clients/http_ipv4.py`）：部分 NAS 只有 IPv4 出口，而 DNS 会把 IPv6 记录排在
-  前面，Python 的 urllib 会逐个等待 IPv6 超时——实测同一张图标 curl 0.37 秒、urllib 默认 45.4 秒。
-  这里只取 AF_INET 的解析结果，把「很多小请求」的场景拉回正常速度。
-- **图标是用户数据**：关闭本功能不会删除已换好的图标（与「歌手封面」一致）；
-  要还原请在管理弹窗里逐个操作，或走备份页的整体回滚。
-
----
-
-### 9. `fnos-app-icons` — 系统应用图标
-
-替换飞牛桌面 / 应用中心里各应用的图标（Docker、影视、相册、文件管理、下载中心… 共 23 个）。
-
-| 能力 | 说明 |
-|---|---|
-| 图标写入位置 | `/usr/trim/www/static/app/icons/<应用>/icon.png` |
-| 选图方式 | 与容器图标共用同一套图标库与本地缓存；也支持上传 PNG |
-| 可回滚 | 每个应用写入前单独留恢复点，可单个还原 |
-| 覆盖检测 | 系统大版本升级若重建了 live 资源，面板会提示「已被系统覆盖，请重新应用」 |
-
-- 这些文件是**系统安装时展开的 live 资源**（实测 mtime 等于系统安装时间，而
-  `/usr/trim/share/.restore/www.zip` 更早），平时不会从归档重建，所以改 live 文件即可持久生效。
-- 面板用文件哈希判断「我们写的图标是否还在」，被官方覆盖时明确提示，而不是静默失效。
-- 应用中文名内置在补丁里；未收录的应用 id 原样显示，不影响功能。
-
-### 10. `danmaku` — 影视网页端弹幕（御坂弹幕服务）
+### 11. `danmaku` — 影视网页端弹幕（御坂弹幕服务）
 
 **解决什么**：飞牛影视没有弹幕。本补丁让网页播放页显示弹幕，弹幕来自你自己部署的
 [misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server)（御坂，弹弹play 兼容 API）。
@@ -413,13 +388,14 @@ fnpack build
 ## 开发与部署
 
 ```bash
-# 一键：同步源码 → 在 NAS 上跑全部测试 → 打包 → 校验 → 下载到本地 → 验证安装状态
+# 仅构建并下载 .fpk（同步源码 → NAS 跑全量测试 → 打包校验 → 下载到本地 → 检查安装状态）
 bash tools/deploy.sh --verify
+
+# 全自动发布：完成测试、打包与下载后，直接通过 NAS 官方 appcenter-cli install-local 原地升级并验证健康
+bash tools/deploy.sh --install
 ```
 
-脚本会自动完成除「应用中心点击安装」以外的所有环节 ——
-飞牛的安装接口需要登录态，这一步无法脚本化。
-安装后可用 `fntools doctor` 做环境自检。
+`--install` 会直接从刚通过干净校验的 `fntools.fpk` 解出纯净目录交给 NAS 上的 `appcenter-cli install-local -a yes` 原地安装/升级（不含 `tests`/`tools`/缓存），并自动轮询 `/api/health` 核验运行版本与 `manifest` 一致。也可随时在飞牛应用中心「手动安装」本地生成的 `fntools.fpk`。安装后可用 `fntools doctor` 做环境自检。
 
 ### 发版流程（版本说明会自动同步）
 
@@ -471,47 +447,28 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-2026-10-02 验证：**35 个 Python 套件、734 项测试/断言，以及 29 项 shell 生命周期检查全部通过**，合计 763 项。Python 套件由独立进程、临时数据目录运行。NAS Python 3.11.2 同组 35 套运行成功，722 项通过、12 项 Node.js 用例因环境缺少 Node.js 跳过（开发机已通过）。0.5.3 已在 NAS 安装，并使用独立浏览器完成关键页面与交互验收；范围、额外发现及回滚快照见 [实机验收记录](docs/live-acceptance-2026-10-02.md)，源码修复见 [本轮修复记录](docs/repair-2026-10-02.md)。
+当前（v0.9.7）全量自动化测试覆盖：**57 个 Python 测试套件（1,144+ 项测试/断言，含 11 项架构防回归守卫）、30 项 Shell 生命周期检查，以及 2 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
 
 ```bash
-# 从 fntools/ 目录运行全部 Python 套件，输出逐套日志及 summary.json
+# 从 fntools/ 目录一键并行运行全部 57 套 Python 测试
 python3 tools/test_local.py
 
-# 内核与框架
-python3 tests/test_core.py                    # 96 项：内核（备份/回滚/漂移/去重）
-python3 tests/test_patch_transaction.py       # 19 项：补丁事务
-bash    tests/test_lifecycle.sh               # 29 项：应用启停与重启（cmd/main）
+# Shell 生命周期测试与 Node 前端校验
+bash tests/test_lifecycle.sh
+node tests/danmaku_overlay_check.cjs
+node tests/docker_web_patch_check.cjs
 
-# 本轮审计回归
-python3 tests/test_audit_recovery.py          # 13 项：崩溃意图、失败恢复、并发、顺序、凭据
-python3 tests/test_poster_safety.py           #  9 项：身份、歧义匹配、停用等待与取消
-python3 tests/test_icon_recovery.py           # 17 项：首次原图、历史链、漂移、并发
-python3 tests/test_secure_download.py         # 20 项：固定连接 IP、重定向、代理、TLS
-python3 tests/test_compose_origin.py          #  3 项：脚本来源地址、会话与 CORS
-
-# 补丁 1：Emby 海报同步
-python3 tests/test_poster_sync.py             # 154 项：完整链路（mock Emby + mock 影视）
-python3 tests/test_sync_retry.py              #  10 项：失败重试与轮询兜底
-python3 tests/test_media_contract.py          #  12 项：影视接口契约（含 photo_type 单复数）
-python3 tests/test_emby_probe_timeout.py      #   6 项：Emby 探测超时（不得拖慢启动）
-
-# 补丁 2：海报三源切换
-python3 tests/test_tmdb_poster.py             #  15 项：TMDB 图片源（部分需要 Node.js）
-python3 tests/test_fanart_poster.py           #  19 项：Fanart 图片源
-python3 tests/test_native_poster_route.py     #  11 项：飞牛原生路线
-python3 tests/test_fn_cloud.py                #  22 项：原生云端客户端与兼容性自检
-python3 tests/test_poster_search.py           #  15 项：历史注入清理与平滑升级
-python3 tests/test_poster_cors.py             #  11 项：跨源限制与凭据脱敏
-
-# 影视其余补丁、音乐功能与面板
-python3 tests/test_hide_no_avatar_actors.py   #  11 项：无头像演员过滤
-python3 tests/test_music_artist_enhancer.py   #  32 项：音乐共享能力、还原身份与依赖冲突
-python3 tests/test_music_metadata_drift.py    #  24 项：元数据差异、刷新与年份补齐
-python3 tests/test_music_features.py          #  11 项：音乐开关、网页依赖失败、迁移与全部还原
-python3 tests/test_ui_and_silent_auth.py      #   5 项：面板结构、功能分组与静默认证
-python3 tests/test_ui_boot_and_cache.py       #  33 项：前端契约 + 启动兜底 + 缓存 + 自愈 + UI 契约
-python3 tests/test_wizard_and_restart.py      #  13 项：向导文案一致性 + 升级自动重启
+# 架构防回归守卫（分层依赖、零循环、唯一权威实现、行数棘轮、资源版本占位、deploy.sh 覆盖）
+python3 tests/test_architecture_guards.py
 ```
+
+测试套件按职责分组：
+- **内核、事务与生命周期**：`test_core.py`、`test_patch_transaction.py`、`test_recovery_safety.py`、`test_backup_preview.py`、`test_bind_mount.py`、`test_lifecycle_isolation.py`、`test_lifecycle.sh`
+- **安全与 HTTP 服务**：`test_server_security.py`、`test_server_auth_http.py`、`test_server_hardening.py`、`test_secure_download.py`、`test_audit_server_core.py`、`test_audit_server_http.py`
+- **影视、海报与弹幕**：`test_poster_sync.py`、`test_sync_retry.py`、`test_poster_safety.py`、`test_poster_exceptions.py`、`test_library_cover_sync.py`、`test_media_contract.py`、`test_emby_probe_timeout.py`、`test_tmdb_poster.py`、`test_fanart_poster.py`、`test_native_poster_route.py`、`test_fn_cloud.py`、`test_poster_search.py`、`test_poster_cors.py`、`test_hide_no_avatar_actors.py`、`test_danmaku.py`
+- **飞牛音乐**：`test_music_artist_enhancer.py`、`test_music_metadata_drift.py`、`test_music_lyrics_refresh.py`、`test_music_lyrics_integration.py`、`test_music_auto_refresh.py`、`test_music_auto_refresh_auth.py`、`test_music_features.py`、`test_audit_music_*.py`
+- **图标工作台与容器探测**：`test_docker_icons.py`、`test_container_icon_probe.py`、`test_app_icons.py`、`test_compose_icons.py`、`test_icon_recovery.py`、`test_compose_origin.py`、`test_audit_icons_hardening.py`
+- **前端面板、向导与架构守卫**：`test_ui_and_silent_auth.py`、`test_ui_boot_and_cache.py`、`test_wizard_and_restart.py`、`test_p0_p1_*.py`、`test_audit_v095_fixes.py`、`test_audit_v096_fixes.py`、`test_architecture_guards.py`
 
 **`test_core.py`（内核）**
 - 修改 / 新增 / 删除文件后回滚

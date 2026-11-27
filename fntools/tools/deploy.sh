@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # FnTools 一键构建 + 部署辅助脚本
 #
-# 做掉所有能自动化的环节：打包 → 校验 → 上传到 NAS → 给出安装/验证指引。
-# 唯一无法自动化的是「应用中心点击安装」——飞牛的安装 API 需要登录态。
+# 自动化流程：同步向导日志 → 上传源码 → NAS 全量测试 → 打包并校验干净 → 下载 .fpk
+# 可选 `--install` 自动通过 NAS 官方 `appcenter-cli install-local` 原地安装/升级并核验健康。
 #
 # 用法：
-#   bash tools/deploy.sh              # 打包并上传
-#   bash tools/deploy.sh --verify     # 额外验证 NAS 上的安装状态
+#   bash tools/deploy.sh              # 打包并下载到本地
+#   bash tools/deploy.sh --verify     # 额外验证 NAS 上的安装版本与运行状态
+#   bash tools/deploy.sh --install    # 打包后自动在 NAS 上通过 appcenter-cli 原地安装/升级并验证
 #
 # 环境变量：
 #   FNTOOLS_SSH_HOST   SSH 别名（默认 fnos）
@@ -17,13 +18,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST="${FNTOOLS_SSH_HOST:-fnos}"
 REMOTE_DIR="${FNTOOLS_REMOTE_DIR:-}"
+STAGE_DIR=""
 LOCAL_FPK="${ROOT}/../fntools.fpk"
 VERIFY=0
+INSTALL=0
 
 for arg in "$@"; do
     case "$arg" in
         --verify) VERIFY=1 ;;
-        *) echo "未知参数：$arg"; exit 2 ;;
+        --install) INSTALL=1; VERIFY=1 ;;
+        *) echo "未知参数：$arg（支持 --verify / --install）"; exit 2 ;;
     esac
 done
 
@@ -44,8 +48,11 @@ else
     fi
 fi
 
-# 构建目录只在本次部署内有效：无论成功失败都清理，避免在 NAS 的 /tmp 堆积。
-cleanup_remote() { ssh "${HOST}" "rm -rf -- '${REMOTE_DIR}'" >/dev/null 2>&1 || true; }
+# 构建与安装临时目录只在本次部署内有效：无论成功失败都清理，避免在 NAS 的 /tmp 堆积。
+cleanup_remote() {
+    [ -n "${REMOTE_DIR}" ] && ssh "${HOST}" "rm -rf -- '${REMOTE_DIR}'" >/dev/null 2>&1 || true
+    [ -n "${STAGE_DIR}" ] && ssh "${HOST}" "rm -rf -- '${STAGE_DIR}'" >/dev/null 2>&1 || true
+}
 trap cleanup_remote EXIT
 
 GRN=$'\033[32m'; RED=$'\033[31m'; CYN=$'\033[36m'; BLD=$'\033[1m'; YLW=$'\033[33m'; RST=$'\033[0m'
@@ -208,33 +215,75 @@ scp -q "${HOST}:${REMOTE_DIR}/fntools.fpk" "${LOCAL_FPK}"
 SIZE=$(wc -c < "${LOCAL_FPK}" | tr -d ' ')
 ok "$(basename "${LOCAL_FPK}")  ${SIZE} 字节"
 
-# ---- 6. 可选的安装状态验证 --------------------------------------------------
+# ---- 6. 可选的自动安装/升级（appcenter-cli install-local）-------------------
+if [ "${INSTALL}" -eq 1 ]; then
+    step "通过 appcenter-cli 在 NAS 上自动安装/升级"
+    if ! ssh "${HOST}" "command -v appcenter-cli >/dev/null 2>&1"; then
+        bad "NAS 未找到 appcenter-cli，无法自动安装（请改用应用中心手动安装 ${LOCAL_FPK}）"
+        exit 1
+    fi
+    # 直接从刚通过干净校验的 fntools.fpk 解出纯净应用目录，确保与安装包逐字节一致
+    STAGE_DIR="$(ssh "${HOST}" 'mktemp -d /tmp/fntools-install-XXXXXXXX')"
+    ssh "${HOST}" "tar xzf '${REMOTE_DIR}/fntools.fpk' -C '${STAGE_DIR}' && mkdir -p '${STAGE_DIR}/app' && tar xzf '${STAGE_DIR}/app.tgz' -C '${STAGE_DIR}/app' && rm -f '${STAGE_DIR}/app.tgz'"
+    ssh "${HOST}" "cd '${STAGE_DIR}' && appcenter-cli install-local -d '${STAGE_DIR}' -a yes"
+    ok "appcenter-cli install-local 执行完成"
+fi
+
+# ---- 7. 可选的安装状态验证 --------------------------------------------------
 if [ "${VERIFY}" -eq 1 ]; then
     step "验证 NAS 上的安装状态"
-    INSTALLED_VER=$(ssh "$HOST" "grep -E '^version' /var/apps/fntools/manifest 2>/dev/null | sed 's/.*=[[:space:]]*//'" || echo "")
+    if [ "${INSTALL}" -eq 1 ]; then
+        # 等待新进程拉起并上报目标版本
+        for _ in $(seq 1 20); do
+            HEALTH_JSON="$(ssh "${HOST}" "curl -sf -m 3 http://127.0.0.1:18080/api/health 2>/dev/null" || true)"
+            if printf '%s' "${HEALTH_JSON}" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${VERSION}\""; then
+                break
+            fi
+            sleep 1
+        done
+    else
+        HEALTH_JSON="$(ssh "${HOST}" "curl -sf -m 5 http://127.0.0.1:18080/api/health 2>/dev/null" || true)"
+    fi
+    INSTALLED_VER="$(ssh "${HOST}" "grep -E '^version' /var/apps/fntools/manifest 2>/dev/null | sed 's/.*=[[:space:]]*//'" || echo "")"
     if [ -z "${INSTALLED_VER}" ]; then
         warn "应用未安装"
     elif [ "${INSTALLED_VER}" = "${VERSION}" ]; then
         ok "已安装版本 ${INSTALLED_VER}（与本包一致）"
     else
         warn "已安装 ${INSTALLED_VER}，本包是 ${VERSION} —— 需要安装升级"
+        [ "${INSTALL}" -eq 1 ] && exit 1
     fi
-    if curl -sf -m 5 "http://$(ssh "$HOST" 'hostname -I | awk "{print \$1}"'):18080/api/health" >/dev/null 2>&1; then
-        ok "服务在运行"
+    if [ -n "${HEALTH_JSON}" ]; then
+        RUNNING_VER="$(printf '%s' "${HEALTH_JSON}" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+        if [ "${RUNNING_VER}" = "${VERSION}" ]; then
+            ok "服务运行正常（运行版本 ${RUNNING_VER}）"
+        else
+            warn "服务已响应但运行版本为 ${RUNNING_VER:-未知}（期望 ${VERSION}）"
+            [ "${INSTALL}" -eq 1 ] && exit 1
+        fi
     else
-        warn "服务未响应"
+        warn "服务未响应 /api/health"
+        [ "${INSTALL}" -eq 1 ] && exit 1
     fi
 fi
 
-# ---- 7. 指引 ---------------------------------------------------------------
+# ---- 8. 指引 ---------------------------------------------------------------
 step "下一步"
-cat <<EOF
-  1. 打开飞牛【应用中心】→ 左下角「手动安装」
-  2. 选择文件：${LOCAL_FPK}
-  3. 安装/升级完成后运行自检：
-        ssh ${HOST} 'fntools doctor'
-
-  提示：飞牛的安装接口需要登录态，这一步无法脚本化。
-        其余环节（打包/校验/上传/测试）本脚本已全部代劳。
+if [ "${INSTALL}" -eq 1 ]; then
+    cat <<EOF
+  已完成 v${VERSION} 自动安装与健康校验，如需进一步核查补丁状态可执行：
+        ssh ${HOST} 'python3 /usr/local/apps/@appcenter/fntools/server/bin/fntools doctor'
 EOF
+else
+    cat <<EOF
+  方式 A（推荐，自动升级安装）：
+        bash tools/deploy.sh --install
+
+  方式 B（飞牛网页手动安装）：
+    1. 打开飞牛【应用中心】→ 左下角「手动安装」
+    2. 选择文件：${LOCAL_FPK}
+    3. 安装/升级完成后运行自检：
+          ssh ${HOST} 'python3 /usr/local/apps/@appcenter/fntools/server/bin/fntools doctor'
+EOF
+fi
 echo

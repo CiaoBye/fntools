@@ -715,6 +715,14 @@ class DeployPackageCheckTests(unittest.TestCase):
         for needle in ("tests", "tools", r"\.pytest_cache", "admin_token", r"\.pyc$", "app.tgz"):
             self.assertIn(needle, text)
 
+    def test_deploy_supports_install_flag_and_valid_bash_syntax(self):
+        deploy_path = ROOT / "tools" / "deploy.sh"
+        text = deploy_path.read_text(encoding="utf-8")
+        self.assertIn("--install", text)
+        self.assertIn("appcenter-cli install-local", text)
+        res = subprocess.run(["bash", "-n", str(deploy_path)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
