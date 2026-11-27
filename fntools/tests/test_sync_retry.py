@@ -50,10 +50,6 @@ class PollRetryTests(unittest.TestCase):
         # 两边媒体库目录都能读到但对应不上 → 按全部条目匹配（读取失败则会中止本轮）。
         self.emby.virtual_folders.return_value = []
         self.worker._media.return_value.mdb_libraries.return_value = []
-        for name, value in (("_retry_at", 0.0), ("_retry_count", 0)):
-            active = patch.object(sync.EmbyPosterSync, name, value)
-            active.start()
-            self.addCleanup(active.stop)
 
     def test_more_than_fifty_changes_are_all_synced(self):
         result = self.worker.poll_once()
@@ -261,22 +257,21 @@ class PollRetryTests(unittest.TestCase):
     def test_failure_schedules_quick_retries_then_falls_back(self):
         self.items = self.items[:1]
         self.worker.sync_item.return_value = {"synced": [], "errors": ["Primary: 人物不存在"]}
-        cls = sync.EmbyPosterSync
         with patch.object(sync.time, "monotonic", return_value=1000.0):
             for delay in sync.QUICK_RETRY_DELAYS:
                 self.worker.poll_once()
-                self.assertEqual(cls._retry_at, 1000.0 + delay)
+                self.assertEqual(self.worker._retry_at, 1000.0 + delay)
             self.worker.poll_once()
-            self.assertEqual(cls._retry_at, 0.0)
+            self.assertEqual(self.worker._retry_at, 0.0)
             self.worker.sync_item.return_value = {"synced": ["Primary"]}
             self.worker.poll_once()
-        self.assertEqual((cls._retry_at, cls._retry_count), (0.0, 0))
+        self.assertEqual((self.worker._retry_at, self.worker._retry_count), (0.0, 0))
 
     def test_dry_run_does_not_schedule_retry(self):
         self.items = self.items[:1]
         self.worker.sync_item.return_value = {"synced": [], "errors": ["boom"]}
         self.worker.poll_once(dry_run=True)
-        self.assertEqual(sync.EmbyPosterSync._retry_at, 0.0)
+        self.assertEqual(self.worker._retry_at, 0.0)
 
     def test_single_emby_item_falls_back_to_list_when_detail_returns_404(self):
         client = EmbyClient("http://localhost:8096", "token")
@@ -338,9 +333,7 @@ class SeasonPosterTests(unittest.TestCase):
                                     side_effect=lambda _: copy.deepcopy(self.state)),
                        patch.object(sync._store, "set_patch_state",
                                     side_effect=lambda _, **values: self.state.update(values)),
-                       patch.object(sync, "_log"),
-                       patch.object(sync.EmbyPosterSync, "_retry_at", 0.0),
-                       patch.object(sync.EmbyPosterSync, "_retry_count", 0)):
+                       patch.object(sync, "_log")):
             active.start()
             self.addCleanup(active.stop)
 

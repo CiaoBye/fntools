@@ -64,10 +64,11 @@ class LibraryCoverSync(Patch):
         docs="停用只停止同步，已设置的封面保留；「还原默认封面」可恢复飞牛自动拼图。",
     )
 
-    _thread: threading.Thread | None = None
-    _stop_flag: threading.Event | None = None
-    _worker_lock = threading.RLock()
-    _sync_lock = threading.RLock()
+    def __init__(self):
+        self._thread: threading.Thread | None = None
+        self._stop_flag: threading.Event | None = None
+        self._worker_lock = threading.RLock()
+        self._sync_lock = threading.RLock()
 
     # ---- 内部工具 -----------------------------------------------------------
     def _cfg(self, ctx: PatchContext | None = None) -> dict:
@@ -269,8 +270,7 @@ class LibraryCoverSync(Patch):
         return ApplyResult(ok=True, message="媒体库封面同步已启用", actions=actions, warnings=warnings)
 
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
-        cls = LibraryCoverSync
-        if not (cls._thread and cls._thread.is_alive()):
+        if not (self._thread and self._thread.is_alive()):
             return False, "同步线程未启动"
         return True, ""
 
@@ -291,30 +291,28 @@ class LibraryCoverSync(Patch):
 
     # ---- 工作线程 -----------------------------------------------------------
     def _start_worker(self) -> None:
-        cls = LibraryCoverSync
-        with cls._worker_lock:
-            if cls._thread and cls._thread.is_alive():
-                if cls._stop_flag and cls._stop_flag.is_set():
+        with self._worker_lock:
+            if self._thread and self._thread.is_alive():
+                if self._stop_flag and self._stop_flag.is_set():
                     raise RuntimeError("上次同步线程尚未退出，请稍后重试启用")
                 return
-            cls._stop_flag = threading.Event()
-            cls._thread = threading.Thread(target=self._loop, args=(cls._stop_flag,),
-                                           daemon=True, name="fntools-library-cover")
-            cls._thread.start()
+            self._stop_flag = threading.Event()
+            self._thread = threading.Thread(target=self._loop, args=(self._stop_flag,),
+                                            daemon=True, name="fntools-library-cover")
+            self._thread.start()
 
     def _stop_worker(self) -> bool:
-        cls = LibraryCoverSync
-        with cls._worker_lock:
-            if cls._stop_flag:
-                cls._stop_flag.set()
-            thread = cls._thread
+        with self._worker_lock:
+            if self._stop_flag:
+                self._stop_flag.set()
+            thread = self._thread
         if thread and thread is not threading.current_thread():
             thread.join(timeout=10)
-        with cls._worker_lock:
+        with self._worker_lock:
             if thread and thread.is_alive():
                 return False
-            if cls._thread is thread:
-                cls._thread = None
+            if self._thread is thread:
+                self._thread = None
         return True
 
     def _loop(self, stop: threading.Event) -> None:

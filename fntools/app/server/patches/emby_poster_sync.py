@@ -27,6 +27,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.parse
 from collections import Counter
 from typing import Any
 
@@ -128,7 +129,6 @@ def _describe_failures(failures: list, limit: int = 3) -> str:
 
 
 class EmbyPosterSync(Patch):
-    _webhook_lock = threading.RLock()
     IMAGE_FIELD = IMAGE_FIELD
     IMAGE_FIELD_PLURAL = IMAGE_FIELD_PLURAL
     DETAIL_ALLOW = DETAIL_ALLOW
@@ -173,6 +173,16 @@ class EmbyPosterSync(Patch):
 
     # ---- 内部工具与领域委托 --------------------------------------------------
     def __init__(self):
+        self._webhook_lock = threading.RLock()
+        self._worker_lock = threading.RLock()
+        self._thread: threading.Thread | None = None
+        self._stop_flag: threading.Event | None = None
+        self._startup_timer: threading.Timer | None = None
+        self._retry_at: float = 0.0
+        self._retry_count: int = 0
+        self._webhook_queue: dict[str, dict] = {}
+        self._webhook_queue_lock = threading.Lock()
+        self._webhook_thread: threading.Thread | None = None
         self._exception_scan_lock = threading.Lock()
         self._exception_cache = None
 
@@ -249,7 +259,7 @@ class EmbyPosterSync(Patch):
             if failures:
                 details["sync_errors"] = failures
                 summary = _describe_failures(failures)
-                retry_at = EmbyPosterSync._retry_at
+                retry_at = self._retry_at
                 if retry_at and int(cfg.get("poll_interval") or 0) > 0:
                     minutes = max(1, round((retry_at - time.monotonic()) / 60))
                     messages.append(f"最近同步有 {len(failures)} 个条目失败（{summary}），约 {minutes} 分钟后自动重试")
@@ -317,18 +327,20 @@ class EmbyPosterSync(Patch):
                 _store.CONFIG.set("webhook_token", token)
 
             try:
-                host = cfg.get("media_host") or "127.0.0.1"
-                hook_url = f"http://{host}:18080/hook/emby/{token}"
+                parsed_media = urllib.parse.urlsplit(_store.effective_media_base(cfg))
+                host = parsed_media.hostname or "127.0.0.1"
+                host_netloc = f"[{host}]" if ":" in host else host
+                hook_url = f"http://{host_netloc}:18080/hook/emby/{token}"
                 emby_client = self._emby(cfg)
                 hook_ok, hook_msg = emby_client.ensure_webhook(hook_url)
                 webhook_state = {"ok": bool(hook_ok), "message": hook_msg, "host": host}
                 if hook_ok:
                     actions.append(f"Emby Webhook：{hook_msg}")
-                    if (is_loopback_base(f"http://{host}")
+                    if (is_loopback_base(f"http://{host_netloc}")
                             and not is_loopback_base(cfg.get("emby_url") or "")):
                         webhook_state["warning"] = (
                             f"Webhook 回调地址使用 {host}，而 Emby 不在本机，Emby 可能无法访问该地址；"
-                            "请在设置中把「NAS 地址」改为 Emby 可访问的局域网 IP，否则只能依靠定时轮询")
+                            "请在设置中把「飞牛影视地址」改为 Emby 可访问的局域网 IP，否则只能依靠定时轮询")
                         warnings.append(webhook_state["warning"])
                 _store.set_patch_state(self.meta.id, webhook=webhook_state)
             except Exception:
@@ -377,8 +389,7 @@ class EmbyPosterSync(Patch):
         token = _store.CONFIG.get("webhook_token")
         if not token:
             return False, "webhook token 未生成"
-        cls = EmbyPosterSync
-        if not (cls._thread and cls._thread.is_alive()):
+        if not (self._thread and self._thread.is_alive()):
             return False, "同步线程未启动"
         return True, ""
 
@@ -387,13 +398,13 @@ class EmbyPosterSync(Patch):
             self._start_worker()
             timer = threading.Timer(5.0, self._initial_scan, args=(self._stop_flag,))
             timer.daemon = True
-            EmbyPosterSync._startup_timer = timer
+            self._startup_timer = timer
             timer.start()
 
     def on_stop(self, ctx: PatchContext) -> None:
         self._stop_worker()
         self._clear_webhook_queue()
-        thread = EmbyPosterSync._webhook_thread
+        thread = self._webhook_thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=5)
 
@@ -413,48 +424,38 @@ class EmbyPosterSync(Patch):
             _log.warn(f"启动复查失败：{exc}", tag=self.meta.id)
 
     # ---- 工作线程（轮询兜底） ------------------------------------------------
-    _thread: threading.Thread | None = None
-    _stop_flag: threading.Event | None = None
-    _startup_timer: threading.Timer | None = None
-    _worker_lock = threading.RLock()
-    _retry_at: float = 0.0
-    _retry_count: int = 0
-
     def _start_worker(self) -> None:
-        cls = EmbyPosterSync
-        with cls._worker_lock:
-            if cls._thread and cls._thread.is_alive():
-                if cls._stop_flag and cls._stop_flag.is_set():
+        with self._worker_lock:
+            if self._thread and self._thread.is_alive():
+                if self._stop_flag and self._stop_flag.is_set():
                     raise RuntimeError("上次同步线程尚未退出，请稍后重试启用")
                 return
-            cls._stop_flag = threading.Event()
-            cls._thread = threading.Thread(target=self._poll_loop,
-                                           args=(cls._stop_flag,), daemon=True,
-                                           name="fntools-poster-poll")
-            cls._thread.start()
+            self._stop_flag = threading.Event()
+            self._thread = threading.Thread(target=self._poll_loop,
+                                            args=(self._stop_flag,), daemon=True,
+                                            name="fntools-poster-poll")
+            self._thread.start()
         _log.info("海报同步轮询线程已启动", tag=self.meta.id)
 
     def _stop_worker(self) -> bool:
-        cls = EmbyPosterSync
-        with cls._worker_lock:
-            if cls._startup_timer:
-                cls._startup_timer.cancel()
-                cls._startup_timer = None
-            if cls._stop_flag:
-                cls._stop_flag.set()
-            thread = cls._thread
+        with self._worker_lock:
+            if self._startup_timer:
+                self._startup_timer.cancel()
+                self._startup_timer = None
+            if self._stop_flag:
+                self._stop_flag.set()
+            thread = self._thread
         if thread and thread is not threading.current_thread():
             thread.join(timeout=10)
-        with cls._worker_lock:
+        with self._worker_lock:
             if thread and thread.is_alive():
                 return False
-            if cls._thread is thread:
-                cls._thread = None
+            if self._thread is thread:
+                self._thread = None
         _log.info("海报同步轮询线程已停止", tag=self.meta.id)
         return True
 
     def _poll_loop(self, stop: threading.Event) -> None:
-        cls = EmbyPosterSync
         next_regular = 0.0
         while not stop.is_set():
             cfg = _store.CONFIG.all()
@@ -463,14 +464,14 @@ class EmbyPosterSync(Patch):
                 stop.wait(30)
                 continue
             now = time.monotonic()
-            due = min(next_regular, cls._retry_at or next_regular)
+            due = min(next_regular, self._retry_at or next_regular)
             if now < due:
                 stop.wait(min(due - now, 30))
                 continue
             if now >= next_regular:
                 next_regular = now + interval
-            with cls._worker_lock:
-                cls._retry_at = 0.0
+            with self._worker_lock:
+                self._retry_at = 0.0
             try:
                 self.poll_once(stop=stop)
             except Exception as exc:
@@ -498,18 +499,17 @@ class EmbyPosterSync(Patch):
 
     def _schedule_retry(self, failed: int) -> None:
         """失败后按 QUICK_RETRY_DELAYS 提前安排重试；成功一次即重置。"""
-        cls = EmbyPosterSync
-        with cls._worker_lock:
+        with self._worker_lock:
             if not failed:
-                cls._retry_count, cls._retry_at = 0, 0.0
+                self._retry_count, self._retry_at = 0, 0.0
                 return
-            if cls._retry_count >= len(QUICK_RETRY_DELAYS):
-                cls._retry_at = 0.0
+            if self._retry_count >= len(QUICK_RETRY_DELAYS):
+                self._retry_at = 0.0
                 return
-            delay = QUICK_RETRY_DELAYS[cls._retry_count]
-            cls._retry_count += 1
-            cls._retry_at = time.monotonic() + delay
-            attempt = cls._retry_count
+            delay = QUICK_RETRY_DELAYS[self._retry_count]
+            self._retry_count += 1
+            self._retry_at = time.monotonic() + delay
+            attempt = self._retry_count
         _log.info(f"{failed} 个条目同步失败，{delay // 60} 分钟后自动重试"
                   f"（第 {attempt}/{len(QUICK_RETRY_DELAYS)} 次）", tag=self.meta.id)
 
@@ -955,10 +955,6 @@ class EmbyPosterSync(Patch):
                                    last_result={**last_result, "errors": errors})
 
     # ---- Webhook：入队后立即返回，由后台线程串行处理 -------------------------
-    _webhook_queue: dict[str, dict] = {}
-    _webhook_queue_lock = threading.Lock()
-    _webhook_thread: threading.Thread | None = None
-
     def handle_webhook(self, payload: dict) -> dict:
         try:
             if (not _store.patch_state(self.meta.id).get("enabled") or
@@ -978,27 +974,25 @@ class EmbyPosterSync(Patch):
             return {"ok": False, "message": f"处理异常：{exc}"}
 
     def _enqueue_webhook(self, item_id: str, payload: dict) -> bool:
-        cls = EmbyPosterSync
-        with cls._webhook_queue_lock:
-            if item_id not in cls._webhook_queue and len(cls._webhook_queue) >= WEBHOOK_QUEUE_LIMIT:
+        with self._webhook_queue_lock:
+            if item_id not in self._webhook_queue and len(self._webhook_queue) >= WEBHOOK_QUEUE_LIMIT:
                 return False
-            cls._webhook_queue[item_id] = payload
-            if cls._webhook_thread is None or not cls._webhook_thread.is_alive():
-                cls._webhook_thread = threading.Thread(
+            self._webhook_queue[item_id] = payload
+            if self._webhook_thread is None or not self._webhook_thread.is_alive():
+                self._webhook_thread = threading.Thread(
                     target=self._drain_webhooks, daemon=True, name="fntools-poster-webhook")
-                cls._webhook_thread.start()
+                self._webhook_thread.start()
         return True
 
     def _drain_webhooks(self) -> None:
-        cls = EmbyPosterSync
         while True:
-            with cls._webhook_queue_lock:
-                if not cls._webhook_queue:
-                    if cls._webhook_thread is threading.current_thread():
-                        cls._webhook_thread = None
+            with self._webhook_queue_lock:
+                if not self._webhook_queue:
+                    if self._webhook_thread is threading.current_thread():
+                        self._webhook_thread = None
                     return
-                item_id = next(iter(cls._webhook_queue))
-                payload = cls._webhook_queue.pop(item_id)
+                item_id = next(iter(self._webhook_queue))
+                payload = self._webhook_queue.pop(item_id)
             try:
                 result = self._process_webhook(payload)
             except Exception as exc:
@@ -1008,8 +1002,8 @@ class EmbyPosterSync(Patch):
                           tag=self.meta.id)
 
     def _clear_webhook_queue(self) -> None:
-        with EmbyPosterSync._webhook_queue_lock:
-            EmbyPosterSync._webhook_queue.clear()
+        with self._webhook_queue_lock:
+            self._webhook_queue.clear()
 
     def _process_webhook(self, payload: dict) -> dict:
         with self._webhook_lock:
@@ -1304,7 +1298,7 @@ class EmbyPosterSync(Patch):
                 return 200, self.selftest(tmdb=tmdb, write=True)
             finally:
                 self._webhook_lock.release()
-        if path in {"/save-test", "/upload-test"}:
+        if path == "/save-test":
             return 410, {"ok": False,
                          "error": "参数试探接口已停用，请用 /selftest 验证真实同步链路"}
         if path == "/probe":

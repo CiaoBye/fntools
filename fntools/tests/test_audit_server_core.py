@@ -84,16 +84,13 @@ class AddressCredentialTests(unittest.TestCase):
         self.assertEqual(written["media_token"], "")
         self.assertEqual(data["cleared"], ["media_token"])
 
-    def test_media_host_only_matters_when_media_base_is_empty(self):
+    def test_legacy_media_host_is_ignored_by_config_api(self):
+        self.assertNotIn("media_host", store.CONFIG_WHITELIST)
         _, written = self.post_config(
             {"media_host": "10.0.0.9"},
-            {"media_base": "http://127.0.0.1:5666", "media_host": "127.0.0.1",
-             "media_token": "media-secret"})
+            {"media_base": "http://127.0.0.1:5666", "media_token": "media-secret"})
+        self.assertNotIn("media_host", written)
         self.assertNotIn("media_token", written)
-        (_, data), written = self.post_config(
-            {"media_host": "10.0.0.9"},
-            {"media_base": "", "media_host": "127.0.0.1", "media_token": "media-secret"})
-        self.assertEqual(written["media_token"], "")
 
     def test_proxy_change_does_not_clear_https_api_tokens(self):
         _, written = self.post_config(
@@ -151,7 +148,7 @@ class ConfigValidationTests(unittest.TestCase):
             ("tmdb_proxy_url", "http://proxy.test:1080/path"),
             ("icon_cache_dir", "relative/dir"), ("icon_local_dir", "/vol1/../etc"),
             ("assets_dir", "/a/\x00b"), ("emby_token", "a\r\nX-Injected: 1"),
-            ("emby_token", 123), ("sync_mode", "download"), ("media_host", "http://x/"),
+            ("emby_token", 123), ("sync_mode", "download"),
         ]
         for key, value in bad:
             with self.assertRaises(store.ConfigValueError, msg=f"{key}={value!r}"):

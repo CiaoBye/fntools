@@ -43,7 +43,6 @@ const CONFIG_PATCH_DEPS = {
   emby_url: ['emby-poster-sync', 'library-cover-sync'],
   emby_token: ['emby-poster-sync', 'library-cover-sync'],
   media_base: ['emby-poster-sync', 'library-cover-sync'],
-  media_host: ['emby-poster-sync', 'library-cover-sync'],
   media_token: ['emby-poster-sync', 'library-cover-sync'],
   image_types: ['emby-poster-sync'],
   poll_interval: ['emby-poster-sync'],

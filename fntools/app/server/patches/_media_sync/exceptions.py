@@ -158,7 +158,7 @@ def list_exceptions(sync: Any, body: dict, *, cache_seconds: int = EXCEPTION_CAC
     try:
         cfg = _store.CONFIG.all()
         cache_key = tuple(cfg.get(key) for key in (
-            "emby_url", "emby_token", "media_base", "media_host", "media_token", "image_types"))
+            "emby_url", "emby_token", "media_base", "media_token", "image_types"))
         now = time.monotonic()
         cached = sync._exception_cache
         if body.get("refresh") is True or cached is None or cached[0] != cache_key or cached[1] <= now:

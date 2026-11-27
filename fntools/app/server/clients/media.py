@@ -498,13 +498,6 @@ class MediaClient:
         return self.request("/item/refresh", method="POST", body=body)
 
 
-def base_from_host(host: str, port: int = 5666) -> str:
-    """NAS 上应用以 root 运行时，优先走本机；否则用配置的主机地址。"""
-    if not host or host in ("127.0.0.1", "localhost"):
-        return f"http://127.0.0.1:{port}"
-    return f"http://{host}:{port}"
-
-
 # ---- 本机凭据自动发现 ------------------------------------------------------
 # 飞牛影视实际把会话存在哪张表、哪一列尚未实机确认，因此仍按表名/列名关键字匹配，
 # 但严格收窄调用面：只对回环地址启用、候选总数 ≤5、探测短超时、失败后冷却。

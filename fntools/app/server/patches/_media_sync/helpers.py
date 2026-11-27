@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from clients import image_format
 from clients.emby import EmbyClient, is_oversize_error, shrink_to_limit
-from clients.media import (MEDIA_UPLOAD_MAX_BYTES, MediaClient, base_from_host,
+from clients.media import (MEDIA_UPLOAD_MAX_BYTES, MediaClient,
                            discover_local_token)
 from core import store as _store
 
@@ -34,9 +34,7 @@ def build_emby_client(cfg: dict, *, timeout: int = 30) -> EmbyClient:
 def build_media_client(cfg: dict, *, discover: bool = False,
                        wait_discovery: bool = False,
                        persist_token: bool = True) -> MediaClient:
-    base = str(cfg.get("media_base") or "").strip()
-    if not base:
-        base = base_from_host(cfg.get("media_host", "") or "127.0.0.1")
+    base = str(cfg.get("media_base") or "").strip() or "http://127.0.0.1:5666"
     old_tok = str(cfg.get("media_token") or "").strip()
     client = MediaClient(base, old_tok)
     if discover and (not client.token or not client.check_token()[0]):

@@ -5,7 +5,7 @@
 - **主工作区保护**：`/Users/ayuan/Documents/Vibe/FnTools`（`main` @ `d0dbc76` 及其未提交 v0.9.6 开发稿）全程零触碰
 - **基线提交**：`edbf983`（v0.9.6 完整快照）
 - **基线 → 终态测试指标**：
-  - Python 测试套件：56/56（1,131 项）→ **57/57（1,142 项，新增 10 项架构防回归守卫 + 1 项前端资产哈希路由测试）**
+  - Python 测试套件：56/56（1,131 项）→ **57/57（1,144 项，新增 11 项架构防回归守卫 + 前端资产哈希路由与 `/upload-test` 下线测试）**
   - 生命周期测试（`test_lifecycle.sh`）：30/30 通过
   - Node 前端脚本校验：`danmaku_overlay_check.cjs`、`docker_web_patch_check.cjs` 全部通过，`node --check` 覆盖全部 9 个 UI JS 文件
   - 向导/清单一致性（`sync_wizard_changelog.py --check`）：通过（`v0.9.6`）
@@ -26,4 +26,5 @@
 | Batch 6 | `378d20c` | HTTP 服务模块化 & 生命周期归一 | 拆出 `server_auth.py`（313L）与 `server_routes.py`（517L），`server.py` 1670→822L，统一 3× 预览路由并加 `?v=__ASSET_V__` 注入；抽出 `cmd/_common.sh` 统一 5 个生命周期脚本 | 56/56 PASS + lifecycle 30/30 + `bash -n` |
 | Batch 7 | `6d86e4c` | 前端面板模块化与测试加载器 | 拆分 `app/ui/index.html`（6120→397L）+ `assets/` 11 个 CSS/JS 静态资产；统一 5 处弹窗焦点管理（`attachModalBehavior`）与表单收集（`collectConfigFields`）；删零引用旧卡片 CSS；新增 `tests/_ui_loader.py` 迁移 9 套 UI 测试 | 56/56 PASS (1,132 tests) + `node --check` + 2 `.cjs` |
 | Batch 8A | `bbd09e7` | 自动化架构防回归守卫 | 新增 `tests/test_architecture_guards.py`（10 项静态守卫）并接入 `tools/deploy.sh`；收尾清理残留 `BackupManager.__new__` 与 `_read_regular_nofollow` | 57/57 PASS (1,142 tests) |
-| Batch 8B | 终审归档提交 | 独立复审收口与终版归档 | 补齐全部 9 个 `cmd/*` 脚本共享 `_common.sh`、加固 AST 守卫（`AnnAssign`/`sys.modules[...]`/`import_module`/可执行 `run_test` 匹配）、完善 `music-drawer.js` Esc 清理并归档终版 4 份治理文档 | 57/57 PASS (1,142) + lifecycle 30/30 + 2 Node + changelog check |
+| Batch 8B | `f22ccac` | 独立复审收口与终版归档 | 补齐全部 9 个 `cmd/*` 脚本共享 `_common.sh`、加固 AST 守卫（`AnnAssign`/`sys.modules[...]`/`import_module`/可执行 `run_test` 匹配）、完善 `music-drawer.js` Esc 清理并归档终版 4 份治理文档 | 57/57 PASS (1,142) + lifecycle 30/30 + 2 Node + changelog check |
+| Batch 9 | PD-02~06 拍板落地 | 移除 `/upload-test` 与 `media_host`，后台线程状态实例化 | 删除 `/upload-test`、全仓移除 `media_host` 与 `base_from_host`、`EmbyPosterSync`/`LibraryCoverSync` 后台状态迁入实例并迁移 4 套测试夹具，新增防回退守卫并确认 PD-04/05 维持现状 | 57/57 PASS (1,144) + lifecycle 30/30 + 2 Node + changelog check |

@@ -564,19 +564,18 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
 
     _patch.load_patches()
     p = _patch.get("emby-poster-sync")
-    cls = type(p)
 
     # 从干净状态开始
     p.on_stop(_patch.build_ctx(p, with_backup=False))
-    ck("初始无工作线程", cls._thread is None or not cls._thread.is_alive(),
-       str(getattr(cls, "_thread", None)))
+    ck("初始无工作线程", p._thread is None or not p._thread.is_alive(),
+       str(getattr(p, "_thread", None)))
 
     _store.CONFIG.set("poll_interval", 0)   # 避免真的发起网络轮询
 
     ctx = _patch.build_ctx(p, with_backup=False)
     p._start_worker()
     _t.sleep(0.2)
-    t1 = cls._thread
+    t1 = p._thread
     ck("启用后线程已启动", t1 is not None and t1.is_alive(),
        str(t1))
 
@@ -584,7 +583,7 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
     p._start_worker()
     p._start_worker()
     _t.sleep(0.2)
-    t2 = cls._thread
+    t2 = p._thread
     ck("重复启用是幂等的（同一线程对象）", t1 is t2, f"{t1} vs {t2}")
     alive = [th for th in __import__("threading").enumerate()
              if th.name == "fntools-poster-poll"]
@@ -600,7 +599,7 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
 
     # 可重复启停
     p._start_worker(); _t.sleep(0.2)
-    t3 = cls._thread
+    t3 = p._thread
     ck("可再次启动", t3 is not None and t3.is_alive() and t3 is not t1, str(t3))
     p._stop_worker(); _t.sleep(0.5)
     ck("可再次停止", not (t3 and t3.is_alive()))
@@ -610,8 +609,8 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
     p.on_start(ctx)
     _t.sleep(0.2)
     ck("补丁未启用时 on_start 不启动线程",
-       cls._thread is None or not cls._thread.is_alive(),
-       str(getattr(cls, "_thread", None)))
+       p._thread is None or not p._thread.is_alive(),
+       str(getattr(p, "_thread", None)))
     return lp, lf
 
 

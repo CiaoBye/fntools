@@ -46,8 +46,6 @@ class _Harness(unittest.TestCase):
         start(sync._store, "set_patch_state", side_effect=lambda _, **kw: self.state.update(kw))
         start(sync._store, "update_patch_mapping", side_effect=self._update_mapping)
         start(sync, "_log")
-        start(sync.EmbyPosterSync, "_retry_at", new=0.0)
-        start(sync.EmbyPosterSync, "_retry_count", new=0)
 
     def _update_mapping(self, _pid, field, key, entry):
         mapping = self.state.setdefault(field, {})
@@ -67,7 +65,7 @@ class LibraryScopeFailureTests(_Harness):
         self.assertIn("媒体库目录", result["message"])
         sync_item.assert_not_called()
         self.assertEqual(self.state["emby_tags"], {"1": {"tags": {"Primary": "p1"}}})
-        self.assertGreater(sync.EmbyPosterSync._retry_at, 0)
+        self.assertGreater(self.worker._retry_at, 0)
 
     def test_malformed_library_list_is_a_read_error(self):
         self.media.mdb_libraries.return_value = {"oops": True}
@@ -230,20 +228,20 @@ class WebhookAndManualCommitTests(_Harness):
                 self.assertFalse(processed.wait(0.2))
                 release.set()
                 self.assertTrue(processed.wait(3))
-                thread = sync.EmbyPosterSync._webhook_thread
+                thread = self.worker._webhook_thread
                 if thread is not None:
                     thread.join(3)
         finally:
             release.set()
             t.join()
-        self.assertEqual(sync.EmbyPosterSync._webhook_queue, {})
+        self.assertEqual(self.worker._webhook_queue, {})
         self.assertFalse(self.worker.handle_webhook({})["ok"])
 
     def test_disable_clears_pending_webhooks(self):
-        sync.EmbyPosterSync._webhook_queue["x"] = {}
+        self.worker._webhook_queue["x"] = {}
         with patch.object(self.worker, "_stop_worker", return_value=True):
             self.assertTrue(self.worker.revert(PatchContext()).ok)
-        self.assertEqual(sync.EmbyPosterSync._webhook_queue, {})
+        self.assertEqual(self.worker._webhook_queue, {})
 
 
 class SelftestAndWriteTests(_Harness):
@@ -329,7 +327,7 @@ class UnlockTests(_Harness):
 
 class WebhookRegistrationTests(_Harness):
     def test_loopback_callback_with_remote_emby_is_flagged(self):
-        self.cfg.update(media_host="127.0.0.1", emby_url="http://192.168.1.5:8096",
+        self.cfg.update(media_base="http://127.0.0.1:5666", emby_url="http://192.168.1.5:8096",
                         webhook_token="tok", poll_interval=0)
         self.emby.test.return_value = (True, "Emby")
         self.emby.ensure_webhook.return_value = (True, "已自动注册 Webhook 到 Emby")
@@ -346,7 +344,7 @@ class WebhookRegistrationTests(_Harness):
         self.assertIn("Emby 可能无法访问该地址", status.message)
 
     def test_local_emby_with_loopback_callback_is_fine(self):
-        self.cfg.update(media_host="127.0.0.1", emby_url="http://127.0.0.1:8096", webhook_token="tok")
+        self.cfg.update(media_base="http://127.0.0.1:5666", emby_url="http://127.0.0.1:8096", webhook_token="tok")
         self.emby.test.return_value = (True, "Emby")
         self.emby.ensure_webhook.return_value = (True, "Emby Webhook 已就绪")
         self.media.check_token.return_value = (True, "")
@@ -355,6 +353,9 @@ class WebhookRegistrationTests(_Harness):
             result = self.worker.apply(PatchContext(settings={}))
         self.assertFalse(any("无法访问" in w for w in result.warnings))
         self.assertNotIn("warning", self.state["webhook"])
+
+    def test_upload_test_route_is_removed(self):
+        self.assertIsNone(self.worker.handle_request("POST", "/upload-test", {}))
 
 
 if __name__ == "__main__":

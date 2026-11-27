@@ -187,10 +187,10 @@ class PosterSafetyTests(unittest.TestCase):
              patch.object(self.worker, "_write_image") as write:
             self.worker._start_worker()
             self.assertTrue(entered.wait(2))
-            thread = sync.EmbyPosterSync._thread
+            thread = self.worker._thread
             disabling = threading.Thread(target=lambda: outcomes.append(self.worker.revert(PatchContext())))
             disabling.start()
-            self.assertTrue(sync.EmbyPosterSync._stop_flag.wait(2))
+            self.assertTrue(self.worker._stop_flag.wait(2))
             self.assertTrue(disabling.is_alive())
             release.set()
             disabling.join(3)
@@ -202,10 +202,10 @@ class PosterSafetyTests(unittest.TestCase):
     def test_stop_timeout_does_not_claim_success_or_start_another_worker(self):
         thread = Mock()
         thread.is_alive.return_value = True
-        with patch.object(sync.EmbyPosterSync, "_thread", thread), \
-             patch.object(sync.EmbyPosterSync, "_stop_flag", threading.Event()):
+        with patch.object(self.worker, "_thread", thread), \
+             patch.object(self.worker, "_stop_flag", threading.Event()):
             self.assertFalse(self.worker.revert(PatchContext()).ok)
-            self.assertIs(sync.EmbyPosterSync._thread, thread)
+            self.assertIs(self.worker._thread, thread)
             with self.assertRaises(RuntimeError):
                 self.worker._start_worker()
 

@@ -93,3 +93,14 @@
 - **背景**：仅靠文字文档无法防止后续多人/多 Agent 开发重新引入跨层导入、循环依赖、重复工具实现或巨石文件膨胀。
 - **决策**：建立 `fntools/tests/test_architecture_guards.py`（10 项静态守卫）并注册至 `fntools/tools/deploy.sh` 与 `tools/test_local.py` 自动发现集合，以「存量封顶棘轮 + 新代码零违规」机制守住分层、无循环、唯一权威实现、单文件行数上限、资产版本占位、JS/Shell 语法、代码指纹覆盖与部署测试门禁完整性，同时对 PD-04 的双端签名密钥施加防漂移校验。
 - **状态**：已实施（`bbd09e7`）。
+
+---
+
+## ADR-011：产品/架构拍板事项落地（PD-02～PD-06）
+- **决策**：
+  1. **PD-02**：彻底删除 `emby_poster_sync.py` 废弃路由 `/upload-test`。
+  2. **PD-03**：全仓移除遗留配置键 `media_host` 及无调用方的 `clients/media.py:base_from_host`，统一仅以 `media_base` 作为飞牛影视地址权威来源（Webhook 回调主机从 `effective_media_base(cfg)` 解析）。
+  3. **PD-04**：维持 `danmaku_overlay.js` 与 `clients/media.py` 零构建双写现状，由 `test_architecture_guards.py` 自动守卫一致性。
+  4. **PD-05**：`fntools.fpk` 继续由 Git 跟踪。
+  5. **PD-06**：将 `EmbyPosterSync` 与 `LibraryCoverSync` 的后台线程、停止事件、重试计时、Webhook 队列与锁全部由类属性迁移至 `__init__` 实例属性，消除多实例/单测间共享可变全局状态，并同步迁移测试夹具与新增架构守卫防止回退。
+- **状态**：已实施（Batch 9）。

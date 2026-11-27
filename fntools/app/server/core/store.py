@@ -211,7 +211,6 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "emby_token": "",
     # 工具与影视同机运行，优先走回环地址（更快、不依赖局域网）
     "media_base": "http://127.0.0.1:5666",
-    "media_host": "192.168.1.100",
     "webhook_token": "",
     "sync_enabled": True,
     # 轮询是同步的「主力」：不配 Webhook 也能自动同步。
@@ -276,14 +275,8 @@ def update_patch_mapping(patch_id: str, field: str, key: str, entry: Any) -> Non
 
 
 def effective_media_base(cfg: dict) -> str:
-    """归一化当前配置中实际生效的飞牛影视基地址（兼容仅填 media_host 的写法）。"""
-    base = str(cfg.get("media_base") or "").strip()
-    if not base:
-        host = str(cfg.get("media_host") or "127.0.0.1").strip()
-        if not host or host in {"127.0.0.1", "localhost"}:
-            base = "http://127.0.0.1:5666"
-        else:
-            base = f"http://{host}:5666"
+    """归一化当前配置中实际生效的飞牛影视基地址（仅以 media_base 为准）。"""
+    base = str(cfg.get("media_base") or "").strip() or "http://127.0.0.1:5666"
     return base.rstrip("/").lower()
 
 
@@ -323,7 +316,7 @@ class ConfigValueError(ValueError):
 
 #: 允许从面板直接修改的配置项白名单
 CONFIG_WHITELIST: frozenset[str] = frozenset({
-    "emby_url", "emby_token", "media_base", "media_host", "media_token",
+    "emby_url", "emby_token", "media_base", "media_token",
     "image_types", "sync_mode", "max_width", "poll_interval",
     "webhook_token", "sync_enabled", "first_run_mode", "tmdb_token",
     "tmdb_proxy_url", "poster_proxy_url", "assets_dir",
@@ -385,12 +378,6 @@ def clear_credentials_for_new_address(
         if cfg.get(secret_key):
             updates[secret_key] = ""
             cleared.append(secret_key)
-    if ("media_host" in updates and "media_token" not in updates
-            and not norm(updates.get("media_base", cfg.get("media_base")))
-            and norm(updates["media_host"]) != norm(cfg.get("media_host"))
-            and cfg.get("media_token")):
-        updates["media_token"] = ""
-        cleared.append("media_token")
     return cleared
 
 
@@ -507,12 +494,6 @@ def coerce_config_value(key: str, value: Any) -> Any:
             return ""
         if not os.path.isabs(text) or ".." in Path(text).parts:
             raise ConfigValueError(f"{key} 必须是不含 .. 的绝对路径")
-        return text
-
-    if key == "media_host":
-        text = _plain_text(key, value).strip()
-        if text and not all(c.isalnum() or c in ".-:[]_" for c in text):
-            raise ConfigValueError("media_host 只能是主机名或 IP（不含协议与路径）")
         return text
 
     if key == "allowed_hosts":

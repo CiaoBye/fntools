@@ -111,7 +111,6 @@ class BatchASecurityBackupAndLifecycleTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         cfg = store_mod.Store(tmp / "config.json", {
             "media_base": "http://127.0.0.1:5666",
-            "media_host": "127.0.0.1",
             "media_token": "",
         })
         with patch.object(store_mod, "CONFIG", cfg):

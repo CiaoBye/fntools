@@ -268,8 +268,13 @@ class ArchitectureGuardsTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             tree = ast.parse(text, str(path))
 
-            if '"sync_images"' in text or "'sync_images'" in text:
-                violations.append(f"{rel} 出现已删除的僵尸配置键 sync_images")
+            for retired, desc in (
+                ("sync_images", "僵尸配置键 sync_images"),
+                ("media_host", "已下线遗留配置键 media_host（请统一使用 media_base）"),
+                ("/upload-test", "已彻底下线路由 /upload-test"),
+            ):
+                if f'"{retired}"' in text or f"'{retired}'" in text:
+                    violations.append(f"{rel} 出现{desc}")
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef) and node.name == "_NoRedirect":
@@ -463,6 +468,24 @@ class ArchitectureGuardsTest(unittest.TestCase):
             m_js.group(1),
             "clients/media.py 与 app/ui/danmaku_overlay.js 的 SIGN_SECRET 不一致，请同步更新",
         )
+
+
+    def test_sync_patches_use_instance_worker_state(self) -> None:
+        """EmbyPosterSync / LibraryCoverSync 后台线程与队列状态必须为实例级，禁止退回类级共享可变状态（PD-06）。"""
+        from patches.emby_poster_sync import EmbyPosterSync
+        from patches.library_cover_sync import LibraryCoverSync
+
+        for attr in ("_thread", "_stop_flag", "_startup_timer", "_worker_lock",
+                     "_webhook_lock", "_webhook_queue", "_webhook_queue_lock",
+                     "_webhook_thread", "_retry_at", "_retry_count"):
+            self.assertFalse(hasattr(EmbyPosterSync, attr),
+                             f"EmbyPosterSync 不应再持有类级可变状态 {attr}，请放在 __init__ 实例中")
+        for attr in ("_thread", "_stop_flag", "_worker_lock", "_sync_lock"):
+            self.assertFalse(hasattr(LibraryCoverSync, attr),
+                             f"LibraryCoverSync 不应再持有类级可变状态 {attr}，请放在 __init__ 实例中")
+        a, b = EmbyPosterSync(), EmbyPosterSync()
+        self.assertIsNot(a._webhook_queue, b._webhook_queue)
+        self.assertIsNot(a._worker_lock, b._worker_lock)
 
 
 if __name__ == "__main__":
