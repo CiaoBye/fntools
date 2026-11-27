@@ -16,8 +16,12 @@ sys.path.insert(0, str(ROOT / "app" / "server"))
 
 from patches.music_artist_enhancer import make_inject_tag  # noqa: E402
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _ui_loader as _ui_loader  # noqa: E402
+
 JS = (ROOT / "app" / "ui" / "music_enhancer.js").read_text(encoding="utf-8")
-HTML = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+HTML = _ui_loader.load_ui_bundle()
 NODE = shutil.which("node")
 
 

@@ -207,7 +207,10 @@ class AppIconMetaTest(unittest.TestCase):
         self.assertFalse(p.meta.hidden)
 
     def test_ui_declares_feature(self):
-        ui = (_SERVER.parent / "ui" / "index.html").read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        ui = ui_loader.load_ui_bundle()
         self.assertIn("'fnos-app-icons': 'docker'", ui)
         self.assertIn("appicon-manage", ui)
         self.assertIn("/api/patch-custom/fnos-app-icons", ui)

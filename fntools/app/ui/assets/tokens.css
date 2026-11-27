@@ -1,0 +1,164 @@
+/* FnTools 设计令牌与侧栏框架 */
+:root {
+  --bg: #121316;
+  --bg2: #1b1d23;
+  --bg3: #262832;
+  --bg-card-hover: #22242c;
+  --line: #323542;
+  --line-light: #3e4252;
+  --fg: #f1f2f6;
+  --fg2: #a5a9b8;
+  --fg3: #717586;
+  --acc: #3b82f6;
+  --acc-hover: #2563eb;
+  --acc-subtle: rgba(59, 130, 246, 0.12);
+  --ok: #10b981;
+  --ok-subtle: rgba(16, 185, 129, 0.12);
+  --warn: #f59e0b;
+  --warn-subtle: rgba(245, 158, 11, 0.12);
+  --err: #ef4444;
+  --err-subtle: rgba(239, 68, 68, 0.12);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.18);
+  --surface-soft: rgba(255, 255, 255, 0.04);
+  --surface-hover: rgba(255, 255, 255, 0.07);
+  --line-soft: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --tile-bg: rgba(255, 255, 255, 0.035);
+  /* 旧弹窗内联样式使用的别名 */
+  --border: var(--line);
+  --bg-card: var(--bg2);
+  --text-dim: var(--fg3);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f6fa;
+    --bg2: #ffffff;
+    --bg3: #edf0f6;
+    --bg-card-hover: #fafbfe;
+    --line: #e2e5ee;
+    --line-light: #cbcfdd;
+    --fg: #18191f;
+    --fg2: #585c6d;
+    --fg3: #64687a;
+    --acc: #2563eb;
+    --acc-hover: #1d4ed8;
+    --acc-subtle: rgba(37, 99, 235, 0.08);
+    --ok: #059669;
+    --ok-subtle: rgba(5, 150, 105, 0.08);
+    --warn: #d97706;
+    --warn-subtle: rgba(217, 119, 6, 0.08);
+    --err: #dc2626;
+    --err-subtle: rgba(220, 38, 38, 0.08);
+    --shadow: 0 4px 14px rgba(0, 0, 0, 0.06);
+    --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.04);
+    --surface-soft: rgba(15, 23, 42, 0.035);
+    --surface-hover: rgba(15, 23, 42, 0.06);
+    --line-soft: rgba(15, 23, 42, 0.075);
+    --line-strong: rgba(15, 23, 42, 0.13);
+    --tile-bg: #f4f6fb;
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--acc); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ---------- 应用框架：左侧导航 + 内容区 ----------
+   两层结构：侧栏（功能分组 + 系统页）→ 内容区（一个功能一栏）。
+   飞牛窗口标题已显示应用名，所以不再有顶部品牌栏。 */
+.app {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  min-height: 100vh;
+}
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 12px;
+  background: var(--bg2);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px 14px;
+}
+.brand img { width: 30px; height: 30px; border-radius: 8px; display: block; }
+.brand h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
+html.embedded .brand { display: none; }
+.sidebar nav { display: flex; flex-direction: column; gap: 2px; }
+#nav-groups { display: flex; flex-direction: column; gap: 2px; }
+.nav-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg3);
+  padding: 14px 10px 5px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg2);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease;
+}
+.nav-item:hover { background: var(--bg3); color: var(--fg); }
+.nav-item[aria-current="page"] { background: var(--acc-subtle); color: var(--acc); font-weight: 600; }
+.nav-item svg { flex-shrink: 0; }
+.nav-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  font-family: ui-monospace, Menlo, monospace;
+  color: var(--fg3);
+}
+.nav-item[aria-current="page"] .nav-count { color: var(--acc); }
+.sidebar-foot {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 8px 0;
+  border-top: 1px solid var(--line);
+}
+.sidebar-foot .ver { font-size: 12px; color: var(--fg3); font-family: ui-monospace, Menlo, monospace; }
+.icon-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg2);
+  cursor: pointer;
+}
+.icon-btn:hover { color: var(--fg); background: var(--bg3); }
+.spacer { flex: 1; }
+

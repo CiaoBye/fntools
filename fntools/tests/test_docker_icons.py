@@ -234,7 +234,10 @@ class PatchMetaTest(unittest.TestCase):
 
     def test_images_and_containers_tabs_declared(self):
         """面板已升级为「本地镜像 | 容器」双视图。"""
-        ui = (_SERVER.parent / "ui" / "index.html").read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        ui = ui_loader.load_ui_bundle()
         self.assertIn("/images`", ui)
         self.assertIn("/containers", ui)
 

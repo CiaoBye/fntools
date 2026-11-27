@@ -690,8 +690,11 @@ class BatchBIconsProbeComposeAndUITests(unittest.TestCase):
             after_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             self.assertEqual(after_meta["patch_sha"], "old-sha")
 
-        # 4. index.html 分标签独立序号防跨标签乱序回写
-        html_src = (Path(__file__).resolve().parents[1] / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+        # 4. 前端分标签独立序号防跨标签乱序回写
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        html_src = ui_loader.load_ui_bundle()
         self.assertIn("loadSeqByTab = { images: 0, containers: 0, compose: 0, apps: 0 }", html_src)
         self.assertIn("if (seq !== loadSeqByTab[tab]) return;", html_src)
 

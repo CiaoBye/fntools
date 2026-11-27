@@ -223,7 +223,10 @@ class ComposeMetaTest(unittest.TestCase):
         self.assertFalse(p.meta.default_enabled)
 
     def test_ui_declares_feature(self):
-        ui = (_SERVER.parent / "ui" / "index.html").read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        ui = ui_loader.load_ui_bundle()
         self.assertIn("'compose-icons': 'docker'", ui)
         self.assertIn("compose-manage", ui)
         self.assertIn("/api/patch-custom/compose-icons", ui)

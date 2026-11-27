@@ -485,7 +485,10 @@ class EndpointTests(unittest.TestCase):
             h._api("GET", "/api/backups", {})
         rows = {r["backup_id"]: r["in_use_by"] for r in h.json.call_args.args[1]["backups"]}
         self.assertEqual(rows, {"rec-1": "poster-search-all-langs", "rec-2": None, "rec-3": None})
-        ui = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        ui = ui_loader.load_ui_bundle()
         self.assertIn("b.in_use_by", ui)
 
 

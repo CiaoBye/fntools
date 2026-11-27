@@ -125,22 +125,28 @@ class TestMusicEnhancerScript(unittest.TestCase):
 
 
 class TestPanelBootGuard(unittest.TestCase):
-    """Web 面板（index.html）的启动兜底契约。"""
+    """Web 面板（index.html + assets/*）的启动兜底契约。"""
 
     @classmethod
     def setUpClass(cls):
-        cls.html = HTML_PATH.read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        cls.raw_html = ui_loader.load_ui_html()
+        cls.html = ui_loader.load_ui_bundle()
 
     def test_boot_mask_markup_exists(self):
-        self.assertIn('id="boot-mask"', self.html, "缺少启动遮罩：服务未就绪时会退回白屏")
-        self.assertIn('id="boot-retry"', self.html, "缺少手动重试按钮")
+        self.assertIn('id="boot-mask"', self.raw_html, "缺少启动遮罩：服务未就绪时会退回白屏")
+        self.assertIn('id="boot-retry"', self.raw_html, "缺少手动重试按钮")
 
     def test_boot_mask_is_visible_before_script_runs(self):
         """遮罩必须是静态标记（而非 JS 生成），否则脚本失败时仍然是白屏。"""
-        mask_pos = self.html.find('id="boot-mask"')
-        script_pos = self.html.find("<script>")
+        mask_pos = self.raw_html.find('id="boot-mask"')
+        script_pos = self.raw_html.find("<script")
+        self.assertGreater(mask_pos, -1)
+        self.assertGreater(script_pos, -1)
         self.assertLess(mask_pos, script_pos, "遮罩出现在脚本之后，无法兜住脚本失败")
-        self.assertIn("boot-spin", self.html, "缺少加载动画")
+        self.assertIn("boot-spin", self.raw_html, "缺少加载动画")
 
     def test_api_helper_throws_on_http_error(self):
         """api() 必须在非 2xx 时抛错，否则初始化会静默中止（历史白屏的直接成因）。"""
@@ -296,6 +302,21 @@ class TestStaticCachePolicy(unittest.TestCase):
         self.assertIn("no-cache", cache, "HTML 必须回源校验，否则升级后 iframe 停在旧页面")
         self.assertIn("ETag", headers, "缺少 ETag，无法用条件请求省流量")
         self.assertIn(b"boot-mask", body)
+        self.assertNotIn(b"__ASSET_V__", body, "服务端应将 __ASSET_V__ 替换为真实静态资产指纹")
+
+    def test_modular_ui_assets_are_served_with_cache_validation(self):
+        for rel, expected_ct in (
+            ("/assets/tokens.css", "text/css"),
+            ("/assets/core.js", "javascript"),
+            ("/assets/boot.js", "javascript"),
+        ):
+            with self.subTest(asset=rel):
+                status, headers, body = self._request(rel)
+                self.assertEqual(status, 200)
+                self.assertIn(expected_ct, headers.get("Content-Type", ""))
+                self.assertIn("no-cache", headers.get("Cache-Control", ""))
+                self.assertIn("ETag", headers)
+                self.assertGreater(len(body), 50)
 
     def test_conditional_request_returns_304_with_empty_body(self):
         _, headers, _ = self._request("/")

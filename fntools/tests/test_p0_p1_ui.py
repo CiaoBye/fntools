@@ -4,20 +4,24 @@
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HTML_PATH = ROOT / "app" / "ui" / "index.html"
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _ui_loader as ui_loader  # noqa: E402
+
+HTML_PATH = ui_loader.HTML_PATH
 
 
 class TestUiP0P1Fixes(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.html = HTML_PATH.read_text(encoding="utf-8")
-        m = re.search(r"<script>([\s\S]*)</script>", cls.html)
-        assert m is not None
-        cls.script = m.group(1)
+        cls.raw_html = ui_loader.load_ui_html()
+        cls.html = ui_loader.load_ui_bundle()
+        cls.script = ui_loader.load_ui_script_bundle()
 
     def _run_node(self, js_code: str) -> str:
         res = subprocess.run(
@@ -31,11 +35,16 @@ class TestUiP0P1Fixes(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 执行前端脚本校验")
     def test_inline_script_parses_cleanly(self):
+        scripts = ui_loader.list_ui_script_paths()
+        self.assertGreaterEqual(len(scripts), 5, "index.html 应按模块化顺序引用资产脚本")
+        paths_js = "[" + ",".join(repr(str(p)) for p in scripts) + "]"
         out = self._run_node(
             "const fs=require('fs'),vm=require('vm');"
-            f"const h=fs.readFileSync({str(HTML_PATH)!r},'utf8');"
-            "const m=h.match(/<script>([\\s\\S]*)<\\/script>/);"
-            "new vm.Script(m[1]);console.log('OK');"
+            f"const paths={paths_js};"
+            "let combined='';"
+            "for(const p of paths){const s=fs.readFileSync(p,'utf8');new vm.Script(s,{filename:p});combined+=s+'\\n';}"
+            "new vm.Script(combined,{filename:'bundle.js'});"
+            "console.log('OK');"
         )
         self.assertEqual(out, "OK")
 

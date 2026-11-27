@@ -15,9 +15,11 @@ from clients.media import MediaClient, discover_local_token
 
 class UiAndSilentAuthTests(unittest.TestCase):
     def test_ui_html_cleared_of_bloat(self):
-        ui_file = Path(__file__).resolve().parent.parent / "app" / "ui" / "index.html"
-        self.assertTrue(ui_file.is_file(), "index.html 应当存在")
-        content = ui_file.read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        self.assertTrue(ui_loader.HTML_PATH.is_file(), "index.html 应当存在")
+        content = ui_loader.load_ui_bundle()
 
         # 1. 飞牛凭据获取表单已彻底从前端移除
         self.assertNotIn("id=\"fn-user\"", content)
@@ -55,7 +57,10 @@ class UiAndSilentAuthTests(unittest.TestCase):
         import re
         from core import patch as lifecycle
         lifecycle.load_patches()
-        ui = (Path(__file__).resolve().parent.parent / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ui_loader as ui_loader
+        ui = ui_loader.load_ui_bundle()
         self.assertIn('id="nav-groups"', ui)
         declared = set(re.findall(r"\{ id: '(\w+)', icon:", ui))
         fallback = dict(re.findall(r"'([\w-]+)': '(media|music|docker)'", ui))
