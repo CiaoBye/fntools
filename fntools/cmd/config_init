@@ -2,4 +2,16 @@
 
 ### This script is called before the user change environment variables in application setting page.
 
+# 只追加一行生命周期日志（记录 TRIM_APP_STATUS，用于确认升级流程中的取值）；
+# 数据目录可能尚未由平台创建，不存在时不主动创建，避免属主不一致。
+DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
+LOG_DIR="${DATA_DIR}/logs"
+if [ "${DATA_DIR}" = "/tmp/fntools-dev" ] && [ "$(id -u)" = "0" ]; then
+    [ -L "${DATA_DIR}" ] && exit 0
+    [ -e "${DATA_DIR}" ] && { [ -d "${DATA_DIR}" ] && [ "$(stat -c '%u' "${DATA_DIR}" 2>/dev/null || stat -f '%u' "${DATA_DIR}" 2>/dev/null)" = "0" ] || exit 0; }
+fi
+[ -d "${LOG_DIR}" ] && [ ! -L "${LOG_DIR}" ] && [ ! -L "${LOG_DIR}/lifecycle.log" ] && \
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - config_init（TRIM_APP_STATUS=${TRIM_APP_STATUS:-未设置}，版本 ${TRIM_APPVER:-?}）" \
+    >> "${LOG_DIR}/lifecycle.log" 2>/dev/null
+
 exit 0

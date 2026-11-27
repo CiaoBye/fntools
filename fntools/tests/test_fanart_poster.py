@@ -115,18 +115,33 @@ class FanartTests(unittest.TestCase):
             )
             response.url = "https://assets.fanart.tv/fanart/movies/120/movieposter/a.jpg"
             response.headers = {"Content-Type": "image/jpeg"}
-            response.read.return_value = b"\xff\xd8jpeg"
-            self.assertEqual(client.download("/fanart/movies/120/movieposter/a.jpg"), b"\xff\xd8jpeg")
+            response.read.return_value = b"\xff\xd8\xffjpeg"
+            self.assertEqual(client.download("/fanart/movies/120/movieposter/a.jpg"), b"\xff\xd8\xffjpeg")
 
     def test_download_rejects_redirect_to_foreign_host(self):
+        import io
+        import urllib.error
+        # 重定向不再自动跟随：先校验 Location 主机，外部地址根本不会被请求。
+        redirect = urllib.error.HTTPError(
+            "https://assets.fanart.tv/fanart/movies/120/movieposter/a.jpg", 302, "Found",
+            {"Location": "https://evil.example.com/a.jpg"}, io.BytesIO())
+        opener = Mock()
+        opener.open.side_effect = redirect
+        with patch("urllib.request.build_opener", return_value=opener):
+            client = FanartClient("key")
+            with self.assertRaisesRegex(FanartError, "非 Fanart 地址"):
+                client.download("/fanart/movies/120/movieposter/a.jpg")
+        self.assertEqual(opener.open.call_count, 1)
+        # 最终地址仍做纵深校验
         response = Mock()
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         response.url = "https://evil.example.com/a.jpg"
-        with patch("urllib.request.urlopen", return_value=response):
-            client = FanartClient("key")
+        opener = Mock()
+        opener.open.return_value = response
+        with patch("urllib.request.build_opener", return_value=opener):
             with self.assertRaisesRegex(FanartError, "非 Fanart 地址"):
-                client.download("/fanart/movies/120/movieposter/a.jpg")
+                FanartClient("key").download("/fanart/movies/120/movieposter/a.jpg")
 
     def test_results_map_movie_and_tv_artwork_types(self):
         media = Mock()

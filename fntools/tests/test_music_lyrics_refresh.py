@@ -171,6 +171,33 @@ class TestLocalLyricsStore(unittest.TestCase):
             conn.execute("ALTER TABLE lyric ADD COLUMN unknown TEXT")
         self.assertEqual(self.plan()["changes"], [])
 
+    def test_music_1_1_19_lyric_path_column_is_supported(self):
+        # 飞牛音乐 1.1.19（sqlite_v5.sql）给 lyric 表追加了 path TEXT 列。
+        with database(self.db) as conn:
+            conn.execute("ALTER TABLE lyric ADD COLUMN path TEXT")
+            conn.execute("CREATE INDEX idx_lyric_path ON lyric (path)")
+        res = self.store.apply(self.plan())
+        self.assertEqual(res["updated"], 2)
+        self.assertEqual(res["issues"], [])
+        self.assertEqual(self.content(1), "[00:01.00]新外置".encode())
+
+    def test_lyric_path_must_point_at_the_sidecar_being_written(self):
+        with database(self.db) as conn:
+            conn.execute("ALTER TABLE lyric ADD COLUMN path TEXT")
+            conn.execute("UPDATE lyric SET path=? WHERE source=2", (str(self.sidecar),))
+        plan = self.plan()
+        self.assertEqual(sorted(c["source"] for c in plan["changes"]), [1, 2])
+        with database(self.db) as conn:
+            conn.execute("UPDATE lyric SET path=? WHERE source=2", (str(self.root / "other.lrc"),))
+        self.assertEqual(self.store.apply(plan)["updated"], 0)
+        plan = self.plan()
+        self.assertEqual([c["source"] for c in plan["changes"]], [1])
+        self.assertTrue(any("不一致" in x for x in plan["issues"]))
+        with database(self.db) as conn:
+            conn.execute("ALTER TABLE lyric DROP COLUMN path")
+            conn.execute("ALTER TABLE lyric ADD COLUMN path INTEGER")
+        self.assertEqual(self.plan()["changes"], [])
+
     def test_multiple_same_source_keeps_that_source(self):
         with database(self.db) as conn:
             conn.execute("INSERT INTO lyric(guid,track_id,source,stored_guid) VALUES ('second',7,1,?)", ("4"+"a"*31,))

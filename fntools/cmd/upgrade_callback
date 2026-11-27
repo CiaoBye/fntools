@@ -8,6 +8,21 @@ export TRIM_PKGVAR="${DATA_DIR}"
 export TRIM_APPDEST="${APP_DEST}"
 LOG="${DATA_DIR}/logs/upgrade.log"
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+[ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && exit 0
+GEN_FILE="${DATA_DIR}/.install_gen"
+LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
+if command -v flock >/dev/null 2>&1; then
+    (
+        if flock -x 9; then
+            printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}"
+        else
+            echo "！无法获取生命周期锁，跳过更新安装代次" >> "${LOG}" 2>&1
+            exit 1
+        fi
+    ) 9>"${LOCK_FILE}" 2>/dev/null || true
+else
+    printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}" 2>/dev/null || true
+fi
 
 # ── 路径解析（关键）──────────────────────────────────────────────
 # 飞牛的真实布局是两层（实测）：
@@ -39,6 +54,8 @@ done
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 升级 ====="
     echo "旧版本: ${TRIM_OLD_APPVER}  →  新版本: ${TRIM_APPVER}"
+    # 记录平台给出的状态值：卸载回滚依赖它区分「真卸载」与「升级」（升级时的取值待实机确认）
+    echo "TRIM_APP_STATUS: ${TRIM_APP_STATUS:-（未设置）}"
     echo "数据与备份目录保持原样：${DATA_DIR}"
     echo "代码目录: ${SERVER_DIR}"
     echo "生命周期脚本: ${MAIN:-（未找到）}"

@@ -25,7 +25,7 @@ from core import env as _env
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
 from .music_artist_enhancer import MusicArtistEnhancer, _setting_enabled
-from .music_auto_refresh import MusicFileWatcher
+from .music_auto_refresh import DEFAULT_INTERVAL as _AUTO_REFRESH_DEFAULT_INTERVAL, MusicFileWatcher
 
 LOADER_ID = "music-artist-enhancer"
 COVER_ID = "music-artist-cover"
@@ -35,6 +35,22 @@ AUTO_REFRESH_ID = "music-auto-refresh"
 
 #: 共享实现（只用它的查询 / 写库能力，不作为补丁启停）
 _svc = MusicArtistEnhancer()
+
+#: 自动刷新检测间隔的配置键（秒），通过补丁 config_schema 声明
+AUTO_REFRESH_INTERVAL_KEY = "music_auto_refresh_interval"
+_AUTO_REFRESH_MIN_INTERVAL = 30
+_AUTO_REFRESH_MAX_INTERVAL = 24 * 3600
+
+
+def auto_refresh_interval() -> int:
+    """读取检测间隔：缺省 / 非法值回到默认 300 秒，并限制在 30 秒 ~ 24 小时。"""
+    try:
+        value = int(float(_store.CONFIG.get(AUTO_REFRESH_INTERVAL_KEY) or 0))
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return _AUTO_REFRESH_DEFAULT_INTERVAL
+    return max(_AUTO_REFRESH_MIN_INTERVAL, min(_AUTO_REFRESH_MAX_INTERVAL, value))
 
 
 def _align_journal(db_path: Path | None) -> tuple[bool, bool]:
@@ -70,7 +86,7 @@ def loader_needed(overrides: dict[str, bool] | None = None) -> bool:
     return bool(cover or metadata)
 
 
-def sync_web_loader(overrides: dict[str, bool] | None = None) -> ApplyResult:
+def sync_web_loader(overrides: dict[str, bool] | None = None, *, dry_run: bool = False) -> ApplyResult:
     """按当前开关挂载或移除网页脚本，并向调用功能传播依赖失败。"""
     loader = _patch.get(LOADER_ID)
     if loader is None:
@@ -82,9 +98,9 @@ def sync_web_loader(overrides: dict[str, bool] | None = None) -> ApplyResult:
             injected = bool(_patch.status_of(loader).details.get("is_injected"))
             if active and injected:
                 return ApplyResult(ok=True)
-            res = _patch.enable(loader)
+            res = _patch.enable(loader, dry_run=dry_run)
         elif active:
-            res = _patch.disable(loader)
+            res = _patch.disable(loader, dry_run=dry_run)
         else:
             return ApplyResult(ok=True)
     except Exception as exc:
@@ -118,8 +134,10 @@ class _MusicFeature(Patch):
         return None
 
     def _sync(self, ctx: PatchContext, enabled: bool, result: ApplyResult) -> ApplyResult:
-        if self.uses_web and not ctx.dry_run:
-            synced = sync_web_loader({self.meta.id: enabled})
+        if self.uses_web and (enabled or not ctx.dry_run):
+            synced = sync_web_loader({self.meta.id: enabled}, dry_run=ctx.dry_run)
+            result.actions.extend(synced.actions)
+            result.warnings.extend(synced.warnings)
             if synced.message:
                 result.actions.append(synced.message)
             if not synced.ok:
@@ -214,13 +232,20 @@ class MusicMetadataSync(_MusicFeature):
 class MusicAutoRefresh(_MusicFeature):
     meta = PatchMeta(
         id=AUTO_REFRESH_ID, group="music", name="自动刷新元数据",
-        desc="每 30 秒检测音频和同名歌词的变化，稳定后自动刷新标签与歌词；首次开启只建立基线。",
+        desc="定时（默认每 5 分钟）检测音频和同名歌词的变化，稳定后自动刷新标签与歌词；首次开启只建立基线。",
         mode="service", risk="medium", needs_root=True, requires_bins=["ffprobe"],
         default_enabled=False,
+        config_schema={
+            AUTO_REFRESH_INTERVAL_KEY: {"type": "integer", "title": "检测间隔（秒，30 ~ 86400）",
+                                        "default": _AUTO_REFRESH_DEFAULT_INTERVAL},
+        },
     )
 
     def __init__(self):
-        self.watcher = MusicFileWatcher(_svc, _env.DATA_ROOT / "music-auto-refresh.json")
+        # 每轮都要 stat 全库音频与歌词：间隔可配置，运行中改配置下一轮生效
+        self.watcher = MusicFileWatcher(_svc, _env.DATA_ROOT / "music-auto-refresh.json",
+                                        interval=_AUTO_REFRESH_DEFAULT_INTERVAL,
+                                        interval_provider=auto_refresh_interval)
 
     def _token(self) -> str:
         """仅复用音乐已有的本地管理员会话，不创建、复制或记录凭据。"""
@@ -254,9 +279,11 @@ class MusicAutoRefresh(_MusicFeature):
         message = "未开启；开启后自动处理新的文件变更"
         if enabled:
             message = ("等待飞牛音乐管理员登录，会话可用后继续" if not ready else
-                       f"每 30 秒检测；已建立 {status.get('baseline_count', 0)} 首基线")
+                       f"每 {auto_refresh_interval()} 秒检测；已建立 {status.get('baseline_count', 0)} 首基线")
             if error:
                 message += "；" + str(error)
+            if status.get("issues_count"):
+                message += f"；{status['issues_count']} 首已刷新但歌词/名称需手动处理"
             if result.get("refreshed"):
                 message += f"；最近刷新 {result['refreshed']} 首 / {result.get('lyrics_updated', 0)} 份歌词"
             if status.get("missing_files"):
@@ -290,6 +317,7 @@ class MusicAutoRefresh(_MusicFeature):
 
 @register
 class MusicArtistAlign(_MusicFeature):
+    _NOOP_MESSAGE = "没有需要净化的合唱曲目或客串歌手，歌手列表保持不变"
     meta = PatchMeta(
         id=ALIGN_ID,
         group="music",
@@ -309,6 +337,10 @@ class MusicArtistAlign(_MusicFeature):
         db_path = _svc._find_music_db(ctx)
         stats = _svc.get_album_artist_stats(db_path)
         aligned, legacy = _align_journal(db_path)
+        if not aligned:
+            st = _store.patch_state(self.meta.id)
+            if st.get("enabled") and st.get("message") == self._NOOP_MESSAGE:
+                _store.set_patch_state(self.meta.id, enabled=False, degraded=False, degraded_reason="")
         album, guests = stats.get("album_artists_count", 0), stats.get("guest_artists_count", 0)
         message = (f"已净化：{album} 位专辑艺术家，关闭开关即可还原" if aligned
                    else f"{album} 位专辑艺术家，{guests} 位客串歌手")
@@ -332,7 +364,7 @@ class MusicArtistAlign(_MusicFeature):
             return ApplyResult(ok=False, message=str(res.get("error") or "净化未完成"))
         if not res.get("aligned_tracks_count") and not res.get("removed_artists_count"):
             # 没有任何改动时不会留下净化记录，开关会保持关闭 —— 明确告诉用户原因
-            return ApplyResult(ok=True, message="没有需要净化的合唱曲目或客串歌手，歌手列表保持不变")
+            return ApplyResult(ok=True, message=self._NOOP_MESSAGE)
         return ApplyResult(
             ok=True,
             message=(f"已对齐 {res.get('aligned_tracks_count', 0)} 首合唱曲目，清理 "

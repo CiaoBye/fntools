@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import sys
@@ -18,6 +19,7 @@ sys.path.insert(0, str(SERVER_DIR))
 
 # 在导入内核前把数据目录指向临时位置
 _TMP = Path(tempfile.mkdtemp(prefix="fntools-test-"))
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 os.environ.pop("TRIM_PKGVAR", None)
 os.environ["TRIM_PKGVAR"] = str(_TMP / "var")
 

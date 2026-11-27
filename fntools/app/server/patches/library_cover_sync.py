@@ -29,8 +29,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from clients.emby import EmbyClient
-from clients.media import MediaClient, MediaApiError, base_from_host, discover_local_token
+from clients.emby import EmbyClient, is_oversize_error, shrink_to_limit
+from clients.media import (MEDIA_UPLOAD_MAX_BYTES, MediaClient, MediaApiError, base_from_host,
+                           discover_local_token)
 from core import log as _log
 from core import store as _store
 from core.patch import (ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
@@ -38,6 +39,7 @@ from core.patch import (ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus
 
 MAX_COVER_BYTES = 10 * 1024 * 1024
 COVER_WIDTH = 1920
+MANUAL_LOCK_TIMEOUT = 5
 
 
 def _image_kind(head: bytes) -> str:
@@ -88,16 +90,21 @@ class LibraryCoverSync(Patch):
         return EmbyClient(str(cfg.get("emby_url") or "").strip(),
                           str(cfg.get("emby_token") or "").strip(), timeout=60)
 
-    def _media(self, cfg: dict) -> MediaClient:
+    def _media(self, cfg: dict, *, wait_discovery: bool = False,
+               persist_token: bool = True) -> MediaClient:
         base = (cfg.get("media_base") or "").strip()
         if not base:
             base = base_from_host(cfg.get("media_host", "") or "127.0.0.1")
-        client = MediaClient(base, str(cfg.get("media_token") or "").strip())
+        old_tok = str(cfg.get("media_token") or "").strip()
+        client = MediaClient(base, old_tok)
         if not client.token or not client.check_token()[0]:
-            detected = discover_local_token(client.base)
-            if detected:
-                client.token = detected
-                _store.CONFIG.set("media_token", detected)
+            # 默认不在此同步执行整轮探测：使用上次探测结果，必要时在后台重新探测（有冷却）。
+            detected = discover_local_token(client.base, wait=wait_discovery)
+            if detected and detected != client.token:
+                if not persist_token or _store.commit_discovered_media_token(
+                    client.base, detected, expected_old_token=old_tok
+                ):
+                    client.token = detected
         return client
 
     # ---- 计划（只读）与执行 --------------------------------------------------
@@ -159,11 +166,19 @@ class LibraryCoverSync(Patch):
 
     def _push_one(self, media: MediaClient, emby: EmbyClient, item: dict, *, force: bool) -> bool:
         """下载 Emby 封面并写入飞牛；内容与上次一致且非强制时只更新标记。返回是否真的写入。"""
+        # 流式下载，超过 10MB 立即中止；触发超限时直接让 Emby 服务端转码重试。
         data, ctype = emby.download_image(item["emby_id"], "Primary", tag=item["tag"],
-                                          max_width=COVER_WIDTH)
+                                          max_width=COVER_WIDTH, max_bytes=MAX_COVER_BYTES)
+        transcoded_early = False
+        if not data and is_oversize_error(ctype):
+            data, ctype = shrink_to_limit(emby, item["emby_id"], "Primary", None, ctype,
+                                          tag=item["tag"], max_width=COVER_WIDTH,
+                                          limit=MEDIA_UPLOAD_MAX_BYTES,
+                                          max_bytes=MAX_COVER_BYTES)
+            transcoded_early = True
         if not data:
             raise MediaApiError(f"下载 Emby 封面失败：{ctype}")
-        if len(data) > MAX_COVER_BYTES:
+        if not transcoded_early and len(data) > MAX_COVER_BYTES:
             raise MediaApiError("封面超过 10MB，已跳过")
         kind = _image_kind(data[:16])
         if not kind:
@@ -173,6 +188,14 @@ class LibraryCoverSync(Patch):
         if previous.get("sha256") == digest and not force:
             self._record(item, digest, previous.get("hash_path", ""))
             return False
+        # 摘要取自原图：转码结果不保证逐字节稳定，用它比较会误判封面有变化。
+        if not transcoded_early:
+            data, ctype = shrink_to_limit(emby, item["emby_id"], "Primary", data, ctype, tag=item["tag"],
+                                          max_width=COVER_WIDTH, limit=MEDIA_UPLOAD_MAX_BYTES)
+        if len(data) > MEDIA_UPLOAD_MAX_BYTES:
+            raise MediaApiError(f"封面 {len(data) / 1_000_000:.1f}MB 超过飞牛影视 5MB 上传上限，"
+                                f"Emby 转码后仍未达标")
+        kind = _image_kind(data[:16])
         with tempfile.TemporaryDirectory(prefix="fntools-cover-") as tmp:
             path = Path(tmp) / f"cover.{'jpg' if kind == 'jpeg' else kind}"
             path.write_bytes(data)
@@ -198,6 +221,9 @@ class LibraryCoverSync(Patch):
         """把指定（或全部已同步的）媒体库恢复为飞牛默认拼图封面。"""
         with self._sync_lock:
             media = self._media(self._cfg())
+            if not media.token:
+                return {"ok": False, "restored": [],
+                        "errors": [{"guid": guid, "error": "尚未获得飞牛影视凭据"}]}
             synced = dict(_store.patch_state(self.meta.id).get("synced") or {})
             targets = [guid] if guid else list(synced)
             restored: list[str] = []
@@ -236,7 +262,7 @@ class LibraryCoverSync(Patch):
         cfg = self._cfg(ctx)
         if not str(cfg.get("emby_url") or "").strip() or not str(cfg.get("emby_token") or "").strip():
             return ApplyResult(ok=False, message="请先在「设置」中填写 Emby 地址与 API Key")
-        media = self._media(cfg)
+        media = self._media(cfg, wait_discovery=True, persist_token=not ctx.dry_run)
         if not media.token:
             return ApplyResult(ok=False, message="尚未获得飞牛影视凭据，请先在「设置」中登录或填写 Token")
         if defer_initial_sync() and not ctx.dry_run:
@@ -245,20 +271,28 @@ class LibraryCoverSync(Patch):
             self._start_worker()
             return ApplyResult(ok=True, message="媒体库封面同步已启用",
                                actions=["首轮同步推迟到服务启动后在后台进行"])
-        try:
-            plan = self.build_plan(cfg, media, self._emby(cfg))
-        except Exception as exc:
-            return ApplyResult(ok=False, message=str(exc))
         labels = {"upload": "将同步", "unchanged": "无变化", "skip": "跳过"}
-        actions = [f"{i['title']}：{labels[i['action']]}（{i['reason']}）" for i in plan["items"]]
-        warnings = []
-        if plan["unmatched_emby"]:
-            warnings.append("Emby 中这些库在飞牛里没有同名库：" + "、".join(plan["unmatched_emby"]))
         if ctx.dry_run:
+            try:
+                plan = self.build_plan(cfg, media, self._emby(cfg))
+            except Exception as exc:
+                return ApplyResult(ok=False, message=str(exc))
+            actions = [f"{i['title']}：{labels[i['action']]}（{i['reason']}）" for i in plan["items"]]
+            warnings = []
+            if plan["unmatched_emby"]:
+                warnings.append("Emby 中这些库在飞牛里没有同名库：" + "、".join(plan["unmatched_emby"]))
             actions.append("（预演模式）以上仅为匹配计划，不会下载、上传或修改任何封面")
             return ApplyResult(ok=True, message="预演完成", actions=actions, warnings=warnings)
         _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-        result = self.sync_once()
+        try:
+            result = self.sync_once()
+        except Exception as exc:
+            return ApplyResult(ok=False, message=str(exc))
+        plan_items = result.get("plan") or []
+        actions = [f"{i['title']}：{labels[i['action']]}（{i['reason']}）" for i in plan_items]
+        warnings = []
+        if result.get("unmatched_emby"):
+            warnings.append("Emby 中这些库在飞牛里没有同名库：" + "、".join(result["unmatched_emby"]))
         self._start_worker()
         if result["errors"]:
             warnings.append("部分媒体库同步失败：" + "；".join(
@@ -336,10 +370,14 @@ class LibraryCoverSync(Patch):
             except Exception as exc:
                 return 200, {"ok": False, "message": str(exc)}
         if method == "POST" and path == "/sync":
+            if not self._sync_lock.acquire(timeout=MANUAL_LOCK_TIMEOUT):
+                return 409, {"ok": False, "message": "正在同步，请稍后再试", "synced": [], "errors": []}
             try:
                 return 200, self.sync_once(force=bool(body.get("force")))
             except Exception as exc:
                 return 200, {"ok": False, "message": str(exc), "synced": [], "errors": []}
+            finally:
+                self._sync_lock.release()
         if method == "POST" and path == "/restore-default":
             return 200, self.restore_default(str(body.get("guid") or ""))
         return None

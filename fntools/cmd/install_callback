@@ -5,7 +5,34 @@ APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
 DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
 LOG="${DATA_DIR}/logs/install.log"
+if [ "${DATA_DIR}" = "/tmp/fntools-dev" ]; then
+    [ -L "${DATA_DIR}" ] && exit 0
+    if [ "$(id -u)" = "0" ]; then
+        if [ -e "${DATA_DIR}" ]; then
+            [ -d "${DATA_DIR}" ] && [ "$(stat -c '%u' "${DATA_DIR}" 2>/dev/null || stat -f '%u' "${DATA_DIR}" 2>/dev/null)" = "0" ] || exit 0
+            chmod 700 "${DATA_DIR}" 2>/dev/null || true
+        else
+            (umask 077 && mkdir -p "${DATA_DIR}") 2>/dev/null || exit 0
+        fi
+    fi
+fi
 mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" 2>/dev/null
+[ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && exit 0
+# 在生命周期锁内刷新安装代次，阻止可能仍在等待中的旧版延迟卸载助手误回滚
+GEN_FILE="${DATA_DIR}/.install_gen"
+LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
+if command -v flock >/dev/null 2>&1; then
+    (
+        if flock -x 9; then
+            printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}"
+        else
+            echo "！无法获取生命周期锁，跳过更新安装代次" >> "${LOG}" 2>&1
+            exit 1
+        fi
+    ) 9>"${LOCK_FILE}" 2>/dev/null || true
+else
+    printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}" 2>/dev/null || true
+fi
 
 # 生命周期脚本 cmd/main 与代码目录在真实布局里是分开的两层（见 upgrade_callback 的说明），
 # 写死其中一种会在另一种布局下静默跳过重启 —— 必须先探测再调用。
@@ -31,6 +58,7 @@ done
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 安装 ====="
     echo "版本       : ${TRIM_APPVER}"
+    echo "APP_STATUS : ${TRIM_APP_STATUS:-（未设置）}"
     echo "运行身份   : ${TRIM_RUN_USERNAME}"
     echo "程序目录   : ${TRIM_APPDEST}"
     echo "代码目录   : ${SERVER_DIR}"

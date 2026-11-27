@@ -48,10 +48,7 @@ class CloudTests(unittest.TestCase):
             _credentials(b'not an audited binary')
 
     def test_signing_binds_path_body_and_time(self):
-        fake = Mock()
-        fake.__enter__ = Mock(return_value=io.BytesIO(b'fake executable'))
-        fake.__exit__ = Mock(return_value=False)
-        with patch.object(Path, 'open', return_value=fake), patch('clients.fn_cloud._credentials', return_value=('test-client','test-material')), patch('clients.fn_cloud.secrets.randbelow', return_value=1), patch('clients.fn_cloud.time.time_ns', return_value=1234000000):
+        with patch.object(self.client, '_cached_credentials', return_value=('test-client','test-material')), patch('clients.fn_cloud.secrets.randbelow', return_value=1), patch('clients.fn_cloud.time.time_ns', return_value=1234000000):
             actual = self.client._sign(b'', '/t/p/original/a.webp')
         digest = hashlib.md5(b'').hexdigest()
         expected = hashlib.md5(f'test-material_/t/p/original/a.webp_100001_1234_{digest}_test-client'.encode()).hexdigest()
@@ -187,7 +184,12 @@ class CloudTests(unittest.TestCase):
         mock_elf += b'%s_%s_%d_%d_%s_%s\x00' + b'nonce=%d&timestamp=%d&sign=%s\x00'
         mock_elf += _OFFICIAL_CLIENT_ID.encode() + b'\x00' + _OFFICIAL_MATERIAL.encode() + b'\x00'
 
-        with patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'open') as mock_open:
+        from types import SimpleNamespace
+        from clients.fn_cloud import _clear_binary_cache
+        _clear_binary_cache()
+        self.addCleanup(_clear_binary_cache)
+        with patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'open') as mock_open, \
+                patch.object(Path, 'stat', return_value=SimpleNamespace(st_mtime_ns=1, st_size=len(mock_elf))):
             mock_open.return_value.__enter__.return_value.read.return_value = mock_elf
             client = FnCloudClient('/mock/trim-media')
             res = client.check_compatibility()

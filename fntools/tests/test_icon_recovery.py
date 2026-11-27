@@ -22,11 +22,57 @@ _IMPORT_ROOT = Path(tempfile.mkdtemp(prefix="fntools-icon-recovery-import-"))
 os.environ["TRIM_PKGVAR"] = str(_IMPORT_ROOT / "var")
 atexit.register(shutil.rmtree, _IMPORT_ROOT, ignore_errors=True)
 
-from core import backup, env, store
+from core import backup, docker_web_mount, env, store
 from patches import compose_icons, docker_icon_manager, fnos_app_icons
 
+
+class _FakeBindMount:
+    def __init__(self):
+        self.mounted: dict[str, Path] = {}
+
+    def is_mounted(self, target: Path) -> bool:
+        return str(target) in self.mounted
+
+    def bind_mount_ro(self, src: Path, target: Path, *, dry_run: bool = False):
+        if dry_run:
+            return True, "dry-run"
+        self.mounted[str(target)] = Path(src)
+        return True, "mounted"
+
+    def bind_umount(self, target: Path, *, dry_run: bool = False):
+        if dry_run:
+            return True, "dry-run"
+        self.mounted.pop(str(target), None)
+        return True, "unmounted"
+
+    def remount_replace(self, src: Path, target: Path, write_fn, *, dry_run: bool = False):
+        if dry_run:
+            return True, "dry-run"
+        self.bind_umount(target)
+        write_fn(src)
+        return self.bind_mount_ro(src, target)
+
 PNG = b"\x89PNG\r\n\x1a\n"
-ORIGINAL, FIRST, SECOND, THIRD, UPGRADED = [PNG + value for value in
+
+
+def _chunk(kind, data):
+    import struct
+    import zlib
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def _png(tag):
+    """结构完整的 1x1 PNG；用 tEXt 块区分内容（写入侧会校验 PNG 完整性）。"""
+    import struct
+    import zlib
+    return (PNG + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+            + _chunk(b"tEXt", b"tag\x00" + tag)
+            + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00"))
+            + _chunk(b"IEND", b""))
+
+
+ORIGINAL, FIRST, SECOND, THIRD, UPGRADED = [_png(value) for value in
     (b"official", b"first", b"second", b"third", b"new-official")]
 
 
@@ -38,6 +84,10 @@ class IconRecoveryTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         runtime = self.root / "runtime"
+        self.fake_bm = _FakeBindMount()
+        docker_html = self.root / "www" / "apps" / "docker" / "index.html"
+        docker_html.parent.mkdir(parents=True)
+        docker_html.write_text("<html><head></head><body></body></html>", encoding="utf-8")
         for obj, name, value in [
             (env, "DATA_ROOT", runtime),
             (env, "BACKUP_DIR", runtime / "backups"),
@@ -48,6 +98,10 @@ class IconRecoveryTests(unittest.TestCase):
             (backup, "_log", MagicMock()),
             (docker_icon_manager, "FNOS_ICONS_DIR", self.root / "docker"),
             (fnos_app_icons, "FNOS_APP_ICONS_DIR", self.root / "apps"),
+            (fnos_app_icons, "_bind_mount", self.fake_bm),
+            (docker_web_mount, "DOCKER_HTML", docker_html),
+            (docker_web_mount, "STATIC_DIR", self.root / "dockermgr_static"),
+            (docker_web_mount, "_bind_mount", self.fake_bm),
         ]:
             self.stack.enter_context(patch.object(obj, name, value))
         self.docker = docker_icon_manager.DockerIconManager()
@@ -99,10 +153,16 @@ class IconRecoveryTests(unittest.TestCase):
         self.assertFalse((self.docker._icons_dir() / "demo.png").exists())
         self.assertEqual(backup.rollback_all(), [])
 
-    def test_apps_repeated_replace_restores_first_original(self):
+    def test_apps_repeated_replace_keeps_original_and_unmounts_on_restore(self):
         first, second = self._app_write(FIRST), self._app_write(SECOND)
-        self.assertEqual(first["backup_id"], second["backup_id"])
+        self.assertTrue(first["mounted"])
+        self.assertTrue(second["mounted"])
+        self.assertTrue(self.fake_bm.is_mounted(self.app_target))
+        self.assertEqual(self.apps._stored_path("trim.docker").read_bytes(), SECOND)
+        self.assertEqual(self.app_target.read_bytes(), ORIGINAL)
         self.assertEqual(self.apps._restore_apps(["trim.docker"])["restored"], 1)
+        self.assertFalse(self.fake_bm.is_mounted(self.app_target))
+        self.assertFalse(self.apps._stored_path("trim.docker").exists())
         self.assertEqual(self.app_target.read_bytes(), ORIGINAL)
         self.assertEqual(backup.rollback_all(), [])
 
@@ -117,30 +177,34 @@ class IconRecoveryTests(unittest.TestCase):
         self.assertTrue(all(r.reverted for r in backup.list_records()))
         self.assertEqual(backup.rollback_all(force=True), [])
 
-    def test_app_write_migrates_legacy_chain(self):
-        records = self._legacy_history(fnos_app_icons.PATCH_ID, self.app_target, (FIRST, SECOND))
-        self.apps._save_assignment("trim.docker", {"backup_id": records[-1].backup_id,
-            "sha256": hashlib.sha256(SECOND).hexdigest()})
-        latest = self._app_write(THIRD)
+    def test_docker_write_migrates_legacy_chain(self):
+        target = self.docker._icons_dir() / "demo.png"
+        target.write_bytes(ORIGINAL)
+        records = self._legacy_history(docker_icon_manager.PATCH_ID, target, (FIRST, SECOND))
+        self.docker._save_assignment("demo", {"file": "demo.png", "backup_id": records[-1].backup_id,
+            "sha256": hashlib.sha256(SECOND).hexdigest(), "existed_before": True})
+        latest = self._docker_write(THIRD)
         self.assertEqual(latest["backup_id"], records[0].backup_id)
-        self.assertEqual(self.apps._restore_apps(["trim.docker"])["restored"], 1)
-        self.assertEqual(self.app_target.read_bytes(), ORIGINAL)
+        self.assertEqual(self.docker._restore_slugs(["demo"])["restored"], 1)
+        self.assertEqual(target.read_bytes(), ORIGINAL)
         self.assertEqual(backup.rollback_all(force=True), [])
 
     def test_legacy_migration_keeps_retryable_baseline_after_drift(self):
-        records = self._legacy_history(fnos_app_icons.PATCH_ID, self.app_target, (FIRST, SECOND))
-        self.apps._save_assignment("trim.docker", {"backup_id": records[-1].backup_id,
-            "sha256": hashlib.sha256(SECOND).hexdigest()})
-        self.app_target.write_bytes(THIRD)
+        target = self.docker._icons_dir() / "demo.png"
+        target.write_bytes(ORIGINAL)
+        records = self._legacy_history(docker_icon_manager.PATCH_ID, target, (FIRST, SECOND))
+        self.docker._save_assignment("demo", {"file": "demo.png", "backup_id": records[-1].backup_id,
+            "sha256": hashlib.sha256(SECOND).hexdigest(), "existed_before": True})
+        target.write_bytes(THIRD)
         for _ in range(2):
-            result = self.apps._restore_apps(["trim.docker"])
+            result = self.docker._restore_slugs(["demo"])
             self.assertEqual(result["restored"], 0)
             self.assertEqual(result["results"][0]["status"], "skipped")
-            self.assertEqual(self.app_target.read_bytes(), THIRD)
-            self.assertEqual(self.apps._assignments()["trim.docker"]["backup_id"], records[0].backup_id)
-        self.app_target.write_bytes(SECOND)
-        self.assertEqual(self.apps._restore_apps(["trim.docker"])["restored"], 1)
-        self.assertEqual(self.app_target.read_bytes(), ORIGINAL)
+            self.assertEqual(target.read_bytes(), THIRD)
+            self.assertEqual(self.docker._assignments()["demo"]["backup_id"], records[0].backup_id)
+        target.write_bytes(SECOND)
+        self.assertEqual(self.docker._restore_slugs(["demo"])["restored"], 1)
+        self.assertEqual(target.read_bytes(), ORIGINAL)
 
     def test_interrupted_legacy_migration_follows_superseded_reference(self):
         target = self.docker._icons_dir() / "demo.png"
@@ -155,30 +219,27 @@ class IconRecoveryTests(unittest.TestCase):
         self.assertEqual(self.docker._restore_slugs(["demo"])["restored"], 1)
         self.assertEqual(target.read_bytes(), ORIGINAL)
 
-    def test_system_upgrade_uses_new_official_baseline(self):
-        old = self._app_write(FIRST)
-        self.app_target.write_bytes(UPGRADED)
-        latest = self._app_write(SECOND)
+    def test_docker_system_upgrade_uses_new_official_baseline(self):
+        target = self.docker._icons_dir() / "demo.png"
+        target.write_bytes(ORIGINAL)
+        old = self._docker_write(FIRST)
+        target.write_bytes(UPGRADED)
+        latest = self._docker_write(SECOND)
         self.assertNotEqual(latest["backup_id"], old["backup_id"])
         self.assertTrue(backup.find_record(old["backup_id"]).reverted)
-        self.assertEqual(self.apps._restore_apps(["trim.docker"])["restored"], 1)
-        self.assertEqual(self.app_target.read_bytes(), UPGRADED)
+        self.assertEqual(self.docker._restore_slugs(["demo"])["restored"], 1)
+        self.assertEqual(target.read_bytes(), UPGRADED)
         self.assertEqual(backup.rollback_all(force=True), [])
 
-    def test_restore_missing_records_upgrade_original(self):
+    def test_apps_restore_missing_remounts_and_keeps_upgraded_underlying_file(self):
         self._app_write(FIRST)
+        self.fake_bm.mounted.clear()
         self.app_target.write_bytes(UPGRADED)
         self.assertEqual(self.apps.restore_missing(), 1)
-        self.assertEqual(self.app_target.read_bytes(), FIRST)
+        self.assertTrue(self.fake_bm.is_mounted(self.app_target))
         self.assertEqual(self.apps._restore_apps(["trim.docker"])["restored"], 1)
+        self.assertFalse(self.fake_bm.is_mounted(self.app_target))
         self.assertEqual(self.app_target.read_bytes(), UPGRADED)
-
-    def test_restore_missing_keeps_original_if_target_was_deleted(self):
-        self._app_write(FIRST)
-        self.app_target.unlink()
-        self.assertEqual(self.apps.restore_missing(), 1)
-        self.assertEqual(self.apps._restore_apps(["trim.docker"])["restored"], 1)
-        self.assertEqual(self.app_target.read_bytes(), ORIGINAL)
 
     def test_missing_backup_does_not_delete_originally_existing_docker_icon(self):
         target = self.docker._icons_dir() / "demo.png"

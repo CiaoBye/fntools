@@ -189,14 +189,11 @@ def cmd_backups(args) -> int:
 
 
 def _rollback_record(bid: str, force: bool) -> int:
-    rec = _backup.find_record(bid)
-    if rec is None:
+    _load()
+    res = _patch.rollback_backup(bid, force=force)
+    if res is None:
         print(_c(f"备份不存在: {bid}", "r"))
         return 1
-    mgr = _backup.BackupManager.__new__(_backup.BackupManager)
-    mgr.record = rec
-    mgr._counter = 0
-    res = mgr.rollback(force=force)
     print(f"还原 {len(res['restored'])} 项，删除 {len(res['removed'])} 项，"
           f"跳过 {len(res['skipped'])} 项，错误 {len(res['errors'])} 项")
     for s in res["skipped"]:
@@ -237,7 +234,15 @@ def cmd_config(args) -> int:
                 print(_c(f"格式错误（应为 key=value）: {pair}", "r"))
                 return 1
             k, v = pair.split("=", 1)
-            updates[k.strip()] = v
+            k = k.strip()
+            # 按默认配置的类型转换：否则 sync_enabled=false 会被存成字符串 "false"（仍为真）
+            try:
+                updates[k] = _store.coerce_config_value(k, v)
+            except _store.ConfigValueError as exc:
+                print(_c(f"配置值无效：{exc}", "r"))
+                return 1
+            if k not in _store.CONFIG.defaults and not isinstance(updates[k], (bool, int, list)):
+                print(_c(f"提示：{k} 不是内置配置项，将按字符串保存", "y"))
         _store.CONFIG.update(updates)
         _log.audit("config.update", detail=",".join(updates.keys()))
         print(f"已更新 {len(updates)} 项配置")
@@ -245,8 +250,8 @@ def cmd_config(args) -> int:
     for k in sorted(cfg):
         v = cfg[k]
         if k in {"emby_token", "media_token", "tmdb_token", "fanart_token",
-                 "webhook_token"} and isinstance(v, str) and v:
-            v = f"{v[:4]}****{v[-4:]}"
+                 "webhook_token", "danmaku_url"} and isinstance(v, str) and v:
+            v = "*" * len(v) if len(v) <= 8 else f"{v[:4]}****{v[-4:]}"
         print(f"  {k} = {v}")
     return 0
 
@@ -365,6 +370,20 @@ def cmd_doctor(args) -> int:
     recs = _backup.list_records()
     pending = [r for r in recs if r.applied and not r.reverted]
     line(True, f"备份记录 {len(recs)} 条，其中待回滚 {len(pending)} 条")
+    interrupted = _backup.interrupted_records()
+    if interrupted:
+        line(False, f"未完成的备份事务 {len(interrupted)} 条（上次操作可能被中断）")
+        for r in interrupted:
+            print(f"      {_c(f'{r.backup_id}  补丁 {r.patch_id}  阶段 {r.phase}  {len(r.items)} 项', 'd')}")
+        problems.append(f"存在 {len(interrupted)} 条未完成的备份事务")
+        hints.append("在面板「备份」页核对这些记录后回滚，或执行 fntools rollback <backup_id>"
+                     "（文件被外部改过时需 --force）")
+    for label, store_obj in (("配置文件", _store.CONFIG), ("状态文件", _store.STATE)):
+        store_obj.all()
+        if store_obj.read_error:
+            line(False, f"{label}不可读，已拒绝覆盖写入", store_obj.read_error)
+            problems.append(f"{label}不可读：{store_obj.read_error}")
+            hints.append(f"检查磁盘，或用 {store_obj.path}.bak 手动恢复{label}")
 
     print()
     if hints:

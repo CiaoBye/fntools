@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app" / "server"))
 from clients.emby import EmbyClient, EmbyItem
+from clients.media import ApiResponse
 from patches import emby_poster_sync as sync
 
 
@@ -46,6 +47,9 @@ class PollRetryTests(unittest.TestCase):
         active = patch.object(sync, "_log")
         active.start()
         self.addCleanup(active.stop)
+        # 两边媒体库目录都能读到但对应不上 → 按全部条目匹配（读取失败则会中止本轮）。
+        self.emby.virtual_folders.return_value = []
+        self.worker._media.return_value.mdb_libraries.return_value = []
         for name, value in (("_retry_at", 0.0), ("_retry_count", 0)):
             active = patch.object(sync.EmbyPosterSync, name, value)
             active.start()
@@ -168,8 +172,16 @@ class PollRetryTests(unittest.TestCase):
         self.cfg["image_types"] = ["Primary", "Backdrop"]
         self.worker.sync_item.return_value = {"synced": ["Primary"], "errors": ["Backdrop: failed"]}
         self.worker.poll_once()
-        self.assertNotIn("0", self.state["emby_tags"])
+        # 按图片类型提交：成功的 Primary 记下新标记，失败的 Backdrop 不确认，条目继续待重试。
+        self.assertEqual(self.state["emby_tags"]["0"]["tags"], {"Primary": "new"})
         self.assertEqual(self.state["poll_pending"], ["0"])
+        self.worker.sync_item.reset_mock()
+        self.worker.sync_item.return_value = {"synced": ["Backdrop"]}
+        self.worker.poll_once()
+        self.assertEqual(self.worker.sync_item.call_args.kwargs["image_types"], ["Backdrop"])
+        self.assertEqual(self.state["emby_tags"]["0"]["tags"],
+                         {"Primary": "new", "Backdrop": "background"})
+        self.assertEqual(self.state["poll_pending"], [])
 
     def test_forced_failure_is_retried_in_default_baseline_mode(self):
         self.items = self.items[:1]
@@ -285,6 +297,236 @@ class PollRetryTests(unittest.TestCase):
         self.items[0].image_tags["Primary"] = "updated"
         self.worker.poll_once(dry_run=True)
         self.assertEqual(self.state, original)
+
+
+class SeasonPosterTests(unittest.TestCase):
+    JPEG = b"\xff\xd8\xff" + b"0" * 32
+
+    def setUp(self):
+        self.worker = sync.EmbyPosterSync()
+        self.cfg = {"image_types": ["Primary"], "first_run_mode": "baseline",
+                    "media_token": "t", "poll_interval": 0}
+        self.series = EmbyItem(id="s", name="现在就出发", item_type="Series",
+                               image_tags={"Primary": "p"})
+        self.state = {"emby_tags": {"s": {"name": "现在就出发", "type": "Series",
+                                          "tags": {"Primary": "p"}}}}
+        self.seasons = [self.season("a", "第 1 季", 1, "t1"), self.season("b", "第 2 季", 2, "t2")]
+        self.emby = Mock()
+        self.emby.items.side_effect = self.scan
+        self.emby.virtual_folders.return_value = []
+        self.emby.download_image.return_value = (self.JPEG, "image/jpeg")
+        self.media = Mock()
+        self.media.mdb_libraries.return_value = []
+        self.media.seasons.return_value = [{"guid": "g1", "season_number": 1},
+                                           {"guid": "g2", "season_number": 2}]
+        self.written = []
+        self.write_result = {"ok": True}
+        def write(media, target, itype, data, cfg, **kwargs):
+            self.write_kwargs = kwargs
+            self.written.append((target["guid"], itype, target["title"]))
+            return dict(self.write_result)
+        for name, kwargs in [("_emby", {"return_value": self.emby}),
+                             ("_media", {"return_value": self.media}),
+                             ("fetch_media_entries", {"return_value": [{"guid": "fn-series"}]}),
+                             ("_match_media_item", {"return_value": ({"guid": "fn-series"}, "")}),
+                             ("_write_image", {"side_effect": write})]:
+            active = patch.object(self.worker, name, **kwargs)
+            active.start()
+            self.addCleanup(active.stop)
+        for active in (patch.object(sync._store.CONFIG, "all", side_effect=lambda: self.cfg),
+                       patch.object(sync._store, "patch_state",
+                                    side_effect=lambda _: copy.deepcopy(self.state)),
+                       patch.object(sync._store, "set_patch_state",
+                                    side_effect=lambda _, **values: self.state.update(values)),
+                       patch.object(sync, "_log"),
+                       patch.object(sync.EmbyPosterSync, "_retry_at", 0.0),
+                       patch.object(sync.EmbyPosterSync, "_retry_count", 0)):
+            active.start()
+            self.addCleanup(active.stop)
+
+    @staticmethod
+    def season(sid, name, number, tag, series="s"):
+        return EmbyItem(id=sid, name=name, item_type="Season", series_id=series,
+                        index_number=number, image_tags={"Primary": tag} if tag else {})
+
+    def scan(self, **kwargs):
+        if kwargs.get("item_types") == "Season":
+            if isinstance(self.seasons, Exception):
+                raise self.seasons
+            return self.seasons
+        return [self.series]
+
+    def baseline(self):
+        self.state["season_tags"] = {s.id: {"name": s.name, "tag": s.tag_of("Primary")}
+                                     for s in self.seasons}
+
+    def test_first_scan_only_records_baseline(self):
+        result = self.worker.poll_once()
+        self.assertTrue(result["season_first_run"])
+        self.assertEqual(self.written, [])
+        self.assertEqual(self.state["season_tags"]["a"],
+                         {"name": "现在就出发 第 1 季", "tag": "t1"})
+        self.seasons[0].image_tags["Primary"] = "t1-new"
+        self.worker.poll_once()
+        self.assertEqual([w[0] for w in self.written], ["g1"])
+
+    def test_first_scan_honours_sync_mode(self):
+        self.cfg["first_run_mode"] = "sync"
+        self.worker.poll_once()
+        self.assertEqual(sorted(w[0] for w in self.written), ["g1", "g2"])
+
+    def test_changed_season_goes_to_matching_season_and_only_once(self):
+        self.baseline()
+        self.seasons[1].image_tags["Primary"] = "t2-new"
+        result = self.worker.poll_once()
+        self.assertEqual(self.written, [("g2", "Primary", "现在就出发 第 2 季")])
+        self.assertEqual(result["synced"], [{"id": "b", "name": "现在就出发 第 2 季",
+                                             "images": ["Primary"]}])
+        self.assertEqual(result["seasons_changed"], 1)
+        self.assertEqual(self.state["season_tags"]["b"]["tag"], "t2-new")
+        self.assertEqual(self.worker.poll_once()["message"], "无变化")
+        self.assertEqual(len(self.written), 1)
+
+    def test_season_missing_on_fnos_is_skipped_without_error_and_retried(self):
+        self.baseline()
+        self.seasons.append(self.season("z", "特别篇", 0, "t0"))
+        result = self.worker.poll_once()
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["seasons_unmatched"], 1)
+        self.assertNotIn("z", self.state["season_tags"])
+        self.media.seasons.return_value.append({"guid": "g0", "season_number": 0})
+        self.worker.poll_once()
+        self.assertEqual([w[0] for w in self.written], ["g0"])
+
+    def test_duplicate_season_numbers_are_never_written(self):
+        self.baseline()
+        self.seasons[0].image_tags["Primary"] = "new"
+        self.media.seasons.return_value.append({"guid": "g1b", "season_number": 1})
+        self.worker.poll_once()
+        self.assertEqual(self.written, [])
+        self.assertEqual(self.state["season_tags"]["a"]["tag"], "t1")
+
+    def test_failed_write_is_reported_and_retried(self):
+        self.baseline()
+        self.seasons[0].image_tags["Primary"] = "new"
+        self.write_result = {"ok": False, "error": "保存失败"}
+        result = self.worker.poll_once()
+        self.assertEqual(result["errors"], [{"id": "a", "name": "现在就出发 第 1 季",
+                                             "error": "Primary: 保存失败"}])
+        self.assertEqual(self.state["season_tags"]["a"]["tag"], "t1")
+        self.write_result = {"ok": True}
+        self.assertEqual(self.worker.poll_once()["errors"], [])
+        self.assertEqual(self.state["season_tags"]["a"]["tag"], "new")
+
+    def test_failed_forced_write_is_retried_by_next_normal_poll(self):
+        self.baseline()
+        active = patch.object(self.worker, "sync_item", return_value={"synced": ["Primary"]})
+        active.start()
+        self.addCleanup(active.stop)
+        self.write_result = {"ok": False, "error": "Invalid Params"}
+        self.assertEqual(len(self.worker.poll_once(force=True, ignore_first_run=True)["errors"]), 2)
+        self.assertEqual(self.state["season_tags"], {})
+        self.write_result = {"ok": True}
+        self.written.clear()
+        self.assertEqual(self.worker.poll_once()["errors"], [])
+        self.assertEqual(sorted(w[0] for w in self.written), ["g1", "g2"])
+        self.assertEqual(self.state["season_tags"]["a"]["tag"], "t1")
+
+    def _many_seasons(self, written):
+        self.seasons = [self.season(str(n), f"第 {n} 季", n, f"t{n}") for n in range(1, 5)]
+        self.media.seasons.return_value = [{"guid": f"g{n}", "season_number": n} for n in range(1, 5)]
+        self.baseline()
+        self.state["locked_targets"] = {f"g{n}": {"name": f"现在就出发 第 {n} 季"} for n in written}
+
+    def test_seasons_missed_by_old_forced_sync_are_retried_once(self):
+        self._many_seasons([1, 2, 3])
+        self.write_result = {"ok": False, "error": "Invalid Params"}
+        self.assertEqual(self.worker.poll_once()["seasons_changed"], 1)
+        self.assertEqual([w[0] for w in self.written], ["g4"])
+        self.assertTrue(self.state["season_retry_repaired"])
+        self.write_result = {"ok": True}
+        self.worker.poll_once()
+        self.assertEqual([w[0] for w in self.written], ["g4", "g4"])
+        self.worker.poll_once()
+        self.assertEqual(len(self.written), 2)
+
+    def test_baseline_only_seasons_are_not_treated_as_missed(self):
+        self._many_seasons([1])
+        self.assertEqual(self.worker.poll_once().get("seasons_changed"), 0)
+        self.assertEqual(self.written, [])
+
+    def test_season_write_limits_credit_roles(self):
+        self.baseline()
+        self.seasons[0].image_tags["Primary"] = "new"
+        self.worker.poll_once()
+        self.assertEqual(self.write_kwargs, {"role_limit": sync.SEASON_CREDIT_ROLE_MAX})
+
+    def test_payload_truncates_only_long_roles_without_touching_source(self):
+        long_role = "Homer Simpson / " * 8
+        detail = {"title": "第 1 季", "posters": "old",
+                  "credits": [{"name": "a", "role": long_role}, {"name": "b", "role": "短"},
+                              {"name": "c"}]}
+        payload = self.worker._build_save_payload("g", "Primary", "h", detail, role_limit=50)
+        self.assertEqual(payload["credits"][0]["role"], long_role[:50].rstrip())
+        self.assertEqual(payload["credits"][0]["name"], "a")
+        self.assertEqual(payload["credits"][1:], detail["credits"][1:])
+        self.assertEqual(detail["credits"][0]["role"], long_role)
+        unchanged = self.worker._build_save_payload("g", "Primary", "h", detail)
+        self.assertEqual(unchanged["credits"], detail["credits"])
+
+    def test_force_resyncs_every_season_with_poster(self):
+        self.baseline()
+        self.seasons.append(self.season("n", "第 3 季", 3, ""))
+        self.worker.poll_once(force=True, ignore_first_run=True)
+        self.assertEqual(sorted(w[0] for w in self.written), ["g1", "g2"])
+
+    def test_season_of_series_outside_scope_is_ignored(self):
+        self.baseline()
+        self.seasons.append(self.season("x", "第 1 季", 1, "t", series="elsewhere"))
+        result = self.worker.poll_once()
+        self.assertEqual(result["seasons_checked"], 2)
+        self.assertEqual(self.written, [])
+
+    def test_failed_or_empty_season_scan_keeps_baseline(self):
+        self.baseline()
+        before = copy.deepcopy(self.state["season_tags"])
+        self.seasons = sync.EmbyFetchError("boom")
+        self.assertIn("boom", str(self.worker.poll_once()["errors"]))
+        self.assertEqual(self.state["season_tags"], before)
+        self.seasons = []
+        self.worker.poll_once()
+        self.assertEqual(self.state["season_tags"], before)
+
+    def test_primary_disabled_skips_seasons(self):
+        self.cfg["image_types"] = ["Backdrop"]
+        self.worker.poll_once()
+        self.assertFalse(any(c.kwargs.get("item_types") == "Season"
+                             for c in self.emby.items.call_args_list))
+
+    def test_dry_run_never_writes_or_commits(self):
+        self.baseline()
+        self.seasons[0].image_tags["Primary"] = "new"
+        result = self.worker.poll_once(dry_run=True)
+        self.assertEqual(result["synced"][0]["images"], ["Primary(dry-run)"])
+        self.assertEqual(self.written, [])
+        self.assertEqual(self.state["season_tags"]["a"]["tag"], "t1")
+
+    def test_media_client_parses_season_list(self):
+        client = sync.MediaClient("http://x", "t")
+        rows = [{"guid": "g", "season_number": 1}]
+        with patch.object(client, "request") as request:
+            request.return_value = sync_api(True, {"data": rows})
+            self.assertEqual(client.seasons("abc"), rows)
+            request.assert_called_once_with("/season/list/abc")
+            request.return_value = sync_api(True, {"data": {"list": rows}})
+            self.assertEqual(client.seasons("abc"), rows)
+            request.return_value = sync_api(False, None, "Invalid Params")
+            with self.assertRaises(RuntimeError):
+                client.seasons("abc")
+
+
+def sync_api(ok, data, error=""):
+    return ApiResponse(ok, 200 if ok else 500, data, error=error)
 
 
 if __name__ == "__main__":

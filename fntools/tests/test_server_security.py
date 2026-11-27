@@ -206,7 +206,8 @@ class ApiAuthTests(unittest.TestCase):
                 patch.object(server._patch, "disable", return_value=Mock(
                     to_dict=lambda: {"ok": False, "message": "partial"})) as disable, \
                 patch.object(server._backup, "rollback_all", return_value=[]), \
-                patch.object(server._store, "patch_state", return_value={"enabled": True}):
+                patch.object(server._store, "patch_state", return_value={"enabled": True}), \
+                patch.object(server._patch._bind_mount, "mounted_targets", return_value=[]):
             h._api("POST", "/api/rollback-all", {})
         disable.assert_called_once_with(patch_obj, force=True)
         self.assertFalse(h.json.call_args.args[1]["ok"])
@@ -242,9 +243,12 @@ class EmbyFailureTests(unittest.TestCase):
     def test_poll_retains_baseline_on_error_or_unexpected_empty_list(self):
         worker = EmbyPosterSync()
         emby = Mock()
+        emby.virtual_folders.return_value = []
+        media = Mock()
+        media.mdb_libraries.return_value = []
         state = {"emby_tags": {"old": {"tags": {"Primary": "old"}}}}
         with patch.object(worker, "_emby", return_value=emby), \
-                patch.object(worker, "_media", return_value=Mock()), \
+                patch.object(worker, "_media", return_value=media), \
                 patch.object(server._store.CONFIG, "all", return_value={}), \
                 patch.object(server._store, "patch_state", return_value=state), \
                 patch.object(server._store, "set_patch_state") as save:
@@ -254,7 +258,11 @@ class EmbyFailureTests(unittest.TestCase):
             emby.items.side_effect = None
             emby.items.return_value = []
             self.assertFalse(worker.poll_once()["ok"])
-            save.assert_not_called()
+            self.assertEqual([call.kwargs for call in save.call_args_list], [
+                {"last_scan_errors": [{"error": "offline"}]},
+                {"last_scan_errors": [{"error": "offline"}]},
+                {"last_scan_errors": [{"error": "Emby 意外返回空媒体库"}]},
+            ])
 
     def test_force_route_does_not_clear_baseline_before_scan(self):
         worker = EmbyPosterSync()

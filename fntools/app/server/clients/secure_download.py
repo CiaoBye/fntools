@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import logging
 import socket
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse, urljoin
@@ -27,10 +29,29 @@ MAX_REDIRECTS = 3
 DOWNLOAD_TIMEOUT = 15.0
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _USER_AGENT = "FnTools/1.0 (icon fetcher)"
+_NAT64_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
 
 
 class DownloadError(RuntimeError):
     pass
+
+
+def _check_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+                     host: str, raw: str) -> None:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            _check_public_ip(addr.ipv4_mapped, host, raw)
+            return
+        if (addr.sixtofour is not None or addr.teredo is not None
+                or addr.is_site_local or any(addr in net for net in _NAT64_NETS)):
+            raise DownloadError(f"目标地址不是公网地址，已拒绝：{host} -> {raw}")
+    if (addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_reserved or addr.is_unspecified or addr.is_multicast
+            or not addr.is_global):
+        raise DownloadError(f"目标地址不是公网地址，已拒绝：{host} -> {raw}")
 
 
 def _public_addresses(host: str, port: int) -> list:
@@ -48,16 +69,13 @@ def _public_addresses(host: str, port: int) -> list:
             addr = ipaddress.ip_address(raw)
         except ValueError as exc:
             raise DownloadError(f"解析到非法地址：{raw}") from exc
-        if not addr.is_global or addr.is_multicast:
-            raise DownloadError(f"目标地址不是公网地址，已拒绝：{host} -> {raw}")
-        # IPv6 额外排除唯一本地地址
-        if isinstance(addr, ipaddress.IPv6Address) and addr.is_site_local:
-            raise DownloadError(f"目标地址不是公网地址，已拒绝：{host} -> {raw}")
+        _check_public_ip(addr, host, raw)
     # IPv4 优先，保留同一次已校验解析里的 IPv6 作为兜底。
     return sorted(infos, key=lambda info: info[0] != socket.AF_INET)
 
 
-def _validate(url: str, *, allow_http: bool) -> tuple[str, str, list]:
+def _validate(url: str, *, allow_http: bool,
+              allowed_hosts: set[str] | frozenset[str] | None = None) -> tuple[str, str, list]:
     try:
         parsed = urlparse(url)
         port = parsed.port
@@ -67,13 +85,17 @@ def _validate(url: str, *, allow_http: bool) -> tuple[str, str, list]:
         raise DownloadError("只支持 https 直链（http 需在设置里显式放行）")
     if parsed.scheme == "http" and not allow_http:
         raise DownloadError("出于安全考虑只接受 https 直链")
-    host = parsed.hostname or ""
+    host = (parsed.hostname or "").lower()
     if not host:
         raise DownloadError("直链缺少主机名")
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise DownloadError(f"目标主机不在允许列表中：{host}")
     if parsed.username or parsed.password:
         raise DownloadError("图片直链不能包含账号密码")
     if port is not None and port not in (80, 443):
         raise DownloadError("只允许 80 / 443 端口")
+    if (parsed.scheme == "http" and port == 443) or (parsed.scheme == "https" and port == 80):
+        raise DownloadError("协议与端口不匹配")
     addresses = _public_addresses(host, port or (443 if parsed.scheme == "https" else 80))
     return url, host, addresses
 
@@ -84,35 +106,62 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def download_image(url: str, *, allow_http: bool = False,
-                   proxy_url: str = "") -> bytes:
-    """下载并校验一张 PNG，返回字节。失败抛 DownloadError。"""
+                   proxy_url: str = "",
+                   timeout: float | None = None,
+                   deadline: float | None = None,
+                   allowed_hosts: set[str] | frozenset[str] | None = None,
+                   require_png: bool = True,
+                   max_bytes: int | None = None,
+                   user_agent: str = _USER_AGENT,
+                   accept: str = "image/png,image/*") -> bytes:
+    """下载并校验一张图片（默认 PNG），返回字节。失败抛 DownloadError。"""
     current = (url or "").strip()
+    limit = MAX_ICON_BYTES if max_bytes is None else max_bytes
+    base_timeout = DOWNLOAD_TIMEOUT if timeout is None else max(0.2, float(timeout))
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + base_timeout * (MAX_REDIRECTS + 1))
 
     for _hop in range(MAX_REDIRECTS + 1):
-        current, host, addresses = _validate(current, allow_http=allow_http)
+        remaining = eff_deadline - time.monotonic()
+        if remaining <= 0:
+            raise DownloadError("下载超时")
+        current, host, addresses = _validate(current, allow_http=allow_http,
+                                             allowed_hosts=allowed_hosts)
         req = urllib.request.Request(current, headers={
-            "User-Agent": _USER_AGENT, "Accept": "image/png,image/*"})
+            "User-Agent": user_agent, "Accept": accept})
         try:
             opener = http_ipv4.build_pinned_opener(
                 host, addresses, proxy_url, extra_handlers=[_NoRedirect()])
-            with opener.open(req, timeout=DOWNLOAD_TIMEOUT) as resp:
+            hop_timeout = max(0.2, min(base_timeout, remaining))
+            with opener.open(req, timeout=hop_timeout) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 declared = resp.headers.get("Content-Length")
-                if declared and declared.isdigit() and int(declared) > MAX_ICON_BYTES:
-                    raise DownloadError("图片体积超过 5 MB 上限")
+                if declared and declared.isdigit() and int(declared) > limit:
+                    raise DownloadError("图片体积超过上限")
+                raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+                sock_obj = getattr(raw_sock, "_sock", None)
                 chunks: list[bytes] = []
                 total = 0
                 while True:
+                    rem_read = eff_deadline - time.monotonic()
+                    if rem_read <= 0:
+                        raise DownloadError("下载超时")
+                    if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                        try:
+                            sock_obj.settimeout(max(0.1, min(base_timeout, rem_read)))
+                        except OSError:
+                            pass
                     chunk = resp.read(64 * 1024)
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > MAX_ICON_BYTES:
-                        raise DownloadError("图片体积超过 5 MB 上限")
+                    if total > limit:
+                        raise DownloadError("图片体积超过上限")
                     chunks.append(chunk)
                 data = b"".join(chunks)
-                if ctype and "image" not in ctype:
+                if require_png and ctype and "image" not in ctype:
                     raise DownloadError(f"返回内容不是图片（Content-Type: {ctype}）")
+        except DownloadError:
+            raise
         except urllib.error.HTTPError as exc:
             try:
                 if exc.code in (301, 302, 303, 307, 308):
@@ -124,12 +173,12 @@ def download_image(url: str, *, allow_http: bool = False,
                 raise DownloadError(f"下载失败：HTTP {exc.code}") from exc
             finally:
                 exc.close()
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             raise DownloadError(f"下载失败：{exc}") from exc
 
         if not data:
             raise DownloadError("下载内容为空")
-        if data[:8] != _PNG_MAGIC:
+        if require_png and data[:8] != _PNG_MAGIC:
             raise DownloadError("下载内容不是 PNG 图片（仅支持 PNG）")
         return data
 

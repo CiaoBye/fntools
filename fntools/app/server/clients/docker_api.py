@@ -12,12 +12,16 @@ fnOS 的 Docker 界面按「镜像 slug」构造图标地址 `/docker/images/<sl
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import logging
 import re
 import socket
+import tarfile
+import threading
+import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 LOG = logging.getLogger("fntools.docker")
 
@@ -41,6 +45,11 @@ def image_slug(image: str) -> str:
         ghcr.io/sagernet/sing-box:v1.9 -> ghcr.io_sagernet_sing-box
 
     镜像字段为 sha256 ID 或空时返回空串，由调用方回退到容器名。
+
+    未实机验证的两种情形（本机没有对应镜像，飞牛实际规则未知，暂不改动）：
+      * 带端口的私有仓库 ``reg:5000/a/b:tag`` 目前得到 ``reg5000_a_b``（冒号被丢弃）；
+      * 镜像字段为 ``sha256:...`` 时回退到容器名（见 ContainerInfo.slug）。
+    若将来拿到飞牛在这两种情形下实际请求的 ``/docker/images/<slug>.png``，再据此修正。
     """
     if not image or not isinstance(image, str):
         return ""
@@ -110,6 +119,10 @@ class ContainerInfo:
     compose_project: str = ""
     compose_service: str = ""
     labels: dict[str, str] = field(default_factory=dict)
+    ports: list[dict[str, Any]] = field(default_factory=list)
+    network_mode: str = ""
+    container_ips: list[str] = field(default_factory=list)
+    image_id: str = ""
 
     @property
     def short_id(self) -> str:
@@ -117,7 +130,10 @@ class ContainerInfo:
 
     @property
     def slug(self) -> str:
-        """fnOS 原生图标文件名主干（镜像 slug，缺失时回退容器名）。"""
+        """fnOS 原生图标文件名主干（镜像 slug，缺失时回退容器名）。
+
+        回退容器名这一步未实机验证（见 image_slug 的说明）。
+        """
         return image_slug(self.image) or safe_icon_stem(self.name)
 
     def to_dict(self) -> dict[str, Any]:
@@ -131,6 +147,8 @@ class ContainerInfo:
             "created": self.created,
             "compose_project": self.compose_project,
             "compose_service": self.compose_service,
+            "ports": self.ports,
+            "network_mode": self.network_mode,
         }
 
 
@@ -202,6 +220,36 @@ class DockerClient:
                 name = str(names[0]).lstrip("/")
             if not name:
                 name = str(item.get("Id", ""))[:12]
+            raw_ports = item.get("Ports") or []
+            ports: list[dict[str, Any]] = []
+            if isinstance(raw_ports, list):
+                for p in raw_ports:
+                    if not isinstance(p, dict):
+                        continue
+                    ptype = str(p.get("Type") or "tcp").lower()
+                    if ptype != "tcp":
+                        continue
+                    priv = int(p.get("PrivatePort") or 0)
+                    pub = int(p.get("PublicPort") or 0)
+                    if priv <= 0 and pub <= 0:
+                        continue
+                    ports.append({
+                        "ip": str(p.get("IP") or ""),
+                        "private_port": priv,
+                        "public_port": pub,
+                        "type": ptype,
+                    })
+            host_cfg = item.get("HostConfig") or {}
+            network_mode = str(host_cfg.get("NetworkMode") or "") if isinstance(host_cfg, dict) else ""
+            net_settings = item.get("NetworkSettings") or {}
+            networks = net_settings.get("Networks") if isinstance(net_settings, dict) else None
+            container_ips: list[str] = []
+            if isinstance(networks, dict):
+                for net in networks.values():
+                    if isinstance(net, dict):
+                        ip = str(net.get("IPAddress") or "").strip()
+                        if ip and ip not in container_ips:
+                            container_ips.append(ip)
             out.append(ContainerInfo(
                 id=str(item.get("Id", "")),
                 name=name,
@@ -212,9 +260,165 @@ class DockerClient:
                 compose_project=str(labels.get("com.docker.compose.project", "")),
                 compose_service=str(labels.get("com.docker.compose.service", "")),
                 labels={str(k): str(v) for k, v in labels.items()},
+                ports=ports,
+                network_mode=network_mode,
+                container_ips=container_ips,
+                image_id=str(item.get("ImageID", "")),
             ))
         out.sort(key=lambda c: (c.compose_project.lower(), c.name.lower()))
         return out
+
+    def inspect_container(self, container_id: str) -> dict[str, Any]:
+        """只读获取单个容器详情（用于 host 网络模式解析暴露端口等）。"""
+        cid = urllib.parse.quote(str(container_id or "").strip(), safe="")
+        if not cid:
+            raise DockerUnavailable("缺少容器 ID")
+        raw = self._get(f"/containers/{cid}/json")
+        if not isinstance(raw, dict):
+            raise DockerUnavailable("Docker 容器详情格式异常")
+        return raw
+
+    def read_container_file(
+        self,
+        container_id: str,
+        file_path: str,
+        *,
+        max_bytes: int = 5 * 1024 * 1024,
+        timeout: float | None = None,
+    ) -> bytes | None:
+        """只读读取容器内单个常规文件（拒绝目录/软链，严格遵守剩余超时与字节上限）。"""
+        import base64 as _b64
+        import posixpath as _posixpath
+        import time as _time
+
+        cid = urllib.parse.quote(str(container_id or "").strip(), safe="")
+        clean_path = str(file_path or "").strip()
+        if not cid or not clean_path.startswith("/") or clean_path.endswith("/") or "\x00" in clean_path:
+            return None
+        expected_base = _posixpath.basename(clean_path)
+        if not expected_base or expected_base in {".", ".."}:
+            return None
+        eff_timeout = max(0.1, float(self.timeout if timeout is None else min(self.timeout, timeout)))
+        deadline = _time.monotonic() + eff_timeout
+        query = urllib.parse.urlencode({"path": clean_path})
+        conn = _UnixHTTPConnection(self.socket_path, eff_timeout)
+        try:
+            conn.request("GET", f"/containers/{cid}/archive?{query}",
+                         headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return None
+            # 优先核对 Docker 返回的目标路径 stat 头：目录/符号链接直接拒绝
+            stat_hdr = resp.getheader("X-Docker-Container-Path-Stat") if hasattr(resp, "getheader") else None
+            if stat_hdr:
+                try:
+                    pstat = json.loads(_b64.b64decode(stat_hdr).decode("utf-8", "ignore"))
+                    if isinstance(pstat, dict):
+                        mode_val = int(pstat.get("mode") or 0)
+                        # Go os.FileMode: ModeDir=1<<31, ModeSymlink=1<<27; POSIX: S_IFDIR=0o040000, S_IFLNK=0o120000
+                        if (mode_val & (1 << 31)) or (mode_val & (1 << 27)) or ((mode_val & 0o170000) in (0o040000, 0o120000)):
+                            return None
+                        if isinstance(pstat.get("size"), int) and pstat["size"] > max_bytes:
+                            return None
+                except Exception:  # noqa: BLE001
+                    pass
+            # tar 头 + 文件体 + 尾部补零，放宽一点封装开销
+            limit = max_bytes + 64 * 1024
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                rem = deadline - _time.monotonic()
+                if rem <= 0:
+                    return None
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(rem)
+                    except OSError:
+                        pass
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    return None
+                chunks.append(chunk)
+            raw_tar = b"".join(chunks)
+        except (OSError, TimeoutError):
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as tf:
+                members = tf.getmembers()
+                # 单个普通文件的 archive 必须恰好只含唯一一个同名常规文件成员，绝不把目录首个子文件当目标
+                if len(members) != 1:
+                    return None
+                member = members[0]
+                if not member.isfile():
+                    return None
+                mname = str(member.name or "").lstrip("./")
+                if "/" in mname or mname != expected_base:
+                    return None
+                if member.size <= 0 or member.size > max_bytes:
+                    return None
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    return None
+                data = extracted.read(max_bytes + 1)
+                return data if len(data) <= max_bytes else None
+        except (tarfile.TarError, OSError, EOFError):
+            return None
+
+    def iter_container_start_events(
+        self,
+        stop_event: threading.Event,
+        *,
+        read_timeout: float = 10.0,
+    ) -> Iterator[dict[str, Any]]:
+        """监听 Docker 容器启动事件流（只读长连接，支持 stop_event 中断）。"""
+        filters = json.dumps({"type": ["container"], "event": ["start"]})
+        query = urllib.parse.urlencode({"filters": filters})
+        conn = _UnixHTTPConnection(self.socket_path, timeout=read_timeout)
+        try:
+            conn.request("GET", f"/events?{query}", headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise DockerUnavailable(f"Docker events 返回 {resp.status}")
+            buf = b""
+            while not stop_event.is_set():
+                try:
+                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 1024 * 1024:
+                    buf = buf[-65536:]
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        evt = json.loads(line.decode("utf-8", "ignore"))
+                    except ValueError:
+                        continue
+                    if isinstance(evt, dict):
+                        yield evt
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
+            raise DockerUnavailable(f"无法连接 Docker events：{exc}") from exc
+        except OSError as exc:
+            if not stop_event.is_set():
+                raise DockerUnavailable(f"Docker events 连接断开：{exc}") from exc
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def list_images(self) -> list[dict[str, Any]]:
         """列出本地镜像（用于「本地镜像」视图与 slug 对照）。"""
@@ -226,16 +430,19 @@ class DockerClient:
             if not isinstance(item, dict):
                 continue
             tags = [str(t) for t in (item.get("RepoTags") or []) if t]
-            primary = ""
-            for tag in tags:
-                if tag != "<none>:<none>":
-                    primary = tag
-                    break
+            valid_tags = [t for t in tags if t != "<none>:<none>"]
+            primary = valid_tags[0] if valid_tags else ""
+            slugs: list[str] = []
+            for tag in valid_tags:
+                s = image_slug(tag)
+                if s and s not in slugs:
+                    slugs.append(s)
             out.append({
                 "id": str(item.get("Id", ""))[:12],
                 "tags": tags,
                 "primary_tag": primary,
                 "slug": image_slug(primary),
+                "slugs": slugs,
                 "size": int(item.get("Size") or 0),
             })
         out.sort(key=lambda i: i["primary_tag"].lower())

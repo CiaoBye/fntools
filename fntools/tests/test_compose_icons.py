@@ -1,8 +1,4 @@
-"""Compose 项目图标补丁的单元测试。
-
-覆盖：项目清单读取、注入与精确还原（往返必须与原文逐字节一致）、
-图标写入与还原、map 下发、以及「注入缺失」的健康提示。
-"""
+"""Compose 项目图标补丁的单元测试（docker_web_mount + bind_mount_ro 架构）。"""
 
 from __future__ import annotations
 
@@ -14,7 +10,9 @@ import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 _SERVER = Path(__file__).resolve().parent.parent / "app" / "server"
 if str(_SERVER) not in sys.path:
@@ -24,6 +22,7 @@ _TMP = Path(tempfile.mkdtemp(prefix="fntools-compose-icons-"))
 os.environ["TRIM_PKGVAR"] = str(_TMP / "var")
 atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 
+from core import docker_web_mount  # noqa: E402
 from core import patch as _patch  # noqa: E402
 from core import store as _store  # noqa: E402
 from patches import compose_icons as m  # noqa: E402
@@ -32,7 +31,6 @@ PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
 
-#: 一个最小但结构真实的飞牛 Docker 页面
 FAKE_INDEX = (
     '<!doctype html><html><head><meta charset="utf-8">'
     '<script type="module" src="./assets/index-abc.js"></script></head>'
@@ -40,12 +38,44 @@ FAKE_INDEX = (
 )
 
 
+class _FakeBindMount:
+    def __init__(self):
+        self.mounted: dict[str, Path] = {}
+        self.events: list[tuple[str, str]] = []
+
+    def is_mounted(self, target: Path) -> bool:
+        return str(target) in self.mounted
+
+    def bind_mount_ro(self, src: Path, target: Path, *, dry_run: bool = False):
+        if dry_run:
+            return True, "dry-run"
+        self.events.append(("bind_mount_ro", str(target)))
+        self.mounted[str(target)] = Path(src)
+        return True, "mounted"
+
+    def bind_umount(self, target: Path, *, dry_run: bool = False):
+        if dry_run:
+            return True, "dry-run"
+        self.events.append(("bind_umount", str(target)))
+        self.mounted.pop(str(target), None)
+        return True, "unmounted"
+
+    def remount_replace(self, src: Path, target: Path, write_fn, *, dry_run: bool = False):
+        if dry_run:
+            return True, "dry-run"
+        self.bind_umount(target)
+        write_fn(src)
+        return self.bind_mount_ro(src, target)
+
+
 class ComposeInjectTest(unittest.TestCase):
     def setUp(self):
         self.root = _TMP / f"case-{self._testMethodName}"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.index = self.root / "index.html"
+        self.index = self.root / "www" / "apps" / "docker" / "index.html"
+        self.index.parent.mkdir(parents=True, exist_ok=True)
         self.index.write_text(FAKE_INDEX, encoding="utf-8")
+        self.static_dir = self.root / "dockermgr" / "images" / "fntools-docker"
         self.conf = self.root / "dockermgr.conf"
         self.conf.write_text(json.dumps({
             "projects": [
@@ -54,20 +84,24 @@ class ComposeInjectTest(unittest.TestCase):
                 {"name": "bad/name", "folder": "/x"},
             ]
         }), encoding="utf-8")
-        self._orig_index = m.FNOS_DOCKER_INDEX
-        self._orig_conf = m.DOCKERMGR_CONF
-        self._orig_data = m._env.DATA_ROOT
-        m.FNOS_DOCKER_INDEX = self.index
-        m.DOCKERMGR_CONF = self.conf
-        m._env.DATA_ROOT = _TMP / "var"
+        self.fake_bm = _FakeBindMount()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        runtime = self.root / "var"
+        for obj, attr, val in [
+            (m._env, "DATA_ROOT", runtime),
+            (m, "FNOS_DOCKER_INDEX", self.index),
+            (m, "DOCKERMGR_CONF", self.conf),
+            (docker_web_mount, "DOCKER_HTML", self.index),
+            (docker_web_mount, "STATIC_DIR", self.static_dir),
+            (docker_web_mount, "_bind_mount", self.fake_bm),
+            (_store.STATE, "path", runtime / "state.json"),
+            (_store.CONFIG, "path", runtime / "config.json"),
+        ]:
+            self.stack.enter_context(patch.object(obj, attr, val))
         self.patch = m.ComposeIcons()
-        # 状态是全局的（同一份 state.json），用例之间必须隔离
         _store.set_patch_state(m.PATCH_ID, assignments={}, enabled=False)
-
-    def tearDown(self):
-        m.FNOS_DOCKER_INDEX = self._orig_index
-        m.DOCKERMGR_CONF = self._orig_conf
-        m._env.DATA_ROOT = self._orig_data
+        _store.set_patch_state("docker-icon-manager", enabled=False)
 
     # ---- 项目清单 -----------------------------------------------------------
     def test_projects_from_config(self):
@@ -83,104 +117,80 @@ class ComposeInjectTest(unittest.TestCase):
             self.assertEqual(m.safe_project(bad), "", bad)
 
     def test_missing_config_is_empty_not_crash(self):
-        m.DOCKERMGR_CONF = self.root / "not-there.json"
-        try:
+        with patch.object(m, "DOCKERMGR_CONF", self.root / "not-there.json"):
             self.assertEqual(self.patch._projects(), [])
-        finally:
-            m.DOCKERMGR_CONF = self.conf
 
-    # ---- 注入与还原 ---------------------------------------------------------
-    def test_inject_and_revert_is_byte_identical(self):
-        ctx = _patch.build_ctx(self.patch, with_backup=True)
+    # ---- 只读挂载与卸载（零写入 /usr/trim/www） -------------------------------
+    def test_apply_mounts_ro_without_modifying_original_html(self):
+        ctx = _patch.build_ctx(self.patch, with_backup=False)
         result = self.patch.apply(ctx)
         self.assertTrue(result.ok, result.message)
-        injected = self.index.read_text(encoding="utf-8")
-        self.assertIn(m.MARKER_START, injected)
-        self.assertIn("compose-icons/script.js", injected)
-        self.assertIn("</head>", injected, "注入不应破坏 </head>")
-
+        self.assertEqual(self.index.read_text(encoding="utf-8"), FAKE_INDEX,
+                         "只读挂载模式绝对不能写底层 /usr/trim/www 文件")
+        self.assertTrue(self.fake_bm.is_mounted(self.index))
+        mounted_copy = self.fake_bm.mounted[str(self.index)]
+        self.assertIn("/docker/images/fntools-docker/patch.js",
+                      mounted_copy.read_text(encoding="utf-8"))
+        self.assertTrue((self.static_dir / "patch.js").is_file())
+        self.assertTrue((self.static_dir / "map.json").is_file())
         self.assertEqual(self.patch.verify(ctx), (True, ""))
+
         self.assertTrue(self.patch.revert(ctx).ok)
-        after = self.index.read_text(encoding="utf-8")
-        self.assertEqual(after, FAKE_INDEX, "还原后必须与原文逐字节一致")
-        self.assertNotIn(m.MARKER_START, after)
+        self.assertFalse(self.fake_bm.is_mounted(self.index))
+        self.assertEqual(self.index.read_text(encoding="utf-8"), FAKE_INDEX)
 
-    def test_apply_is_idempotent(self):
-        ctx = _patch.build_ctx(self.patch, with_backup=True)
+    def test_apply_is_idempotent_without_remount_when_unchanged(self):
+        ctx = _patch.build_ctx(self.patch, with_backup=False)
+        self.assertTrue(self.patch.apply(ctx).ok)
+        mount_calls_1 = len(self.fake_bm.events)
+        self.assertTrue(self.patch.apply(ctx).ok)
+        self.assertEqual(len(self.fake_bm.events), mount_calls_1,
+                         "patch.js 未变化时不应反复 remount")
+
+    def test_check_reports_unmounted_and_supported(self):
+        ctx = _patch.build_ctx(self.patch, with_backup=False)
         self.patch.apply(ctx)
-        once = self.index.read_text(encoding="utf-8")
-        second = self.patch.apply(ctx)
-        self.assertTrue(second.ok)
-        self.assertEqual(self.index.read_text(encoding="utf-8"), once,
-                         "重复 apply 不应叠加注入")
+        st = self.patch.check(ctx)
+        self.assertTrue(st.details["mounted"])
+        self.assertEqual(st.details["support_level"], "supported")
+        self.assertEqual(st.details["mount_mode"], "bind_ro")
 
-    def test_strip_keeps_other_changes(self):
-        text = f"<html><head>{m.MARKER_START}<script>x</script>{m.MARKER_END}<title>t</title></head></html>"
-        stripped = m.strip_marker(text)
-        self.assertEqual(stripped, "<html><head><title>t</title></head></html>")
-
-    def test_check_reports_missing_injection(self):
-        from core import store as _store
-        ctx = _patch.build_ctx(self.patch, with_backup=True)
-        self.patch.apply(ctx)
-        _store.set_patch_state(m.PATCH_ID, enabled=True)
-        self.assertTrue(self.patch.check(ctx).details["injected"])
-        # 模拟飞牛升级覆盖了页面
-        self.index.write_text(FAKE_INDEX, encoding="utf-8")
+        # 模拟重启后挂载消失
+        self.fake_bm.mounted.clear()
         status = self.patch.check(ctx)
-        self.assertFalse(status.details["injected"])
+        self.assertFalse(status.details["mounted"])
         self.assertFalse(status.healthy)
-        self.assertIn("还原", status.message, "应如实说明被飞牛还原")
+        self.assertIn("挂载", status.message)
 
-    def test_reinject_is_manual_only(self):
-        """_reinject 只作为显式工具保留：不再有守护线程自动反复重写。
+        # on_start 自动恢复挂载
+        self.patch.on_start(ctx)
+        self.assertTrue(self.fake_bm.is_mounted(self.index))
 
-        实测飞牛会在约 10 秒内还原 www，自动重写会变成「写→还原」拉锯，
-        并让飞牛反复重建 www（前端会「连接已断开」）。
-        """
-        import inspect
-        src = inspect.getsource(m.ComposeIcons)
-        self.assertNotIn("_watch_loop", src, "不应再有自动重写守护")
-        self.assertNotIn("_ensure_watch", src)
-        # on_start 必须是空实现
-        ctx = _patch.build_ctx(self.patch, with_backup=True)
-        self.assertIsNone(self.patch.on_start(ctx))
+    # ---- 图标写入不触发重挂 HTML --------------------------------------------
+    def test_write_then_restore_icon_updates_map_without_remount(self):
+        ctx = _patch.build_ctx(self.patch, with_backup=False)
+        self.assertTrue(self.patch.apply(ctx).ok)
+        events_after_apply = len(self.fake_bm.events)
 
-    def test_reinject_still_works_when_called(self):
-        """显式调用时仍能把注入写回（未来配合归档方案使用）。"""
-        from core import store as _store
-        ctx = _patch.build_ctx(self.patch, with_backup=True)
-        self.patch.apply(ctx)
-        _store.set_patch_state(m.PATCH_ID, enabled=True)
-        self.index.write_text(FAKE_INDEX, encoding="utf-8")   # 系统重建
-        self.assertFalse(self.patch._injected())
-        self.assertTrue(self.patch._reinject())
-        self.assertTrue(self.patch._injected())
-        self.assertTrue(self.patch.check(ctx).details["injected"])
-        # 图标设置不受影响（存在 FnTools 数据目录，不在 www 里）
         self.patch._write_icon("emby", PNG_BYTES, source="hd", name="emby-1")
-        self.assertEqual(self.patch._api_map()[1]["count"], 1)
-
-    # ---- 图标 ---------------------------------------------------------------
-    def test_write_then_restore_icon(self):
-        self.patch._write_icon("emby", PNG_BYTES, source="hd", name="emby-1")
-        target = self.patch._icon_path("emby")
-        self.assertTrue(target.exists())
-        code, data = self.patch._api_map()
-        self.assertEqual(code, 200)
-        self.assertIn("emby", data["projects"])
-        self.assertIn("source=compose", data["projects"]["emby"])
+        self.assertTrue(self.patch._icon_path("emby").exists())
+        self.assertTrue((self.static_dir / "compose" / "emby.png").is_file())
+        self.assertEqual(len(self.fake_bm.events), events_after_apply,
+                         "换图标仅更新 map.json 与 PNG，不应重挂 HTML")
+        map_data = json.loads((self.static_dir / "map.json").read_text(encoding="utf-8"))
+        self.assertIn("emby", map_data["compose"])
 
         code, res = self.patch._api_restore({"project": "emby"})
+        self.assertEqual(code, 200)
         self.assertEqual(res["restored"], 1)
-        self.assertFalse(target.exists())
-        self.assertEqual(self.patch._api_map()[1]["count"], 0)
+        self.assertFalse((self.static_dir / "compose" / "emby.png").exists())
+        map_after = json.loads((self.static_dir / "map.json").read_text(encoding="utf-8"))
+        self.assertNotIn("emby", map_after["compose"])
 
     def test_map_only_lists_existing_icons(self):
         self.patch._write_icon("emby", PNG_BYTES, source="hd", name="x")
-        self.patch._icon_path("emby").unlink()   # 记录还在但文件没了
-        self.assertEqual(self.patch._api_map()[1]["count"], 0,
-                         "文件不存在时不应下发映射")
+        self.patch._icon_path("emby").unlink()
+        self.assertEqual(self.patch._api_map()[1]["count"], 0)
 
     def test_reject_unknown_project_and_bad_icon(self):
         with self.assertRaises(ValueError):
@@ -199,10 +209,9 @@ class ComposeInjectTest(unittest.TestCase):
     def test_script_is_served_for_js_route(self):
         code, body = self.patch.handle_request("GET", "/script.js", {})
         self.assertEqual(code, 200)
-        self.assertIn("/api/patch-custom/compose-icons", body)
-        self.assertIn("'/map'", body)
+        self.assertIn("PREFIX = '/docker/images/fntools-docker'", body)
+        self.assertIn("MAP_URL = PREFIX + '/map.json'", body)
         self.assertIn("MutationObserver", body)
-        self.assertIn('img[src*="project-"]', body, "应只认默认项目图的 img")
 
 
 class ComposeMetaTest(unittest.TestCase):
@@ -211,19 +220,13 @@ class ComposeMetaTest(unittest.TestCase):
         p = _patch.get(m.PATCH_ID)
         self.assertIsNotNone(p, "Compose 图标补丁应已注册")
         self.assertEqual(p.meta.group, "docker")
-        self.assertFalse(p.meta.default_enabled, "注入页面属于侵入操作，默认不开启")
+        self.assertFalse(p.meta.default_enabled)
 
     def test_ui_declares_feature(self):
         ui = (_SERVER.parent / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("'compose-icons': 'docker'", ui)
         self.assertIn("compose-manage", ui)
         self.assertIn("/api/patch-custom/compose-icons", ui)
-
-    def test_images_view_only(self):
-        """图标按镜像设置，面板不再提供容器视图（容器与镜像共用同一文件）。"""
-        ui = (_SERVER.parent / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("/images`", ui)
-        self.assertNotIn("docker-tab-containers", ui)
 
 
 if __name__ == "__main__":

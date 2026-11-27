@@ -110,3 +110,25 @@ def finish_write(patch_id: str, target: Path, previous: dict[str, Any],
     baseline.save()
     retire(previous_records + [fresh], baseline.backup_id)
     return baseline
+
+
+def discard(patch_id: str, target: Path, entry: dict[str, Any]) -> list[str]:
+    """「放弃记录」：让该图标的恢复点退出可还原列表，但不动任何文件。
+
+    用于外部改动后无法安全还原、用户决定保留现状的场景。恢复点只标记为已退役
+    （meta.discarded_at），不删除备份文件，必要时仍可在备份目录里找到原图。
+    返回被退役的 backup_id 列表。
+    """
+    records = chain(patch_id, target, entry)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    retired: list[str] = []
+    for rec in records:
+        if rec.reverted:
+            continue
+        rec.reverted = True
+        rec.phase = "reverted"
+        rec.reverted_at = stamp
+        rec.meta["discarded_at"] = stamp
+        rec.save()
+        retired.append(rec.backup_id)
+    return retired

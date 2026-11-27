@@ -42,9 +42,19 @@ class MusicFeatureTests(unittest.TestCase):
         music_ids = {mf.LOADER_ID, mf.COVER_ID, mf.METADATA_ID, mf.ALIGN_ID}
         only_music = [p for p in lifecycle.all_patches() if p.meta.id in music_ids]
         from unittest.mock import patch as mock_patch
+        from core import bind_mount as _bind_mount
         guard = mock_patch.object(lifecycle, "all_patches", return_value=only_music)
         guard.start()
         self.addCleanup(guard.stop)
+        # 隔离宿主 /proc/self/mountinfo，防止测试中的 rollback_everything 触及 NAS 现网挂载
+        fake_mountinfo = Path(self.fixture.tmp_dir) / "empty-mountinfo"
+        fake_mountinfo.write_text("", encoding="utf-8")
+        mi_guard = mock_patch.object(_bind_mount, "MOUNTINFO_PATH", fake_mountinfo)
+        mi_guard.start()
+        self.addCleanup(mi_guard.stop)
+        umount_guard = mock_patch.object(_bind_mount, "bind_umount", return_value=(True, "mocked"))
+        umount_guard.start()
+        self.addCleanup(umount_guard.stop)
         self.cover = lifecycle.get(mf.COVER_ID)
         self.metadata = lifecycle.get(mf.METADATA_ID)
         self.align = lifecycle.get(mf.ALIGN_ID)

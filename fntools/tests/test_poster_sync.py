@@ -75,6 +75,9 @@ class MockEmby(BaseHTTPRequestHandler):
         EMBY_CALLS.append(self.path)
         if self.path.startswith("/System/Info"):
             return self._json({"ServerName": "MockEmby", "Version": "4.10.0.22"})
+        if self.path.startswith("/Library/VirtualFolders"):
+            # 媒体库目录可读、但与影视对应不上 → 按全部条目匹配
+            return self._json([])
         if "/Images/" in self.path:
             data = BACKDROP_BYTES if "/Images/Backdrop" in self.path else POSTER_BYTES
             self.send_response(200)
@@ -130,6 +133,8 @@ class MockMedia(BaseHTTPRequestHandler):
                                "data": {"version": "0.9.7", "mediasrvVersion": "0.8.41"}})
         if "/user/info" in self.path:
             return self._json({"msg": "", "code": 0, "data": {"name": "tester", "is_admin": True}})
+        if "/mdb/list" in self.path:
+            return self._json({"msg": "", "code": 0, "data": []})
         return self._json({"msg": "not found", "code": 404, "data": None}, 404)
 
     def do_POST(self):
@@ -248,8 +253,9 @@ def _run_webhook_http_endpoint() -> tuple[int, int]:
     code, body = post("/hook/emby/testtoken123",
                       {"Event": "item.updated", "Item": {"Id": "1", "Type": "Movie"}})
     ck("Emby 不可达时仍返回 200", code == 200, f"code={code} body={body}")
-    ck("Emby 不可达时 ok=false 且带说明",
-       body.get("ok") is False and bool(body.get("message")), str(body))
+    # webhook 只入队并立即返回，Emby 不可达在后台处理时才会发现（变更由轮询补齐）
+    ck("webhook 入队后立即返回且带说明",
+       body.get("queued") is True and bool(body.get("message")), str(body))
 
     code, body = post("/hook/unknown/xxx", {"a": 1})
     ck("未知 webhook 路径返回 404", code == 404, f"code={code}")
@@ -751,11 +757,12 @@ def _run_signature_uses_correct_key() -> tuple[int, int]:
         # 直接调用内部拼接，捕获 raw 串
         path = "/v/api/v1/user/info"
         import time as _t, random as _r
+        orig_time = _t.time
         _r.seed(1); _t.time = lambda: 1789568000.0   # 固定时间
         try:
             client._sign_headers(path, "GET", "")
         finally:
-            pass
+            _t.time = orig_time
     finally:
         _m.md5_hex = orig
 
@@ -893,7 +900,19 @@ def _run_selftest_endpoint() -> tuple[int, int]:
         "media_base": f"http://127.0.0.1:{mport}", "media_token": "t",
     })
 
-    r = p.selftest(tmdb="111")
+    # 默认 dry-run：走到读取编辑详情为止，不上传、不保存
+    MEDIA_CALLS.clear()
+    rd = p.selftest(tmdb="111")
+    ck("dry-run 自测返回 ok", rd.get("ok") is True and rd.get("dry_run") is True, str(rd)[:300])
+    dry_names = [s["step"] for s in rd.get("steps", [])]
+    ck("dry-run 包含读取编辑详情", "read_edit_detail" in dry_names, str(dry_names))
+    dry_paths = [c["path"] for c in MEDIA_CALLS]
+    ck("dry-run 不上传也不保存",
+       not any("upload" in x or "saveEditDetail" in x for x in dry_paths), str(dry_paths))
+    code, body = p.handle_request("POST", "/selftest", {"write": True})
+    ck("真实写入自测必须指定条目", code == 400, f"{code} {body}")
+
+    r = p.selftest(tmdb="111", write=True)
     ck("自测返回 ok", r.get("ok") is True, str(r)[:300])
     names = [s["step"] for s in r.get("steps", [])]
     for want in ("emby_connect", "media_token", "fetch_entries", "match_entry",

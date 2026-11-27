@@ -67,6 +67,8 @@ class UiAndSilentAuthTests(unittest.TestCase):
             self.assertEqual(p.meta.to_dict()["group"], p.meta.group)
 
     def test_discover_local_token_safe_and_functional(self):
+        from unittest.mock import patch
+        from clients import media as media_mod
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test_user.db"
             conn = sqlite3.connect(str(db_path))
@@ -75,10 +77,23 @@ class UiAndSilentAuthTests(unittest.TestCase):
             cursor.execute("INSERT INTO user_session VALUES (1, 'mock_valid_token_1234567890abcdef', '2026-09-17')")
             conn.commit()
             conn.close()
+            patterns = [str(Path(tmpdir) / "*.db")]
 
-            # discover_local_token should run without error even if no tokens match base
-            token = discover_local_token("http://127.0.0.1:9999")
-            self.assertIsNone(token)
+            def check(client):
+                return (client.token == "mock_valid_token_1234567890abcdef", "")
+
+            # 搜索路径可注入：真正读到临时库并探测出 token
+            media_mod._reset_discovery_state()
+            with patch.object(MediaClient, "check_token", autospec=True, side_effect=check) as probe:
+                token = discover_local_token("http://127.0.0.1:9999", patterns=patterns)
+            self.assertEqual(token, "mock_valid_token_1234567890abcdef")
+            self.assertEqual(probe.call_count, 1)
+
+            # 候选都无效时返回 None
+            media_mod._reset_discovery_state()
+            with patch.object(MediaClient, "check_token", return_value=(False, "invalid")):
+                self.assertIsNone(discover_local_token("http://127.0.0.1:9999", patterns=patterns))
+            media_mod._reset_discovery_state()
 
     def test_emby_ensure_webhook_params(self):
         client = EmbyClient("http://127.0.0.1:8096", "dummy_token")

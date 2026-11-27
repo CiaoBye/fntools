@@ -52,10 +52,21 @@ class Runner:
             display = " ".join(shlex.quote(c) for c in cmd)
             argv: str | list[str] = cmd
             use_shell = False
-        else:
+        elif shell:
             display = cmd
             argv = cmd
-            use_shell = True if shell else True
+            use_shell = True
+        else:
+            display = cmd
+            try:
+                argv = shlex.split(cmd)
+            except ValueError as exc:
+                res = ExecResult(cmd=display, rc=2, stdout="", stderr=f"命令解析失败：{exc}",
+                                 dry_run=self.dry_run)
+                if check and not self.dry_run:
+                    raise RuntimeError(f"命令解析失败（rc=2）: {display}\n{exc}") from exc
+                return res
+            use_shell = False
 
         if self.dry_run:
             _log.audit("exec.dry-run", patch=self.patch, detail=display)

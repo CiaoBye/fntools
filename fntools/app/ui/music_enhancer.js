@@ -14,8 +14,23 @@
 
     console.log('[FnTools] 飞牛音乐增强脚本已激活 (v1.5.0)');
 
+    // 接口地址跟随脚本的实际加载来源（协议 + 主机 + 端口）：面板端口不是 18080、
+    // 或经反代以 HTTPS 提供时都能对上。拿不到 currentScript（如被内联注入）才回退默认值。
     const FNTOOLS_PORT = 18080;
-    const API_BASE = `${location.protocol}//${location.hostname}:${FNTOOLS_PORT}/api/patch-custom/music-artist-enhancer`;
+    const API_PATH = '/api/patch-custom/music-artist-enhancer';
+    const API_ORIGIN = (() => {
+        try {
+            const src = document.currentScript && document.currentScript.src;
+            if (src) {
+                const url = new URL(src, location.href);
+                if (/^https?:$/.test(url.protocol) && url.pathname.startsWith(API_PATH + '/')) {
+                    return url.origin;
+                }
+            }
+        } catch (_) { /* 回退默认地址 */ }
+        return `${location.protocol}//${location.hostname}:${FNTOOLS_PORT}`;
+    })();
+    const API_BASE = `${API_ORIGIN}${API_PATH}`;
 
     // 全局默认头像 SVG Data URI
     const DEFAULT_AVATAR = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80' fill='%2364748b' viewBox='0 0 16 16'><path d='M8 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm2-3a2 2 0 1 1-4 0 2 2 0 0 1 4 0zm4 8c0 1-1 1-1 1H3s-1 0-1-1 1-4 6-4 6 3 6 4zm-1-.004c-.001-.246-.154-.986-.832-1.664C11.516 10.68 10.289 10 8 10c-2.29 0-3.516.68-4.168 1.332-.678.678-.83 1.418-.832 1.664h10z'/></svg>";
@@ -746,7 +761,8 @@
         }
         t.textContent = msg;
         t.classList.add('show');
-        setTimeout(() => {
+        clearTimeout(showToast._timer);
+        showToast._timer = setTimeout(() => {
             t.classList.remove('show');
         }, duration);
     }
@@ -955,6 +971,7 @@
             } else if (e.key === 'Tab') {
                 const focusable = Array.from(modalEl.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled)'))
                     .filter(el => el.getClientRects().length > 0);
+                if (!focusable.length) { e.preventDefault(); return; }
                 const first = focusable[0], last = focusable[focusable.length - 1];
                 if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
                 else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
@@ -1339,6 +1356,7 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     artist_id: artist.id,
+                    artist_guid: artist.guid || '',
                     image_url: imgUrl,
                     save_local: syncLocal,
                 }),
@@ -1379,7 +1397,7 @@
                 method: 'POST',
                 credentials: 'include',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ artist_id: artist.id }),
+                body: JSON.stringify({ artist_id: artist.id, artist_guid: artist.guid || '' }),
             });
             const data = await responseJson(resp);
             if (!resp.ok || !data.ok) throw new Error(data.data?.error || data.error || '导入失败');
@@ -1442,9 +1460,9 @@
             `是否立即执行？`;
 
         if (!await askConfirm({
-            title: '应用此封面',
+            title: '仅保留专辑艺术家',
             desc: confirmMsg,
-            confirmText: '应用',
+            confirmText: '确认净化',
         })) return;
 
         state.isBatchOperating = true;
@@ -1521,6 +1539,40 @@
         } catch (_) { /* 保持上次的值 */ }
     }
 
+    // 详情页识别只看元素的**直接文本节点**：React 会把「{n} 首歌 · {m} 张专辑」
+    // 渲染成同一元素下的多个文本节点，拼起来即可；而对每个祖先取 textContent
+    // 等于把整页文本反复拼接（每次 DOM 变化防抖后一次，长列表页面很卡）。
+    const STAT_RE = /首歌\s*[·・]\s*\d+\s*张专辑/;
+    function ownText(el) {
+        let text = '';
+        for (const node of el.childNodes) {
+            if (node.nodeType === 3) text += node.nodeValue;
+        }
+        return text.trim();
+    }
+    // 一次遍历文本节点，收集「N 首歌 · M 张专辑」所在元素与是否存在「播放全部」
+    function scanDetailMarks() {
+        const stats = [];
+        let playAll = false;
+        if (!document.body) return { stats, playAll };
+        const seen = new Set();
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            const value = node.nodeValue;
+            if (!value) continue;
+            const hasStat = value.includes('首歌') || value.includes('张专辑');
+            const hasPlay = !playAll && value.includes('播放全部');
+            if (!hasStat && !hasPlay) continue;
+            const el = node.parentElement;
+            if (!el || seen.has(el)) continue;
+            seen.add(el);
+            const text = ownText(el);
+            if (hasPlay && text === '播放全部') playAll = true;
+            if (hasStat && STAT_RE.test(text)) stats.push(el);
+        }
+        return { stats, playAll };
+    }
+
     function mountWebButtons() {
         // 彻底移除历史上错误注入在主左侧导航栏中的按钮
         const badNavBtn = document.getElementById('fn-mm-artists-nav-btn');
@@ -1535,13 +1587,20 @@
             location.pathname === '/artists' || location.pathname.endsWith('/artists') ||
             location.pathname.includes('/artist')
         );
-        const detailStats = Array.from(document.querySelectorAll('div, span, p'))
-            .some(el => /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
-        const hasPlayAll = Array.from(document.querySelectorAll('button, div, span'))
-            .some(el => (el.textContent || '').trim() === '播放全部');
-        // 「歌手封面」关闭或关掉了网页按钮时不挂载（脚本仍可能因「曲目信息同步」而加载）
-        const isArtistDetail = WEB_FEATURES.cover_button && ((onArtistsPath && (new URLSearchParams(location.search).has('artistId') ||
-            detailStats || hasPlayAll)) || (detailStats && hasPlayAll));
+        // 先看开关与路由，再决定要不要扫描页面：
+        // 「歌手封面」关闭或关掉了网页按钮时不挂载（脚本仍可能因「曲目信息同步」而加载）；
+        // 不在歌手路由时也不扫描（首页、专辑页等的 DOM 变化不再触发全页文本遍历）。
+        let isArtistDetail = false;
+        if (WEB_FEATURES.cover_button && onArtistsPath) {
+            if (new URLSearchParams(location.search).has('artistId')) {
+                isArtistDetail = true;
+            } else {
+                const marks = scanDetailMarks();
+                isArtistDetail = marks.stats.length > 0 || marks.playAll;
+            }
+        }
+        // 逐帧守护在 DOM 刚变化后的一小段时间内逐帧核对，其余时间降频（见 ensureFrameGuard）
+        if (isArtistDetail) mountWebButtons._hotUntil = performance.now() + 1500;
 
         // 单歌手详情页的换封面按钮只在详情路由生效。
         /* 逐帧落点守护 —— 解决「点击切 tab 时按钮会短暂出现在播放全部上方」。
@@ -1606,6 +1665,14 @@
                 const target = mountWebButtons._btn;
                 const row = mountWebButtons._row;
                 if (!target || !row) return;
+                // 降频：DOM 刚变化（官方重渲染、切 tab）或按钮正隐形等待显形时逐帧核对；
+                // 页面静止时每 12 帧（约 200ms）才核对一次，避免每帧多次 getBoundingClientRect。
+                const hot = performance.now() < (mountWebButtons._hotUntil || 0) ||
+                    target.style.visibility === 'hidden';
+                if (!hot) {
+                    mountWebButtons._idleTick = ((mountWebButtons._idleTick || 0) + 1) % 12;
+                    if (mountWebButtons._idleTick !== 0) return;
+                }
                 // 缓存行已被卸载：若按钮仍挂在页面某处，照样做对齐校验，不对就隐形并重解析
                 if (!row.isConnected) {
                     const host = target.parentElement;
@@ -1751,10 +1818,13 @@
                 return cs.display.includes('flex') && !cs.flexDirection.startsWith('column');
             };
 
-            // 先按「无文字 + 含 svg」粗筛（便宜），再做尺寸判定（会触发重排）。
+            // 先按「子元素很少 + 无文字 + 含 svg」粗筛（便宜），再做尺寸判定（会触发重排）。
+            // 子元素数量先卡住：图标按钮只包一两层 svg，大容器（歌曲列表等）直接跳过，
+            // 不再对它们取整棵子树的 textContent。
             const iconBtnCandidates = (root) => Array.from(root.querySelectorAll('span, button, div'))
-                .filter(el => el.id !== 'fn-enh-action-btn' && !inNoise(el) &&
-                    !(el.textContent || '').trim() && el.querySelector && el.querySelector('svg'));
+                .filter(el => el.childElementCount <= 3 && el.id !== 'fn-enh-action-btn' &&
+                    el.querySelector && el.querySelector('svg') && !inNoise(el) &&
+                    !(el.textContent || '').trim());
 
             // 详情页头部容器 = 同时含「N 首歌 · M 张专辑」统计文本与「官方图标按钮」的**最小**容器。
             // 锚点用统计文本，但必须排除侧边栏 —— 侧边栏每位歌手都带这段文字
@@ -1765,9 +1835,9 @@
             // 只是靠调用方 `resolveDetailHeader() || document` 兜底才碰巧能用 ——
             // 一旦去掉那个兜底（它会命中播放器之类无关区域），按钮就直接不显示了。
             const resolveDetailHeader = () => {
-                const leaves = Array.from(document.querySelectorAll('div, span, p'))
-                    .filter(el => el.children.length === 0 &&
-                        /首歌\s*[·・]\s*\d+\s*张专辑/.test((el.textContent || '').trim()));
+                // 每次都重新扫描：补挂守护会在之后的帧里调用这里，那时 DOM 可能已被官方重建
+                const leaves = scanDetailMarks().stats
+                    .filter(el => el.children.length === 0 && /^(DIV|SPAN|P)$/.test(el.tagName));
                 for (const leaf of leaves) {
                     if (inNoise(leaf)) continue;
                     let node = leaf.parentElement;
@@ -2080,17 +2150,22 @@
         }
 
         async function autoFillEnabled() {
-            // 每次扫描结束时实时读取：在工具箱里改了开关，无需刷新音乐页面即生效。
-            // 读取失败时按默认值（开启）处理 —— 读不到设置时补齐请求本身也会失败并提示。
+            // 每次扫描结束时实时读取：fail-closed，仅在明确确认 auto_fill_year === true 时才自动执行，
+            // 避免接口报错、超时或未鉴权时误触发补齐写入。
             try {
                 const resp = await nativeFetch(`${API_BASE}/settings`, { credentials: 'include' });
                 const data = await responseJson(resp);
-                return !(resp.ok && data.ok && data.data?.auto_fill_year === false);
-            } catch (_) { return true; }
+                return Boolean(resp.ok && data?.ok === true && data?.data?.auto_fill_year === true);
+            } catch (_) { return false; }
         }
 
         async function repairEmptyYears(afterId = null) {
             if (!await autoFillEnabled()) return;
+            if (!Number.isSafeInteger(afterId) || afterId < 0) {
+                console.warn('[FnTools] 缺少有效的入库水位 after_id，已跳过自动补年以避免全库扫描');
+                showToast('曲库扫描已完成；未能读取入库水位，已跳过自动补年，请按需手动补齐。', 5000);
+                return;
+            }
             const tokenMatch = document.cookie.match(/(?:^|;\s*)music-token=([^;]+)/);
             const token = tokenMatch ? decodeURIComponent(tokenMatch[1]) : '';
             if (!token) {
@@ -2099,10 +2174,15 @@
             }
 
             showToast('曲库扫描完成，正在从歌曲内嵌时间补齐空缺年份…', 5000);
-            const suffix = Number.isInteger(afterId) && afterId >= 0
-                ? `?after_id=${encodeURIComponent(afterId)}` : '';
-            const scanResp = await nativeFetch(`${API_BASE}/missing-years${suffix}`, { credentials: 'include' });
-            const scanData = await responseJson(scanResp);
+            const suffix = `?after_id=${encodeURIComponent(afterId)}`;
+            // 后端同一时间只允许一个重量级扫描：遇到「扫描进行中」稍等再试（最多约 1 分钟）
+            let scanResp, scanData;
+            for (let attempt = 0; ; attempt++) {
+                scanResp = await nativeFetch(`${API_BASE}/missing-years${suffix}`, { credentials: 'include' });
+                scanData = await responseJson(scanResp);
+                if (!(scanData && scanData.busy) || attempt >= 6) break;
+                await new Promise(resolve => setTimeout(resolve, 10000));
+            }
             if (!scanResp.ok || !scanData.ok) {
                 throw new Error(scanData.error || '读取空缺年份失败');
             }
@@ -2137,7 +2217,7 @@
             clearTimeout(watch.fallbackTimer);
             // 官方 API 启动扫描后会先创建任务；留一小段时间让索引事务落库。
             setTimeout(() => {
-                repairEmptyYears(Number.isInteger(watch.afterId) ? watch.afterId : null).catch(err => {
+                repairEmptyYears(Number.isSafeInteger(watch.afterId) && watch.afterId >= 0 ? watch.afterId : null).catch(err => {
                     console.error('[FnTools] 扫描后日期兼容补齐失败：', err);
                     showToast('扫描后日期补齐失败：' + (err.message || err), 6000);
                 });
@@ -2159,7 +2239,12 @@
                     watch.sawTask = true;
                 }
                 const active = candidates.some(task => task.done !== true || task.cancelling === true);
-                if (active) return;
+                if (active) {
+                    // 扫描仍在进行中：延后兜底定时器，避免大曲库超过 5 分钟时提前结束。
+                    clearTimeout(watch.fallbackTimer);
+                    watch.fallbackTimer = setTimeout(() => finishScan(watch), 5 * 60 * 1000);
+                    return;
+                }
                 if (watch.sawTask) finishScan(watch);
             }).catch(() => {});
         }
@@ -2186,13 +2271,13 @@
                         try {
                             const markResp = await nativeFetch(`${API_BASE}/ingest-watermark`, { credentials: 'include' });
                             const mark = await responseJson(markResp);
-                            const markId = Number(mark?.data?.max_track_id);
-                            if (markResp.ok && mark.ok && Number.isInteger(markId) && markId >= 0) {
-                                watch.afterId = markId;
+                            const rawMark = mark?.data?.max_track_id;
+                            if (markResp.ok && mark?.ok === true && Number.isSafeInteger(rawMark) && rawMark >= 0) {
+                                watch.afterId = rawMark;
                             }
                         } catch (markErr) {
-                            // 边界读取失败只降低筛选效率，绝不能拦截飞牛自己的曲库扫描。
-                            console.warn('[FnTools] 无法读取入库边界，将在扫描后检查全部空年份曲目：', markErr);
+                            // 边界读取失败绝不能拦截飞牛自己的曲库扫描，同时扫描后也不降级为全库写入。
+                            console.warn('[FnTools] 无法读取入库边界，扫描后将跳过自动补年：', markErr);
                         }
                         watch.startedAt = Date.now();
                         const response = await nativeFetch.apply(this, arguments);
@@ -2226,6 +2311,8 @@
 
     let debounceTimer = null;
     const observer = new MutationObserver(() => {
+        // 有按钮在守护时，DOM 变化后的 1.5 秒内让逐帧守护恢复逐帧核对
+        if (mountWebButtons._btn) mountWebButtons._hotUntil = performance.now() + 1500;
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(mountWebButtons, 250);
     });

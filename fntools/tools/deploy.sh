@@ -36,10 +36,10 @@ else
         *) echo "构建目录必须位于 /tmp 下：${REMOTE_DIR}" >&2; exit 2 ;;
     esac
     case "${REMOTE_DIR}" in
-        *..*|*[!a-zA-Z0-9_./-]*) echo "构建目录包含非法字符：${REMOTE_DIR}" >&2; exit 2 ;;
+        /tmp/*/*|*..*|*[!a-zA-Z0-9_./-]*) echo "构建目录必须是 /tmp 下的直接安全子目录：${REMOTE_DIR}" >&2; exit 2 ;;
     esac
-    if ! ssh "${HOST}" "test ! -e '${REMOTE_DIR}' && mkdir -p '${REMOTE_DIR}'"; then
-        echo "构建目录已存在或无法创建：${REMOTE_DIR}" >&2
+    if ! ssh "${HOST}" "test ! -L /tmp && mkdir -m 700 '${REMOTE_DIR}'"; then
+        echo "构建目录已存在或无法原子创建：${REMOTE_DIR}" >&2
         exit 2
     fi
 fi
@@ -127,6 +127,7 @@ run_test "原生云端"   "python3 tests/test_fn_cloud.py"
 run_test "旧注入恢复" "python3 tests/test_poster_search.py"
 run_test "跨源与脱敏" "python3 tests/test_poster_cors.py"
 run_test "无头像演员" "python3 tests/test_hide_no_avatar_actors.py"
+run_test "影视弹幕" "python3 tests/test_danmaku.py"
 run_test "音乐封面增强" "python3 tests/test_music_artist_enhancer.py"
 run_test "元数据差异"   "python3 tests/test_music_metadata_drift.py"
 run_test "歌词安全刷新" "python3 tests/test_music_lyrics_refresh.py"
@@ -139,6 +140,7 @@ run_test "启动兜底与缓存" "python3 tests/test_ui_boot_and_cache.py"
 run_test "探测超时" "python3 tests/test_emby_probe_timeout.py"
 run_test "向导与重启" "python3 tests/test_wizard_and_restart.py"
 run_test "Docker 图标" "python3 tests/test_docker_icons.py"
+run_test "容器图标探测" "python3 tests/test_container_icon_probe.py"
 run_test "应用图标" "python3 tests/test_app_icons.py"
 run_test "Compose 图标" "python3 tests/test_compose_icons.py"
 run_test "图标恢复与并发" "python3 tests/test_icon_recovery.py"
@@ -146,17 +148,58 @@ run_test "Compose 来源与鉴权" "python3 tests/test_compose_origin.py"
 run_test "下载连接安全" "python3 tests/test_secure_download.py"
 run_test "接口加固" "python3 tests/test_server_hardening.py"
 run_test "媒体库封面同步" "python3 tests/test_library_cover_sync.py"
+run_test "回滚预演" "python3 tests/test_backup_preview.py"
+run_test "海报异常清单" "python3 tests/test_poster_exceptions.py"
+run_test "服务端核心审计" "python3 tests/test_audit_server_core.py"
+run_test "服务端 HTTP 审计" "python3 tests/test_audit_server_http.py"
+run_test "图标加固审计" "python3 tests/test_audit_icons_hardening.py"
+run_test "媒体客户端审计" "python3 tests/test_audit_media_clients.py"
+run_test "海报同步审计" "python3 tests/test_audit_media_poster_sync.py"
+run_test "音乐自动刷新审计" "python3 tests/test_audit_music_auto_refresh.py"
+run_test "音乐增强审计" "python3 tests/test_audit_music_enhancer.py"
+run_test "音乐前端审计" "python3 tests/test_audit_music_frontend.py"
+run_test "只读挂载模块" "python3 tests/test_bind_mount.py"
+run_test "P0/P1 后端回归" "python3 tests/test_p0_p1_backend.py"
+run_test "P0/P1 图标回归" "python3 tests/test_p0_p1_icons.py"
+run_test "P0/P1 媒体回归" "python3 tests/test_p0_p1_media.py"
+run_test "P0/P1 前端回归" "python3 tests/test_p0_p1_ui.py"
+run_test "v0.9.5 审计专项回归" "python3 tests/test_audit_v095_fixes.py"
+run_test "v0.9.6 二审专项回归" "python3 tests/test_audit_v096_fixes.py"
+if ssh "$HOST" "command -v node >/dev/null 2>&1"; then
+    for cjs in tests/danmaku_overlay_check.cjs tests/docker_web_patch_check.cjs; do
+        if out=$(ssh "$HOST" "cd '${REMOTE_DIR}' && node '${cjs}' 2>&1"); then
+            ok "Node 校验 ${cjs##*/}"
+        else
+            bad "Node 校验 ${cjs##*/} 失败"
+            echo "$out" | tail -20
+            exit 1
+        fi
+    done
+else
+    warn "NAS 未安装 node，跳过 .cjs 前端脚本校验"
+fi
 
 # ---- 4. 打包 ---------------------------------------------------------------
 step "打包 .fpk"
 ssh "$HOST" "cd '${REMOTE_DIR}' && fnpack build"
-# 校验包内不含缓存文件
-PYCACHE_COUNT=$(ssh "$HOST" "cd '${REMOTE_DIR}' && tar xzOf fntools.fpk app.tgz | tar tz | grep -c pycache || true")
-if [ "${PYCACHE_COUNT}" != "0" ]; then
-    bad "包内混入了 ${PYCACHE_COUNT} 个 __pycache__"
+# 校验包内不含缓存、测试、开发工具与本机凭据：
+# 同时检查 fpk 外层清单与 app.tgz 内层清单，任何一处混入都拒绝发布。
+FORBIDDEN_RE='(^|/)(__pycache__|tests|tools|\.pytest_cache|\.git|\.claude)(/|$)|(^|/)admin_token$|(^|/)(config|state)\.json$|\.pyc$|\.DS_Store$'
+PKG_LIST=$(ssh "$HOST" "cd '${REMOTE_DIR}' && tar tzf fntools.fpk && echo '--- app.tgz ---' && tar xzOf fntools.fpk app.tgz | tar tz") || {
+    bad "无法读取安装包清单"
+    exit 1
+}
+if ! printf '%s\n' "${PKG_LIST}" | grep -q '^--- app.tgz ---$'; then
+    bad "安装包中缺少 app.tgz"
     exit 1
 fi
-ok "打包完成，包内容干净"
+BAD_ENTRIES=$(printf '%s\n' "${PKG_LIST}" | sed 's#^\./##' | grep -E "${FORBIDDEN_RE}" || true)
+if [ -n "${BAD_ENTRIES}" ]; then
+    bad "包内混入了不应发布的文件："
+    printf '%s\n' "${BAD_ENTRIES}" | head -20 | sed 's/^/      /'
+    exit 1
+fi
+ok "打包完成，包内容干净（无缓存 / 测试 / 工具 / 令牌）"
 
 # ---- 5. 下载到本地 ---------------------------------------------------------
 step "下载到本地"

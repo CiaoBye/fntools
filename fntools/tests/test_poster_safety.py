@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/server"))
-from clients.emby import EmbyItem
+from clients.emby import OVERSIZE_RETRY_QUALITIES, EmbyItem
 from core.patch import PatchContext
 from patches import emby_poster_sync as sync
 
@@ -167,6 +167,9 @@ class PosterSafetyTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         emby = Mock()
         emby.items.return_value = [self.item]
+        emby.virtual_folders.return_value = []
+        media = Mock()
+        media.mdb_libraries.return_value = []
         def download(*args, **kwargs):
             entered.set()
             self.assertTrue(release.wait(3))
@@ -179,7 +182,7 @@ class PosterSafetyTests(unittest.TestCase):
              patch.object(sync._store, "patch_state", side_effect=lambda _: dict(state)), \
              patch.object(sync._store, "set_patch_state", side_effect=lambda _, **kw: state.update(kw)), \
              patch.object(self.worker, "_emby", return_value=emby), \
-             patch.object(self.worker, "_media", return_value=Mock()), \
+             patch.object(self.worker, "_media", return_value=media), \
              patch.object(self.worker, "fetch_media_entries", return_value=[{"guid": "target", "trim_id": "tt100"}]), \
              patch.object(self.worker, "_write_image") as write:
             self.worker._start_worker()
@@ -211,6 +214,72 @@ class PosterSafetyTests(unittest.TestCase):
         with patch.object(self.worker, "poll_once") as poll:
             self.worker._initial_scan(stop)
         poll.assert_not_called()
+
+
+class OversizeUploadTests(unittest.TestCase):
+    PNG = b"\x89PNG\r\n\x1a\n"
+    SMALL = b"\xff\xd8\xff" + b"0" * 100
+    BIG = PNG + b"0" * sync.MEDIA_UPLOAD_MAX_BYTES
+
+    def setUp(self):
+        self.worker = sync.EmbyPosterSync()
+
+    def fit(self, emby, itype="Primary", data=None):
+        return self.worker._fit_upload_limit(emby, "35301", itype, "tag", data or self.BIG,
+                                             "image/png", max_width=2000, label="谷雨")
+
+    def test_image_within_limit_is_not_downloaded_again(self):
+        emby = Mock()
+        self.assertEqual(self.fit(emby, data=self.SMALL), (self.SMALL, "image/png"))
+        emby.download_image.assert_not_called()
+
+    def test_oversized_poster_is_reencoded_as_jpeg(self):
+        emby = Mock()
+        emby.download_image.return_value = (self.SMALL, "image/jpeg")
+        self.assertEqual(self.fit(emby), (self.SMALL, "image/jpeg"))
+        emby.download_image.assert_called_once_with("35301", "Primary", tag="tag", max_width=2000,
+                                                    quality=90, fmt="jpg")
+
+    def test_oversized_logo_keeps_transparency_with_webp(self):
+        emby = Mock()
+        webp = b"RIFF0000WEBP" + b"0" * 10
+        emby.download_image.return_value = (webp, "image/webp")
+        self.assertEqual(self.fit(emby, "Logo")[0], webp)
+        self.assertEqual(emby.download_image.call_args.kwargs["fmt"], "webp")
+
+    def test_quality_steps_down_until_image_fits(self):
+        emby = Mock()
+        almost = b"\xff\xd8\xff" + b"0" * (sync.MEDIA_UPLOAD_MAX_BYTES - 1)
+        emby.download_image.side_effect = [(almost + b"0", "image/jpeg"), (self.SMALL, "image/jpeg")]
+        self.assertEqual(self.fit(emby)[0], self.SMALL)
+        self.assertEqual([c.kwargs["quality"] for c in emby.download_image.call_args_list], [90, 75])
+
+    def test_failed_reencode_keeps_original_and_is_rejected_before_upload(self):
+        emby = Mock()
+        emby.download_image.return_value = (None, "HTTP 500")
+        data, _ = self.fit(emby)
+        self.assertEqual(data, self.BIG)
+        self.assertEqual(emby.download_image.call_count, len(OVERSIZE_RETRY_QUALITIES))
+        media = Mock()
+        result = self.worker._write_image(media, {"guid": "g"}, "Primary", data, {})
+        self.assertFalse(result["ok"])
+        self.assertIn("5MB", result["error"])
+        media.upload_image.assert_not_called()
+
+    def test_emby_url_only_carries_format_when_requested(self):
+        client = sync.EmbyClient("http://emby", "t")
+        self.assertNotIn("format=", client.image_url("1"))
+        url = client.image_url("1", fmt="jpg", quality=75)
+        self.assertIn("format=jpg", url)
+        self.assertEqual(url.count("quality="), 1)
+
+    def test_status_summary_names_failed_items_and_reasons(self):
+        text = sync._describe_failures([{"id": "1", "name": "谷雨", "error": "Primary: 超限"}])
+        self.assertEqual(text, "谷雨：Primary: 超限")
+        many = [{"name": f"片{i}", "error": "x"} for i in range(5)]
+        self.assertTrue(sync._describe_failures(many).endswith("片2：x 等 5 项"))
+        self.assertEqual(sync._describe_failures([{"error": "Emby 扫描失败"}, "旧格式"]),
+                         "Emby 扫描失败；旧格式")
 
 
 if __name__ == "__main__":

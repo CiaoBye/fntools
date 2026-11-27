@@ -233,7 +233,7 @@ class TestPanelBootGuard(unittest.TestCase):
     def test_feature_row_has_semantic_state(self):
         """每个功能栏输出状态语义：已开启 / 未开启 / 异常 / 环境不支持，异常与不支持有明确标注。"""
         self.assertIn('data-state="${state}"', self.html, "功能栏未输出状态语义")
-        rule = re.search(r"function rowState\(st\) \{(.*?)\n\}", self.html, re.S)
+        rule = re.search(r"function rowState\(p\) \{(.*?)\n\}", self.html, re.S)
         self.assertIsNotNone(rule, "缺少功能状态判定")
         for state in ("on", "off", "error", "unsupported"):
             with self.subTest(state=state):
@@ -242,6 +242,8 @@ class TestPanelBootGuard(unittest.TestCase):
         self.assertIn('.feature-row[data-state="error"]', self.html)
         self.assertIn("需处理", self.html)
         self.assertIn("环境不支持", self.html)
+        self.assertIn("if (patchInactive(p)) return 'error';", rule.group(1))
+        self.assertIn("已开启但未生效", self.html)
 
     def test_version_drift_banner_and_restart(self):
         """装好新版本但服务仍是旧代码时，面板必须能提示并提供重启入口。

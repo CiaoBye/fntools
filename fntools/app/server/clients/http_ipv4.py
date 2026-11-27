@@ -20,16 +20,30 @@ import http.client
 import socket
 import ssl
 import threading
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from urllib.parse import urlsplit
 
 #: 单次 TCP 连接的超时：坏地址要快速淘汰，不能拖住整批下载
 CONNECT_TIMEOUT = 4.0
+BAD_ADDR_TTL = 300.0
+MAX_BAD_ADDRS = 1024
 #: 每个主机最近一次连接成功的地址
 _GOOD_ADDR: dict[str, str] = {}
-#: 连接失败过的地址（本进程内不再优先尝试）
-_BAD_ADDRS: set[str] = set()
+#: 连接失败过的地址 -> 过期单调时间戳（加锁并带 TTL，避免临时抖动永久拉黑）
+_BAD_ADDRS: dict[str, float] = {}
 _ADDR_LOCK = threading.Lock()
+
+
+def _prune_bad_addrs(now: float) -> None:
+    expired = [ip for ip, until in _BAD_ADDRS.items() if until <= now]
+    for ip in expired:
+        _BAD_ADDRS.pop(ip, None)
+    if len(_BAD_ADDRS) >= MAX_BAD_ADDRS:
+        oldest = min(_BAD_ADDRS, key=lambda k: _BAD_ADDRS[k])
+        _BAD_ADDRS.pop(oldest, None)
 
 
 class _IPv4Mixin:
@@ -40,7 +54,7 @@ class _IPv4Mixin:
     在这个坏地址上一直等到超时。因此这里做三件事：
       1. 连接超时压到 CONNECT_TIMEOUT（默认 4s），坏地址快速淘汰；
       2. 记住最近成功的地址，后续请求直接用它；
-      3. 把连不上的地址拉黑，本次进程内不再重试。
+      3. 把连不上的地址短期拉黑，TTL 过期后自动恢复。
     连接成功后把 socket 超时恢复为请求超时，避免影响大图读取。
     """
 
@@ -51,15 +65,20 @@ class _IPv4Mixin:
         if not addrs:
             raise OSError(f"域名没有 IPv4 地址：{self.host}")
 
-        preferred = _GOOD_ADDR.get(self.host)
+        now = time.monotonic()
+        with _ADDR_LOCK:
+            _prune_bad_addrs(now)
+            preferred = _GOOD_ADDR.get(self.host)
+            bad = set(_BAD_ADDRS)
         if preferred:
             addrs.sort(key=lambda a: 0 if a[0] == preferred else 1)
         else:
-            addrs.sort(key=lambda a: 1 if a[0] in _BAD_ADDRS else 0)
+            addrs.sort(key=lambda a: 1 if a[0] in bad else 0)
 
-        connect_timeout = min(self.timeout or CONNECT_TIMEOUT, CONNECT_TIMEOUT)
+        raw_timeout = self.timeout if isinstance(self.timeout, (int, float)) else CONNECT_TIMEOUT
+        connect_timeout = min(raw_timeout or CONNECT_TIMEOUT, CONNECT_TIMEOUT)
         candidates = [a for a in addrs
-                      if a[0] == preferred or a[0] not in _BAD_ADDRS] or addrs
+                      if a[0] == preferred or a[0] not in bad] or addrs
         last_error: OSError | None = None
         for addr in candidates:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -68,16 +87,19 @@ class _IPv4Mixin:
                 sock.connect(addr)
             except OSError as exc:
                 last_error = exc
-                _BAD_ADDRS.add(addr[0])
                 with _ADDR_LOCK:
+                    _prune_bad_addrs(time.monotonic())
+                    _BAD_ADDRS[addr[0]] = time.monotonic() + BAD_ADDR_TTL
                     if _GOOD_ADDR.get(self.host) == addr[0]:
                         _GOOD_ADDR.pop(self.host, None)
                 sock.close()
                 continue
             with _ADDR_LOCK:
                 _GOOD_ADDR[self.host] = addr[0]
+                _BAD_ADDRS.pop(addr[0], None)
             try:
-                sock.settimeout(self.timeout)
+                if isinstance(self.timeout, (int, float)) or self.timeout is None:
+                    sock.settimeout(self.timeout)
             except OSError:
                 pass
             self.sock = self._wrap(sock)
@@ -137,12 +159,14 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
             # 代理由本机管理员配置，可以在内网；这里只解析代理，绝不解析目标。
             return super().connect()
         last_error = None
+        raw_timeout = self.timeout if isinstance(self.timeout, (int, float)) else CONNECT_TIMEOUT
         for family, socktype, proto, _, address in self._addresses:
             sock = socket.socket(family, socktype, proto)
             try:
-                sock.settimeout(min(self.timeout, CONNECT_TIMEOUT))
+                sock.settimeout(min(raw_timeout or CONNECT_TIMEOUT, CONNECT_TIMEOUT))
                 sock.connect(address)
-                sock.settimeout(self.timeout)
+                if isinstance(self.timeout, (int, float)) or self.timeout is None:
+                    sock.settimeout(self.timeout)
             except OSError as exc:
                 last_error = exc
                 sock.close()
@@ -162,7 +186,8 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
     def set_tunnel(self, host, port=None, headers=None):
         # urllib 仍以原始域名发起隧道；在交给代理之前固定为已校验 IP。
         address = self._addresses[0][4]
-        super().set_tunnel(address[0], address[1], headers=headers)
+        ip = f"[{address[0]}]" if ":" in address[0] else address[0]
+        super().set_tunnel(ip, address[1], headers=headers)
 
     def connect(self):
         super().connect()
@@ -238,4 +263,58 @@ def build_pinned_opener(target_host: str, addresses: list, proxy_url: str = "",
     return urllib.request.build_opener(*handlers)
 
 
-__all__ = ["build_opener", "build_pinned_opener"]
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止 urllib 自动跟随 3xx 重定向，防止认证头或凭据随跨源重定向泄露。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+def _origin_of(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, eff_port
+
+
+def open_same_origin(open_fn, req: urllib.request.Request, *,
+                     max_redirects: int = 3,
+                     err_cls: type[Exception] = RuntimeError,
+                     err_msg: str = "拒绝跨源重定向"):
+    """执行带凭据请求：仅允许严格同 (scheme, host, port) 的 GET/HEAD 重定向，其余一律拒绝。"""
+    base_origin = _origin_of(req.full_url)
+    method = (req.get_method() or "GET").upper()
+    current_req = req
+    for _ in range(max_redirects + 1):
+        try:
+            return open_fn(current_req)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {301, 302, 303, 307, 308}:
+                raise
+            try:
+                location = exc.headers.get("Location", "") if exc.headers else ""
+            finally:
+                exc.close()
+            if not location:
+                raise err_cls(f"{err_msg}（缺少 Location）") from None
+            next_url = urllib.parse.urljoin(current_req.full_url, location.strip())
+            next_origin = _origin_of(next_url)
+            if base_origin is None or next_origin != base_origin:
+                raise err_cls(err_msg) from None
+            if method not in {"GET", "HEAD"}:
+                raise err_cls(f"{err_msg}（非只读请求禁止重定向）") from None
+            headers = dict(current_req.header_items())
+            current_req = urllib.request.Request(next_url, headers=headers, method=method)
+    raise err_cls(f"{err_msg}（重定向次数过多）")
+
+
+__all__ = ["build_opener", "build_pinned_opener", "NoRedirectHandler", "open_same_origin"]

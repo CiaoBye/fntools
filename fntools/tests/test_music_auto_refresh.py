@@ -162,8 +162,24 @@ class MusicFileWatcherTests(unittest.TestCase):
         self.assertEqual(self.state.read_text(), original)
         self.service.refresh_metadata.assert_not_called()
 
-    def test_failure_and_partial_results_retry_after_backoff(self):
-        for issue in ("failed", "lyric_issues", "missing_names"):
+    def test_failure_retries_after_backoff(self):
+        self.lyric.write_text("original", encoding="utf-8")
+        self.poll()
+        original = self.state.read_text()
+        self.change()
+        self.poll()
+        self.service.refresh_metadata.return_value = {"refreshed": 0, "failed": ["problem"]}
+        self.assertIn("未全部成功", self.poll(5)["error"])
+        self.assertEqual(self.state.read_text(), original)
+        self.poll(59)
+        self.assertEqual(self.service.refresh_metadata.call_count, 1)
+        self.service.refresh_metadata.return_value = {"refreshed": 1, "lyrics_updated": 1}
+        self.assertEqual(self.poll(1)["pending"], 0)
+        self.assertEqual(self.service.refresh_metadata.call_count, 2)
+
+    def test_partial_results_advance_baseline_and_record_issue_without_retry(self):
+        # 元数据已刷新、只剩歌词 / 名称问题时：推进基线、单独记录，不再重试（审计修复）
+        for issue in ("lyric_issues", "missing_names"):
             with self.subTest(issue=issue):
                 self.state.unlink(missing_ok=True)
                 self.watcher = self.make_watcher()
@@ -174,14 +190,17 @@ class MusicFileWatcherTests(unittest.TestCase):
                 original = self.state.read_text()
                 self.change()
                 self.poll()
-                self.service.refresh_metadata.return_value = {"refreshed": 1, issue: ["problem"]}
-                self.assertIn("未全部成功", self.poll(5)["error"])
-                self.assertEqual(self.state.read_text(), original)
-                self.poll(59)
+                self.service.refresh_metadata.return_value = {
+                    "refreshed": 0 if issue == "lyric_issues" else 1,
+                    "metadata_refreshed": 1, issue: ["problem"]}
+                status = self.poll(5)
+                self.assertEqual(status["pending"], 0)
+                self.assertEqual(status["error"], "")
+                self.assertEqual(status["issues_count"], 1)
+                self.assertEqual(status["issues"][0][issue], ["problem"])
+                self.assertNotEqual(self.state.read_text(), original)
+                self.poll(3600)
                 self.assertEqual(self.service.refresh_metadata.call_count, 1)
-                self.service.refresh_metadata.return_value = {"refreshed": 1, "lyrics_updated": 1}
-                self.assertEqual(self.poll(1)["pending"], 0)
-                self.assertEqual(self.service.refresh_metadata.call_count, 2)
 
     def test_no_token_waits_without_losing_changes(self):
         self.poll()

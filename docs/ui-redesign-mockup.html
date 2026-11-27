@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>飞牛工具箱 UI 优化设计稿</title>
+<style>
+:root{--bg:#121316;--bg2:#1b1d23;--bg3:#262832;--line:#323542;--fg:#f1f2f6;--fg2:#a5a9b8;--fg3:#717586;--acc:#3b82f6;--acc-s:rgba(59,130,246,.12);--ok:#10b981;--ok-s:rgba(16,185,129,.12);--warn:#f59e0b;--warn-s:rgba(245,158,11,.12);--err:#ef4444;--err-s:rgba(239,68,68,.12);--r:12px}
+@media(prefers-color-scheme:light){:root{--bg:#f5f6fa;--bg2:#fff;--bg3:#edf0f6;--line:#e2e5ee;--fg:#18191f;--fg2:#585c6d;--fg3:#8a8e9f;--acc:#2563eb;--acc-s:rgba(37,99,235,.08);--ok:#059669;--ok-s:rgba(5,150,105,.08);--warn:#d97706;--warn-s:rgba(217,119,6,.08);--err:#dc2626;--err-s:rgba(220,38,38,.08)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+.doc{max-width:1120px;margin:0 auto;padding:28px 16px 64px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:36px 0 6px}
+.sub{color:var(--fg3);margin:0 0 16px}
+.pain{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:12px 0}
+.pain div{background:var(--bg2);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px}
+.pain b{display:block;margin-bottom:2px}.pain span{color:var(--fg2);font-size:13px}
+.pain i{font-style:normal;color:var(--acc);font-size:12px;font-weight:600}
+.tabs{display:flex;gap:6px;margin:14px 0 10px;flex-wrap:wrap}
+.tabs button{border:1px solid var(--line);background:var(--bg2);color:var(--fg2);padding:6px 14px;border-radius:999px;font:inherit;cursor:pointer}
+.tabs button[aria-selected=true]{background:var(--acc-s);color:var(--acc);border-color:var(--acc);font-weight:600}
+.note{color:var(--fg2);font-size:13px;margin:0 0 10px}
+/* 模拟窗口 */
+.win{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg);display:grid;grid-template-columns:200px 1fr;min-height:560px;position:relative}
+.sb{background:var(--bg2);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:2px}
+.sb .lb{font-size:11px;color:var(--fg3);font-weight:600;padding:12px 10px 4px}
+.ni{display:flex;align-items:center;gap:9px;padding:7px 10px;border-radius:8px;color:var(--fg2);font-size:13.5px}
+.ni.on{background:var(--acc-s);color:var(--acc);font-weight:600}
+.ni .dot{margin-left:auto;width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.ni .dot.w{background:var(--warn)}.ni .dot.e{background:var(--err)}.ni .dot.o{background:var(--fg3);opacity:.5}
+.ni .bd{margin-left:auto;font-size:11px;background:var(--err);color:#fff;border-radius:99px;padding:0 6px;line-height:16px}
+.ico{width:16px;height:16px;border-radius:4px;background:currentColor;opacity:.35;flex:none}
+.sbf{margin-top:auto;border-top:1px solid var(--line);padding:10px 8px 0;color:var(--fg3);font-size:12px;font-family:ui-monospace,Menlo,monospace}
+.mn{padding:22px 26px;min-width:0}
+.mn h3{margin:0;font-size:19px}.mn .ps{color:var(--fg3);font-size:13px;margin:2px 0 16px}
+.card{background:var(--bg2);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+.kpi small{color:var(--fg3);font-size:12px}.kpi div{font-size:20px;font-weight:700;margin-top:2px}
+.kpi em{font-style:normal;font-size:12px;font-weight:500;color:var(--ok)}
+.alert{display:flex;gap:12px;align-items:center;border:1px solid var(--err);background:var(--err-s);border-radius:var(--r);padding:11px 14px;margin-bottom:14px}
+.alert b{color:var(--err)}.alert .sp{flex:1;color:var(--fg2);font-size:13px}
+.btn{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:8px;padding:4px 12px;font:inherit;font-size:13px}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}
+.sec{font-size:12px;color:var(--fg3);font-weight:600;margin:16px 0 8px;display:flex;gap:8px;align-items:center}
+.list{background:var(--bg2);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.row{display:flex;align-items:center;gap:12px;padding:12px 16px}
+.row+.row{border-top:1px solid var(--line)}
+.fi{width:34px;height:34px;border-radius:9px;background:var(--bg3);flex:none}
+.row.on .fi{background:var(--acc-s)}.row.e .fi{background:var(--err-s)}
+.fm{flex:1;min-width:0}.fn{font-weight:600;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.fs{color:var(--fg3);font-size:12.5px;display:flex;align-items:center;gap:6px}
+.fs i{width:6px;height:6px;border-radius:50%;background:var(--ok);display:inline-block}.fs.e i{background:var(--err)}.fs.o i{background:var(--fg3)}
+.fs.e{color:var(--err)}
+.tag{font-size:11px;padding:0 7px;border-radius:99px;font-weight:600;line-height:18px}
+.tag.rec{background:var(--ok-s);color:var(--ok)}.tag.warn{background:var(--warn-s);color:var(--warn)}.tag.err{background:var(--err-s);color:var(--err)}
+.sw{width:36px;height:20px;border-radius:99px;background:var(--bg3);border:1px solid var(--line);position:relative;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--fg3)}
+.sw.on{background:var(--acc);border-color:var(--acc)}.sw.on::after{left:18px;background:#fff}
+.det{padding:4px 16px 16px 62px;border-top:1px dashed var(--line);background:color-mix(in srgb,var(--bg3) 35%,transparent)}
+.det .t{font-size:12px;color:var(--fg3);font-weight:600;margin:12px 0 6px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.fld{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.fld label{font-size:12px;color:var(--fg2);display:block}
+.fld .in{margin-top:3px;border:1px solid var(--line);background:var(--bg2);border-radius:8px;padding:5px 10px;color:var(--fg);font-size:13px}
+.callout{display:flex;gap:8px;background:var(--warn-s);border-radius:8px;padding:8px 10px;color:var(--fg2);font-size:13px;margin-top:10px}
+.callout b{color:var(--warn);white-space:nowrap}
+.act{display:flex;gap:10px;align-items:center;padding:7px 0;font-size:13px;color:var(--fg2)}
+.act time{color:var(--fg3);font-family:ui-monospace,Menlo,monospace;font-size:12px;width:44px}
+/* drawer */
+.scrim{position:absolute;inset:0;background:rgba(0,0,0,.45)}
+.drawer{position:absolute;top:0;right:0;bottom:0;width:min(520px,92%);background:var(--bg2);border-left:1px solid var(--line);display:flex;flex-direction:column}
+.dh{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.dh b{font-size:15px}.dh span{color:var(--fg3);font-size:12px;margin-left:auto}
+.dbar{padding:10px 18px;display:flex;gap:8px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.dbar .in{flex:1;min-width:120px;border:1px solid var(--line);border-radius:8px;padding:4px 10px;color:var(--fg3);font-size:13px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:13px}
+.seg span{padding:4px 11px;color:var(--fg2)}.seg span.on{background:var(--acc-s);color:var(--acc);font-weight:600}
+.grid{padding:14px 18px;display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:10px;overflow:auto;flex:1;align-content:start}
+.ic{border:1px solid var(--line);border-radius:10px;padding:10px 6px;text-align:center;font-size:12px;color:var(--fg2)}
+.ic i{display:block;width:44px;height:44px;border-radius:11px;margin:0 auto 6px;background:linear-gradient(135deg,var(--bg3),var(--line))}
+.ic.sel{border-color:var(--acc);background:var(--acc-s)}.ic.sel i{background:linear-gradient(135deg,var(--acc),#8b5cf6)}
+.ic em{display:block;font-style:normal;font-size:11px;color:var(--ok)}
+.df{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center}
+.df span{color:var(--fg3);font-size:12px;margin-right:auto}
+.prog{height:4px;background:var(--bg3);border-radius:9px;overflow:hidden;width:120px}.prog i{display:block;height:100%;width:62%;background:var(--acc)}
+.view{display:none}.view.on{display:block}
+@media(max-width:720px){.win{grid-template-columns:1fr}.sb{flex-direction:row;overflow:auto;border-right:0;border-bottom:1px solid var(--line)}.sb .lb,.sbf{display:none}.det{padding-left:16px}}
+</style>
+</head>
+<body>
+<div class="doc">
+<h1>飞牛工具箱 · UI/UX 优化方向</h1>
+<p class="sub">基于现有 index.html（侧栏分组 + 功能列表 + 4 个大弹窗）梳理。保留当前深/浅色 token 与蓝色主色，不换风格，只改信息架构与交互。</p>
+
+<h2>现状问题 → 优化方向</h2>
+<div class="pain">
+<div><b>1. 打开就是功能清单，没有“现在是否正常”</b><span>用户最关心的是 Emby 连没连上、同步有没有失败，现在要逐个展开行才能知道。</span><br><i>→ 新增「总览」首页</i></div>
+<div><b>2. 侧栏 “2/5” 含义不直观</b><span>只能看到开了几个，看不到有没有出错；出错的功能藏在别的分组里。</span><br><i>→ 状态点 + 错误角标</i></div>
+<div><b>3. “不建议开启”的功能与推荐功能平级</b><span>系统应用图标 / Compose 图标的整段 ⚠️ 长文本藏在展开区底部。</span><br><i>→ 实验性分区 + 行内醒目提示</i></div>
+<div><b>4. 4 个居中大弹窗，样式靠内联 style</b><span>88vh 弹窗遮住整个界面，窄窗口体验差，也难维护。</span><br><i>→ 统一右侧抽屉组件</i></div>
+<div><b>5. 长任务缺少反馈</b><span>同步/扫描时只有按钮状态，没有进度和结果去向。</span><br><i>→ 底部任务条 + 最近活动</i></div>
+<div><b>6. 设置页是静态表单</b><span>填完地址和 Key 不知道对不对，保存后才在别处报错。</span><br><i>→ 就地「测试连接」+ 密钥掩码</i></div>
+</div>
+
+<h2>设计稿</h2>
+<div class="tabs" role="tablist">
+<button role="tab" aria-selected="true" data-v="v1">① 总览首页（新）</button>
+<button role="tab" aria-selected="false" data-v="v2">② 功能列表 + 分区</button>
+<button role="tab" aria-selected="false" data-v="v3">③ 图标管理抽屉</button>
+</div>
+
+<!-- ① -->
+<div class="view on" id="v1">
+<p class="note">首次进入落在「总览」：先回答“一切正常吗”，异常置顶且可一键跳转处理；其余是常用入口与最近活动。</p>
+<div class="win">
+<aside class="sb">
+<div class="ni on"><span class="ico"></span>总览</div>
+<div class="lb">功能</div>
+<div class="ni"><span class="ico"></span>影视<span class="dot e"></span></div>
+<div class="ni"><span class="ico"></span>音乐<span class="dot"></span></div>
+<div class="ni"><span class="ico"></span>图标<span class="dot o"></span></div>
+<div class="lb">系统</div>
+<div class="ni"><span class="ico"></span>备份</div>
+<div class="ni"><span class="ico"></span>日志<span class="bd">3</span></div>
+<div class="ni"><span class="ico"></span>设置</div>
+<div class="sbf">v0.5.13</div>
+</aside>
+<div class="mn">
+<h3>总览</h3><div class="ps">4 项功能运行中 · 1 项需处理 · 上次检查 10:42</div>
+<div class="alert"><b>Emby 海报同步 · 需处理</b><span class="sp">Emby 连接超时（192.168.1.100:8096），最近 3 次同步失败</span><button class="btn">查看日志</button><button class="btn p">去检查连接</button></div>
+<div class="kpis">
+<div class="card kpi"><small>Emby 连接</small><div style="color:var(--err)">离线</div></div>
+<div class="card kpi"><small>今日同步海报</small><div>128 <em>+12</em></div></div>
+<div class="card kpi"><small>已开启功能</small><div>4 / 9</div></div>
+<div class="card kpi"><small>最近备份</small><div>2 小时前</div></div>
+</div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">
+<div class="card"><div class="sec" style="margin-top:0">常用操作</div>
+<div class="chips"><button class="btn p">立即同步海报</button><button class="btn">刷新音乐元数据</button><button class="btn">创建备份</button></div></div>
+<div class="card"><div class="sec" style="margin-top:0">最近活动</div>
+<div class="act"><time>10:42</time>海报同步失败：连接超时</div>
+<div class="act"><time>10:12</time>音乐自动刷新完成，更新 6 项</div>
+<div class="act"><time>09:30</time>已为「周杰伦」补全头像</div></div>
+</div></div></div></div>
+
+<!-- ② -->
+<div class="view" id="v2">
+<p class="note">推荐 / 已启用 / 实验性 三段式。状态用“圆点 + 文案”，错误行整行染色；警告内容提到行内，不再埋在展开区底部。</p>
+<div class="win">
+<aside class="sb">
+<div class="ni"><span class="ico"></span>总览</div>
+<div class="lb">功能</div>
+<div class="ni on"><span class="ico"></span>影视<span class="dot e"></span></div>
+<div class="ni"><span class="ico"></span>音乐<span class="dot"></span></div>
+<div class="ni"><span class="ico"></span>图标<span class="dot o"></span></div>
+<div class="lb">系统</div>
+<div class="ni"><span class="ico"></span>备份</div>
+<div class="ni"><span class="ico"></span>日志<span class="bd">3</span></div>
+<div class="ni"><span class="ico"></span>设置</div>
+<div class="sbf">v0.5.13</div>
+</aside>
+<div class="mn">
+<h3>影视</h3><div class="ps">3 项功能 · 2 项已开启 · 1 项需处理</div>
+<div class="list">
+<div class="row e"><span class="fi"></span><div class="fm"><div class="fn">Emby 海报同步<span class="tag err">需处理</span></div><div class="fs e"><i style="background:var(--err)"></i>连接超时，最近同步失败 · 10:42</div></div><button class="btn">重试</button><span class="sw on"></span></div>
+<div>
+<div class="row on" style="border-top:1px solid var(--line)"><span class="fi"></span><div class="fm"><div class="fn">隐藏无头像演员<span class="tag rec">推荐</span></div><div class="fs"><i></i>已生效 · 隐藏 214 位</div></div><button class="btn">查看</button><span class="sw on"></span></div>
+</div>
+<div class="row"><span class="fi"></span><div class="fm"><div class="fn">搜索海报支持全部语言</div><div class="fs o"><i></i>未开启 · 开启后可搜到非中文海报</div></div><span class="sw"></span></div>
+<div class="det" style="margin-top:-1px">
+<div class="t">设置</div>
+<div class="fld"><div><label>同步方向</label><div class="in">双向对齐 ▾</div></div><div><label>仅同步与 fnOS 共享的媒体库</label><div class="in">已开启 ▾</div></div></div>
+<div class="callout"><b>⚠ 注意</b><span>修改同步方向前建议先创建备份，可在「备份」页一键回滚。</span></div>
+</div>
+</div>
+<div class="sec">实验性 · 当前飞牛版本不生效，建议保持关闭 <span class="tag warn">2</span></div>
+<div class="list" style="opacity:.92">
+<div class="row"><span class="fi"></span><div class="fm"><div class="fn">系统应用图标<span class="tag warn">不建议</span></div><div class="fs o"><i></i>飞牛会在约 10 秒内还原，无法保留</div></div><span class="sw"></span></div>
+</div>
+</div></div></div>
+
+<!-- ③ -->
+<div class="view" id="v3">
+<p class="note">四个图标/元数据弹窗统一为右侧抽屉：保留背后的页面上下文，窄窗口可全屏；批量操作固定在底部，长任务显示进度。</p>
+<div class="win">
+<aside class="sb">
+<div class="ni"><span class="ico"></span>总览</div>
+<div class="lb">功能</div>
+<div class="ni"><span class="ico"></span>影视</div>
+<div class="ni"><span class="ico"></span>音乐</div>
+<div class="ni on"><span class="ico"></span>图标</div>
+<div class="sbf">v0.5.13</div>
+</aside>
+<div class="mn"><h3>图标</h3><div class="ps">Docker 镜像与容器图标</div>
+<div class="list"><div class="row on"><span class="fi"></span><div class="fm"><div class="fn">Docker 图标管理</div><div class="fs"><i></i>已替换 12 个</div></div><button class="btn">管理</button><span class="sw on"></span></div></div></div>
+<div class="scrim"></div>
+<div class="drawer">
+<div class="dh"><b>Docker 图标管理</b><span>共 38 个镜像 · 已换 12</span></div>
+<div class="dbar"><div class="in">搜索镜像 / 容器名…</div><div class="seg"><span class="on">全部</span><span>已替换</span><span>未匹配</span></div></div>
+<div class="grid">
+<div class="ic sel"><i></i>emby<em>已替换</em></div><div class="ic"><i></i>qbittorrent</div><div class="ic sel"><i></i>jellyfin<em>已替换</em></div>
+<div class="ic"><i></i>nginx</div><div class="ic"><i></i>redis</div><div class="ic"><i></i>portainer</div>
+<div class="ic"><i></i>mysql</div><div class="ic"><i></i>alist</div><div class="ic"><i></i>home-assistant</div>
+</div>
+<div class="df"><span>已选 2 项</span><div class="prog"><i></i></div><button class="btn">取消</button><button class="btn p">应用到 2 项</button></div>
+</div>
+</div></div>
+
+<h2>实施建议（按收益/成本排序）</h2>
+<div class="card" style="font-size:13.5px">
+<b>P0（小改动）</b>：侧栏用状态点替代 “x/y”；错误行整行染色；警告 note 提到行内 callout；实验性功能单独分区。<br>
+<b>P1</b>：新增「总览」页（复用 /api/patches 的 status，无需新接口）；设置页加「测试连接」按钮。<br>
+<b>P2</b>：抽出统一 <code>Drawer</code> 组件替换 4 个内联样式弹窗；任务进度条与最近活动。<br>
+<b>P3</b>：窄窗口（&lt;720px）侧栏转顶部横向分段；键盘可达性与 focus 样式补全。
+</div>
+</div>
+<script>
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x===b));
+document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v.id===b.dataset.v));});
+</script>
+</body>
+</html>

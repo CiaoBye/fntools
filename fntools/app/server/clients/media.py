@@ -22,6 +22,7 @@ import mimetypes
 import os
 import random
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -29,6 +30,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from clients import http_ipv4
 
 # 签名常量。
 #
@@ -87,6 +90,11 @@ class ApiResponse:
 
     def to_dict(self) -> dict:
         return {"ok": self.ok, "status": self.status, "data": self.data, "error": self.error}
+
+
+# 飞牛影视拒收过大的图片，/image/temp/upload 只回 Invalid Params（影视日志为 request body too large）。
+# 其前端限制 5MB；这里取十进制的 5MB，再大一点的图也转码，避免踩到服务端的确切边界。
+MEDIA_UPLOAD_MAX_BYTES = 5_000_000
 
 
 class MediaApiError(RuntimeError):
@@ -155,6 +163,25 @@ class MediaClient:
         return {"Authorization": self.token}
 
     # ---- 底层请求 -----------------------------------------------------------
+    def _open_request(self, req: urllib.request.Request):
+        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+            return http_ipv4.open_same_origin(
+                lambda r: urllib.request.urlopen(r, timeout=self.timeout),
+                req,
+                err_cls=MediaApiError,
+                err_msg="飞牛影视请求被跨源重定向，已拒绝",
+            )
+        handlers: list[Any] = [http_ipv4.NoRedirectHandler()]
+        if is_loopback_base(self.base):
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        return http_ipv4.open_same_origin(
+            lambda r: opener.open(r, timeout=self.timeout),
+            req,
+            err_cls=MediaApiError,
+            err_msg="飞牛影视请求被跨源重定向，已拒绝",
+        )
+
     def _sign_headers_raw(self, pathname: str, method: str,
                           raw: bytes) -> dict[str, str]:
         """用原始字节的 md5 作为 payload hash 计算签名（对照变体）。"""
@@ -218,12 +245,18 @@ class MediaClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+            with self._open_request(req) as resp:
+                raw = resp.read(16 * 1024 * 1024 + 1)
+                if len(raw) > 16 * 1024 * 1024:
+                    return ApiResponse(ok=False, status=resp.status, data=None,
+                                       error="响应体超过 16 MB 上限")
                 status = resp.status
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            status = exc.code
+            try:
+                raw = exc.read(1024 * 1024)
+            finally:
+                status = exc.code
+                exc.close()
         except Exception as exc:  # 网络层错误
             return ApiResponse(ok=False, status=0, data=None, error=str(exc))
 
@@ -317,6 +350,18 @@ class MediaClient:
     def item_list(self, **params) -> ApiResponse:
         return self.request("/item/list", method="POST", body=params)
 
+    def seasons(self, guid: str) -> list[dict]:
+        """剧集下的各季：[{guid, title, season_number, poster, ...}]。"""
+        resp = self.request(f"/season/list/{guid}")
+        if not resp.ok:
+            raise MediaApiError(resp.error or "读取季列表失败")
+        data = (resp.data or {}).get("data")
+        if isinstance(data, dict):
+            data = data.get("list")
+        if not isinstance(data, list):
+            raise MediaApiError("季列表格式异常")
+        return [row for row in data if isinstance(row, dict)]
+
     def item_info(self, guid: str) -> ApiResponse:
         return self.request(f"/item/{guid}")
 
@@ -348,8 +393,9 @@ class MediaClient:
         if image_type not in {"poster", "backdrop", "logo", "thumb"}:
             raise ValueError(f"不支持的图片类型：{image_type}")
         body += part("image_type", image_type)
+        safe_name = p.name.replace('"', "_").replace("\r", "").replace("\n", "")
         body += (f"--{boundary}\r\n"
-                 f"Content-Disposition: form-data; name=\"file\"; filename=\"{p.name}\"\r\n"
+                 f"Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n"
                  f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
         body += data
         body += f"\r\n--{boundary}--\r\n".encode("utf-8")
@@ -401,23 +447,48 @@ class MediaClient:
         return self.request("/mdb/list")
 
     def mdb_libraries(self) -> list[dict]:
-        """返回 [{guid, title, dirs}]；兼容 data 为列表或 {list|items: [...]} 两种结构。"""
+        """返回 [{guid, title, dirs}]；兼容 data 为列表或 {list|items: [...]} 两种结构。
+
+        严格区分「合法空列表」与「畸形响应」：缺少列表结构或条目非对象时抛 MediaApiError，
+        避免上层把畸形响应误判为空库而放宽海报同步范围。
+        """
         resp = self.mdb_list()
         if not resp.ok:
             raise MediaApiError(resp.error or "读取媒体库列表失败")
-        data = (resp.data or {}).get("data")
+        if not isinstance(resp.data, dict) or "data" not in resp.data:
+            raise MediaApiError("媒体库列表响应缺少 data 字段")
+        data = resp.data.get("data")
         if isinstance(data, dict):
-            data = data.get("list") or data.get("items") or []
+            if "list" in data:
+                data = data["list"]
+            elif "items" in data:
+                data = data["items"]
+            else:
+                raise MediaApiError("媒体库列表响应格式异常（缺少 list/items 字段）")
+        if not isinstance(data, list):
+            raise MediaApiError("媒体库列表响应格式异常（不是列表）")
         out = []
-        for entry in data if isinstance(data, list) else []:
+        for entry in data:
             if not isinstance(entry, dict):
-                continue
-            guid = str(entry.get("guid") or "").strip()
-            title = str(entry.get("title") or entry.get("name") or "").strip()
-            if guid and title:
-                dirs = entry.get("dir_list") if isinstance(entry.get("dir_list"), list) else []
-                out.append({"guid": guid, "title": title,
-                            "dirs": [str(d) for d in dirs if d]})
+                raise MediaApiError("媒体库列表包含非对象条目")
+            raw_guid = entry.get("guid")
+            raw_title = entry.get("title") if entry.get("title") is not None else entry.get("name")
+            if not isinstance(raw_guid, str) or not raw_guid.strip():
+                raise MediaApiError("媒体库列表条目缺少有效 guid")
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                raise MediaApiError("媒体库列表条目缺少有效 title")
+            raw_dirs = entry.get("dir_list")
+            if raw_dirs is None:
+                dirs: list[str] = []
+            elif isinstance(raw_dirs, list):
+                dirs = []
+                for d in raw_dirs:
+                    if not isinstance(d, str) or not d.strip():
+                        raise MediaApiError("媒体库列表 dir_list 包含无效目录")
+                    dirs.append(d.strip())
+            else:
+                raise MediaApiError("媒体库列表 dir_list 字段格式异常")
+            out.append({"guid": raw_guid.strip(), "title": raw_title.strip(), "dirs": dirs})
         return out
 
     def mdb_get_poster(self, guid: str) -> ApiResponse:
@@ -444,58 +515,159 @@ def base_from_host(host: str, port: int = 5666) -> str:
     return f"http://{host}:{port}"
 
 
-def discover_local_token(base: str = "http://127.0.0.1:5666") -> str | None:
-    """利用本机 root 权限自动从飞牛影视本地 SQLite 数据库或缓存中探测有效 Token。"""
+# ---- 本机凭据自动发现 ------------------------------------------------------
+# 飞牛影视实际把会话存在哪张表、哪一列尚未实机确认，因此仍按表名/列名关键字匹配，
+# 但严格收窄调用面：只对回环地址启用、候选总数 ≤5、探测短超时、失败后冷却。
+DISCOVERY_PATTERNS = (
+    "/vol*/@appdata/trim.media/**/*.db",
+    "/vol*/@appdata/trim.media/**/*.sqlite*",
+    "/usr/local/apps/@appcenter/trim.media/**/*.db",
+    "/usr/local/apps/@appdata/trim.media/**/*.db",
+    "/var/apps/trim.media/**/*.db",
+    "/var/trim/**/*.db",
+    "/etc/trim/**/*.db",
+)
+DISCOVERY_MAX_CANDIDATES = 5
+DISCOVERY_PROBE_TIMEOUT = 5
+DISCOVERY_COOLDOWN = 600  # 秒：探测失败后 10 分钟内不再重复整轮探测
+
+_TABLE_KEYS = ("token", "session", "user", "auth", "account")
+_COLUMN_KEYS = ("token", "session", "ticket", "key", "cookie")
+_TOKEN_SHAPE = re.compile(r"[A-Za-z0-9._~+/=:;\- ]{16,512}")
+
+_discovery_lock = threading.Lock()
+_discovery_state: dict[str, Any] = {"failed_at": {}, "found": {}, "running": False}
+
+
+def is_loopback_base(base: str) -> bool:
+    """影视地址是否指向本机回环（127.0.0.0/8、::1、localhost）。"""
+    import ipaddress
+    try:
+        host = urllib.parse.urlsplit(normalize_base(base)).hostname or ""
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _reset_discovery_state() -> None:
+    """测试辅助：清空冷却与缓存。"""
+    with _discovery_lock:
+        _discovery_state.update(failed_at={}, found={}, running=False)
+
+
+def _token_candidates(patterns, limit: int) -> list[str]:
     import glob
     import sqlite3
 
-    candidate_patterns = [
-        "/vol*/@appdata/trim.media/**/*.db",
-        "/vol*/@appdata/trim.media/**/*.sqlite*",
-        "/usr/local/apps/@appcenter/trim.media/**/*.db",
-        "/usr/local/apps/@appdata/trim.media/**/*.db",
-        "/var/apps/trim.media/**/*.db",
-        "/var/trim/**/*.db",
-        "/etc/trim/**/*.db",
-    ]
     db_files: list[str] = []
-    for pat in candidate_patterns:
+    for pat in patterns:
         try:
-            for f in glob.glob(pat, recursive=True):
-                db_files.append(f)
+            db_files.extend(glob.glob(pat, recursive=True))
         except Exception:
             pass
-
-    db_files = list(dict.fromkeys(db_files))
-    client = MediaClient(base, "")
-
-    for db_path in db_files:
+    out: list[str] = []
+    for db_path in dict.fromkeys(db_files):
+        if len(out) >= limit:
+            break
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            tables = [row[0] for row in cursor.fetchall()]
-            target_tables = [t for t in tables if any(k in t.lower() for k in ("token", "session", "user", "auth", "account"))]
-            for t in target_tables:
-                try:
-                    cursor.execute(f"PRAGMA table_info({t})")
-                    cols = [row[1] for row in cursor.fetchall()]
-                    token_cols = [c for c in cols if any(k in c.lower() for k in ("token", "session", "ticket", "key", "cookie"))]
-                    if not token_cols:
-                        continue
-                    col_expr = ", ".join(f"`{c}`" for c in token_cols)
-                    cursor.execute(f"SELECT {col_expr} FROM `{t}` ORDER BY rowid DESC LIMIT 10")
-                    for row in cursor.fetchall():
-                        for val in row:
-                            if isinstance(val, str) and 16 <= len(val.strip()) <= 512:
-                                client.token = val.strip()
-                                tok_ok, _ = client.check_token()
-                                if tok_ok:
-                                    conn.close()
-                                    return client.token
-                except Exception:
-                    continue
-            conn.close()
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
         except Exception:
             continue
-    return None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            tables = [row[0] for row in cursor.fetchall() if isinstance(row[0], str)]
+            # 表名含 token/session 的优先，其次才是 user/auth/account。
+            tables = sorted((t for t in tables if any(k in t.lower() for k in _TABLE_KEYS)),
+                            key=lambda t: not any(k in t.lower() for k in ("token", "session")))
+            for t in tables:
+                if len(out) >= limit:
+                    break
+                try:
+                    quoted = '"' + t.replace('"', '""') + '"'
+                    cursor.execute(f"PRAGMA table_info({quoted})")
+                    cols = [row[1] for row in cursor.fetchall()
+                            if isinstance(row[1], str) and any(k in row[1].lower() for k in _COLUMN_KEYS)]
+                    if not cols:
+                        continue
+                    col_expr = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+                    cursor.execute(f"SELECT {col_expr} FROM {quoted} ORDER BY rowid DESC LIMIT 5")
+                    for row in cursor.fetchall():
+                        for val in row:
+                            if not isinstance(val, str):
+                                continue
+                            val = val.strip()
+                            if _TOKEN_SHAPE.fullmatch(val) and val not in out:
+                                out.append(val)
+                                if len(out) >= limit:
+                                    break
+                        if len(out) >= limit:
+                            break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    return out[:limit]
+
+
+def _run_discovery(base: str, patterns) -> str | None:
+    client = MediaClient(base, "", timeout=DISCOVERY_PROBE_TIMEOUT)
+    found = None
+    try:
+        for candidate in _token_candidates(patterns, DISCOVERY_MAX_CANDIDATES):
+            client.token = candidate
+            try:
+                if client.check_token()[0]:
+                    found = candidate
+                    break
+            except Exception:
+                continue
+    finally:
+        with _discovery_lock:
+            _discovery_state["running"] = False
+            if found:
+                _discovery_state["found"][base] = found
+                _discovery_state["failed_at"].pop(base, None)
+            else:
+                _discovery_state["found"].pop(base, None)
+                _discovery_state["failed_at"][base] = time.monotonic()
+    return found
+
+
+def discover_local_token(base: str = "http://127.0.0.1:5666", *, patterns=None,
+                         wait: bool = True, force: bool = False) -> str | None:
+    """利用本机 root 权限从飞牛影视本地 SQLite 中探测有效 Token。
+
+    * 只在影视地址为本机回环时启用，绝不把本机会话发往其他主机；
+    * 最多试探 5 个候选值，每次 5 秒超时；
+    * 探测失败后冷却 10 分钟（force=True 跳过冷却）；
+    * wait=False 时不阻塞：立即返回上次探测到的结果，必要时在后台线程重新探测。
+    patterns 可注入搜索路径（测试用）。
+    """
+    base = normalize_base(base) or "http://127.0.0.1:5666"
+    if not is_loopback_base(base):
+        return None
+    patterns = tuple(DISCOVERY_PATTERNS if patterns is None else patterns)
+    with _discovery_lock:
+        cached = _discovery_state["found"].get(base)
+        failed_at = _discovery_state["failed_at"].get(base)
+        cooling = (not force and failed_at is not None
+                   and time.monotonic() - failed_at < DISCOVERY_COOLDOWN)
+        if _discovery_state["running"] or cooling:
+            return cached
+        _discovery_state["running"] = True
+    if not wait:
+        threading.Thread(target=_run_discovery, args=(base, patterns), daemon=True,
+                         name="fntools-media-token-discovery").start()
+        return cached
+    try:
+        return _run_discovery(base, patterns)
+    except Exception:
+        return None

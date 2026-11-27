@@ -200,7 +200,7 @@ class IconWriteTest(unittest.TestCase):
         self.assertFalse((self.icons_dir.parent / "evil.png").exists())
 
     def test_external_icon_is_marked_not_default(self):
-        """文件在但无记录（手动放入 / 旧版本留下）时标记为「外部」，而不是「默认」。"""
+        """无容器独立图标时返回 custom=False；底层镜像图保留。"""
         from clients.docker_api import ContainerInfo
         self.icons_dir.mkdir(parents=True, exist_ok=True)
         (self.icons_dir / "demo_slug.png").write_bytes(PNG_BYTES)
@@ -208,10 +208,10 @@ class IconWriteTest(unittest.TestCase):
         self.patch._containers = lambda **kw: [fake]  # type: ignore[assignment]
         code, data = self.patch._api_containers()
         self.assertEqual(code, 200)
-        icon = data["containers"][0]["icon"]
-        self.assertTrue(icon["external"])
-        self.assertFalse(icon["assigned"])
-        self.assertTrue(icon["exists"])
+        row = data["containers"][0]
+        self.assertFalse(row["custom"])
+        self.assertIsNone(row["icon"])
+        self.assertTrue(row["image_external"])
 
     def test_icon_bytes_returns_none_when_download_fails(self):
         """下载失败（无外网 / 图标不存在）时返回 None，而不是抛错打断面板。"""
@@ -232,14 +232,11 @@ class PatchMetaTest(unittest.TestCase):
         self.assertFalse(p.meta.hidden)
         self.assertEqual(p.meta.to_dict()["group"], "docker")
 
-    def test_ui_declares_docker_group(self):
+    def test_images_and_containers_tabs_declared(self):
+        """面板已升级为「本地镜像 | 容器」双视图。"""
         ui = (_SERVER.parent / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("{ id: 'docker', icon: 'docker', label: '图标' }", ui)
-        self.assertIn("icon_cache_dir", ui)
-        self.assertIn("docker-cache-all", ui)
-        self.assertIn("'docker-icon-manager': 'docker'", ui)
-        self.assertIn("/api/patch-custom/docker-icon-manager", ui)
-        self.assertIn("docker-manage", ui)
+        self.assertIn("/images`", ui)
+        self.assertIn("/containers", ui)
 
     def test_revert_keeps_user_icons(self):
         """关闭功能不应删除用户已换的图标（图标是用户数据）。"""

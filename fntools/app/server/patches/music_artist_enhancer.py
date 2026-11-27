@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import glob
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -24,12 +26,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from clients import http_ipv4
+from clients import secure_download as _secure_download
 from core import store as _store
 from core import backup as _backup
 from core.backup import BackupManager
 from core import env as _env
 from core import log as _log
-from .music_lyrics_refresh import LocalLyricsStore
+from .music_lyrics_refresh import LocalLyricsStore, LyricsRefreshError
 from core.patch import (
     ApplyResult,
     Patch,
@@ -41,6 +45,24 @@ from core.patch import (
 
 logger = logging.getLogger("FnTools.MusicArtistEnhancer")
 _music_write_lock = threading.RLock()
+
+# 重量级只读扫描（全库 stat + 每请求 8 路 ffprobe）的全局互斥与短时缓存：
+# 连点或多个页面同时触发时，同一时间只跑一个，其余请求直接返回「扫描进行中」，
+# 不会叠出几十个 ffprobe 进程把 NAS 压垮。
+_heavy_scan_lock = threading.Lock()
+_scan_cache_lock = threading.Lock()
+_scan_cache: dict[tuple, tuple[float, tuple, int, dict]] = {}
+#: 每次写入（刷新元数据 / 补年份）都递增，使缓存的扫描结果立即失效
+_scan_generation = 0
+SCAN_CACHE_TTL = 60.0
+SCAN_BUSY_MESSAGE = "已有曲库扫描正在进行，请稍候再试"
+
+
+def _invalidate_scan_cache() -> None:
+    global _scan_generation
+    with _scan_cache_lock:
+        _scan_generation += 1
+        _scan_cache.clear()
 
 
 def _serialized_music_write(fn):
@@ -56,6 +78,9 @@ def _serialized_music_write(fn):
                            result="error")
                 _log.error(f"{fn.__name__}：刷新异常 {type(exc).__name__}", tag="music")
                 raise
+            finally:
+                # 写入后曲库已变化：缓存的差异 / 空年份扫描结果作废
+                _invalidate_scan_cache()
             problems = bool(result.get("error") or result.get("failed") or
                             result.get("lyric_issues") or result.get("missing_names"))
             detail = json.dumps({
@@ -81,12 +106,32 @@ HTML_MARKER_START = "<!-- FnTools:music-enhancer:start -->"
 HTML_MARKER_END = "<!-- FnTools:music-enhancer:end -->"
 
 
-def make_inject_tag(port: int = 18080) -> str:
+def make_inject_tag(port: int = 18080, https_port: int = 0) -> str:
+    """生成注入飞牛音乐 index.html 的加载器标签。
+
+    FnTools 面板只提供 HTTP（默认 18080）。通过 HTTPS / FN Connect 打开飞牛音乐时：
+      · 拼 https://<host>:18080 会因为面板不提供 TLS 而失败；
+      · 改用 http:// 又会被浏览器当作混合内容拦截。
+    因此 https 页面只在配置了面板 HTTPS 端口（例如自行反代）时才加载，否则不发请求、
+    在 console 给出明确提示；脚本加载失败（onerror）同样只打印提示，不影响音乐页本身。
+    脚本里的 API 地址由 document.currentScript.src 推导，跟随实际加载来源。
+    """
+    path = "/api/patch-custom/music-artist-enhancer/script.js?t="
+    https_port = int(https_port or 0)
+    https_src = (f"'https://'+location.hostname+':{https_port}{path}'+Date.now()"
+                 if https_port else "''")
     js_code = (
         "!function(){try{"
+        "var h=location.protocol==='https:';"
+        f"var u=h?{https_src}:'http://'+location.hostname+':{int(port)}{path}'+Date.now();"
+        "if(!u){console.warn('[FnTools] 当前通过 HTTPS 访问飞牛音乐，FnTools 面板仅提供 HTTP（端口 "
+        f"{int(port)}），浏览器会拦截混合内容：换封面按钮与扫描后补年份在此页面不可用。"
+        "请改用 http://<NAS 地址>:5666 访问飞牛音乐。');return;}"
         "var s=document.createElement('script');"
-        f"s.src=location.protocol+'//'+location.hostname+':{port}/api/patch-custom/music-artist-enhancer/script.js?t='+Date.now();"
+        "s.src=u;"
         "s.defer=true;"
+        "s.onerror=function(){console.warn('[FnTools] 无法加载 FnTools 音乐增强脚本（'+u.split('?')[0]+'），"
+        "请确认 FnTools 正在运行且该端口可从当前浏览器访问；飞牛音乐本身不受影响。');};"
         "document.head.appendChild(s);"
         "}catch(e){console.error('[FnMusicEnhancer] Loader error:',e);}}();"
     )
@@ -101,9 +146,72 @@ def _setting_enabled(value: Any) -> bool:
     return value in (True, 1, "true", "True", "1", "yes")
 
 
+def _owner_for(target: Path) -> tuple[int, int] | None:
+    """替换已有文件时沿用它的属主；新建文件时继承父目录的属主。
+
+    服务以 root 运行：不处理的话，写回的 artist.jpg / 新封面都会变成 root 所有，
+    媒体目录的原属主（SMB/其它应用账号）之后就改不动、删不掉这个文件了。
+    """
+    try:
+        st = os.lstat(target)
+        if stat.S_ISREG(st.st_mode):
+            return st.st_uid, st.st_gid
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    try:
+        st = os.stat(target.parent)
+        return st.st_uid, st.st_gid
+    except OSError:
+        return None
+
+
+def _apply_owner(path: Path, owner: tuple[int, int] | None) -> None:
+    if owner is None or not hasattr(os, "chown"):
+        return
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    try:
+        st = os.lstat(path)
+        if (st.st_uid, st.st_gid) != owner:
+            os.chown(path, owner[0], owner[1])
+    except PermissionError:
+        if is_root:
+            raise
+        # 非 root 运行（测试 / 开发机）无权改属主：保持当前属主，不影响写入本身
+        logger.debug(f"无法还原 {path.name} 的属主，保持当前属主")
+    except OSError as exc:
+        if is_root:
+            raise
+        logger.debug(f"还原 {path.name} 的属主失败：{exc}")
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def _ensure_dir_like_parent(directory: Path) -> Path:
+    """创建封面子目录；新建的目录继承上级目录属主（与飞牛自己创建的保持一致）。"""
+    if not directory.is_dir():
+        owner = _owner_for(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        _apply_owner(directory, owner)
+    return directory
+
+
 def _atomic_write_image(target: Path, data: bytes, mode: int = 0o644) -> None:
-    """在目标目录写临时文件后原子替换，不临时放宽现有文件权限。"""
+    """在目标目录写临时文件后原子替换，不临时放宽现有文件权限，并保留原属主。"""
     tmp_path: Path | None = None
+    owner = _owner_for(target)
     try:
         with tempfile.NamedTemporaryFile(prefix=f".{target.name}.fntools-", dir=target.parent,
                                          delete=False) as fp:
@@ -111,11 +219,16 @@ def _atomic_write_image(target: Path, data: bytes, mode: int = 0o644) -> None:
             fp.write(data)
             fp.flush()
             os.fsync(fp.fileno())
+        # 先改属主再设权限：chown 可能清掉特殊权限位，顺序反过来会丢失 mode
+        _apply_owner(tmp_path, owner)
         tmp_path.chmod(mode)
         os.replace(tmp_path, target)
+        tmp_path = None
+        _fsync_dir(target.parent)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -406,37 +519,136 @@ def search_all_sources(keyword: str, platform: str = "all", limit: int = 12,
     return ordered
 
 
-def download_image(image_url: str, max_size_mb: int = 15) -> tuple[bytes, str]:
-    headers = dict(DEFAULT_HEADERS)
-    if "126.net" in image_url:
-        headers["Referer"] = "https://music.163.com/"
-    elif "gtimg.cn" in image_url or "qq.com" in image_url:
-        headers["Referer"] = "https://y.qq.com/"
-    elif "kugou.com" in image_url:
-        headers["Referer"] = "http://www.kugou.com/"
+#: 歌手封面只接受这三种格式（飞牛音乐封面库与各端都能直接显示）
+_IMAGE_MAGIC_TYPES = ("image/jpeg", "image/png", "image/webp")
+_IMAGE_MAX_REDIRECTS = 3
 
-    req = urllib.request.Request(image_url, headers=headers)
-    with urllib.request.urlopen(req, timeout=12, context=SSL_CONTEXT) as resp:
-        content_type = resp.headers.get("Content-Type", "image/jpeg")
-        data = resp.read(max_size_mb * 1024 * 1024 + 1)
-        if len(data) > max_size_mb * 1024 * 1024:
-            raise ValueError("图片超出大小限制")
+
+def detect_image_type(data: bytes | None) -> str:
+    """按魔数识别 JPEG / PNG / WEBP，返回 MIME；不是这三种返回空串。
+
+    不信任响应头的 Content-Type：远端或用户上传的数据只要魔数不对就拒绝写盘，
+    避免把 HTML 错误页、脚本或任意文件当成封面写进封面库 / 媒体目录。
+    """
+    if not data or len(data) < 12:
+        return ""
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def download_image(image_url: str, max_size_mb: int = 15) -> tuple[bytes, str]:
+    """安全下载在线搜图结果（SSRF 防护）。
+
+    image_url 来自网页请求体，不能直接交给 urlopen：
+      · 只允许 http / https（file://、ftp:// 等一律拒绝 —— 否则可读本机任意文件）；
+      · 酷狗等搜图源仍返回 http 头像，因此保留 http；
+      · 复用 clients.secure_download 的校验：DNS 全部结果必须是公网地址、
+        只允许 80/443 端口、不带账号密码，实际连接固定为本次校验的 IP（防 DNS 重绑定）；
+      · 每跳重定向重新校验，跳数受限；流式累计大小上限；
+      · 最后按魔数校验 JPEG / PNG / WEBP（secure_download 只认 PNG，所以下载循环在这里实现）。
+    不做主机白名单：各平台 CDN 域名经常变化，过严会让搜图静默失效，公网校验 + 魔数已足够。
+    """
+    limit = max(1, int(max_size_mb)) * 1024 * 1024
+    current = (image_url or "").strip()
+    for _hop in range(_IMAGE_MAX_REDIRECTS + 1):
+        scheme = urllib.parse.urlsplit(current).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError("图片链接只支持 http / https")
+        try:
+            current, host, addresses = _secure_download._validate(current, allow_http=True)
+        except _secure_download.DownloadError as exc:
+            raise ValueError(str(exc)) from exc
+
+        headers = dict(DEFAULT_HEADERS)
+        headers["Accept"] = "image/jpeg,image/png,image/webp,image/*;q=0.8"
+        if host.endswith("126.net") or host.endswith("163.com"):
+            headers["Referer"] = "https://music.163.com/"
+        elif host.endswith("gtimg.cn") or host.endswith("qq.com"):
+            headers["Referer"] = "https://y.qq.com/"
+        elif host.endswith("kugou.com"):
+            headers["Referer"] = "http://www.kugou.com/"
+        req = urllib.request.Request(current, headers=headers)
+        try:
+            opener = http_ipv4.build_pinned_opener(
+                host, addresses, "", extra_handlers=[_secure_download._NoRedirect()])
+            with opener.open(req, timeout=12) as resp:
+                declared = resp.headers.get("Content-Length")
+                if declared and declared.isdigit() and int(declared) > limit:
+                    raise ValueError("图片超出大小限制")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError("图片超出大小限制")
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code in (301, 302, 303, 307, 308):
+                    location = exc.headers.get("Location") if exc.headers else None
+                    if not location:
+                        raise ValueError("图片重定向缺少目标地址") from exc
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                raise ValueError(f"图片下载失败：HTTP {exc.code}") from exc
+            finally:
+                exc.close()
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            raise ValueError(f"图片下载失败：{type(exc).__name__}") from exc
+
+        content_type = detect_image_type(data)
+        if not content_type:
+            raise ValueError("下载内容不是 JPEG / PNG / WEBP 图片，已拒绝")
         return data, content_type
+    raise ValueError("图片重定向次数过多，已放弃")
 
 
 # ---------------------------------------------------------------------------
 # 补丁主类
 # ---------------------------------------------------------------------------
 
+def _read_regular_nofollow(file_path: Path | str, max_bytes: int | None = None) -> bytes:
+    """只读取非符号链接的普通文件，并避免打开 FIFO 阻塞。"""
+    p = Path(file_path)
+    lst = os.lstat(p)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OSError("目标不是普通文件")
+    with open(p, "rb", opener=lambda path, flags: os.open(
+            path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as fp:
+        fst = os.fstat(fp.fileno())
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+            raise OSError("读取期间文件发生变化")
+        if max_bytes is not None:
+            data = fp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError("图片文件过大")
+            return data
+        return fp.read()
+
+
 def is_valid_image_file(file_path: Path | str | None) -> bool:
-    """核验是否为真实有效的图片文件（通过魔数识别 JPEG/PNG/WEBP/GIF，剔除损坏占位文件）。"""
+    """核验是否为真实有效的图片文件（拒绝符号链接与 FIFO，通过魔数识别 JPEG/PNG/WEBP/GIF）。"""
     if not file_path:
         return False
     try:
         p = Path(file_path)
-        if not p.is_file() or p.stat().st_size < 24:
+        lst = os.lstat(p)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_size < 24:
             return False
-        with open(p, "rb") as fp:
+        with open(p, "rb", opener=lambda path, flags: os.open(
+                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as fp:
+            fst = os.fstat(fp.fileno())
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size < 24:
+                return False
             head = fp.read(16)
         if head.startswith(b"\xff\xd8") or head.startswith(b"\x89PNG") or head.startswith(b"RIFF") or head.startswith(b"GIF8"):
             return True
@@ -601,12 +813,24 @@ class MusicArtistEnhancer(Patch):
                 pass
         return None
 
+    _MARKER_BLOCK = re.compile(
+        rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL
+    )
+
+    @classmethod
+    def _has_valid_marker(cls, text: str) -> bool:
+        matches = cls._MARKER_BLOCK.findall(text)
+        return (len(matches) == 1
+                and text.count(HTML_MARKER_START) == 1
+                and text.count(HTML_MARKER_END) == 1
+                and "<script" in matches[0])
+
     def _web_injected(self, ctx: PatchContext | None = None) -> tuple[Path | None, bool]:
         web_html = self._find_web_html(ctx)
         if not web_html or not web_html.is_file():
             return web_html, False
         try:
-            return web_html, HTML_MARKER_START in web_html.read_text(encoding="utf-8")
+            return web_html, self._has_valid_marker(web_html.read_text(encoding="utf-8"))
         except OSError:
             return web_html, False
 
@@ -636,10 +860,16 @@ class MusicArtistEnhancer(Patch):
         if not web_html or not web_html.is_file():
             return ApplyResult(ok=False, message="未找到飞牛音乐网页入口文件，无法挂载")
         text = web_html.read_text(encoding="utf-8")
-        tag = make_inject_tag(int(ctx.settings.get("port") or 18080))
-        if HTML_MARKER_START in text:
-            pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
-            new_text = pat.sub(lambda _m: tag, text)
+        try:
+            https_port = int(ctx.settings.get("panel_https_port") or 0)
+        except (TypeError, ValueError):
+            https_port = 0
+        tag = make_inject_tag(int(ctx.settings.get("port") or 18080), https_port)
+        if HTML_MARKER_START in text or HTML_MARKER_END in text:
+            if not (text.count(HTML_MARKER_START) == 1 and text.count(HTML_MARKER_END) == 1
+                    and self._MARKER_BLOCK.search(text)):
+                return ApplyResult(ok=False, message="飞牛音乐网页脚本标记残缺或重复，拒绝改动")
+            new_text = self._MARKER_BLOCK.sub(lambda _m: tag, text)
             if new_text == text:
                 return ApplyResult(ok=True, message="飞牛音乐网页脚本已处于挂载状态")
             action = "已更新飞牛音乐网页脚本"
@@ -657,10 +887,11 @@ class MusicArtistEnhancer(Patch):
         actions = []
         if web_html and web_html.is_file():
             text = web_html.read_text(encoding="utf-8")
-            if HTML_MARKER_START in text:
-                pat = re.compile(rf"{re.escape(HTML_MARKER_START)}.*?{re.escape(HTML_MARKER_END)}", re.DOTALL)
-                clean, count = pat.subn("", text)
-                if count > 0 and not ctx.dry_run:
+            if HTML_MARKER_START in text or HTML_MARKER_END in text:
+                clean, count = self._MARKER_BLOCK.subn("", text)
+                if count == 0 or HTML_MARKER_START in clean or HTML_MARKER_END in clean:
+                    return ApplyResult(ok=False, message="飞牛音乐网页脚本标记残缺，无法安全移除")
+                if not ctx.dry_run:
                     _backup.atomic_write(web_html, clean)
                 actions.append("已移除飞牛音乐网页脚本")
         return ApplyResult(ok=True, message="飞牛音乐网页脚本已移除", actions=actions)
@@ -677,7 +908,8 @@ class MusicArtistEnhancer(Patch):
         web_html = self._find_web_html(ctx)
         if not web_html or not web_html.is_file():
             return None
-        return HTML_MARKER_START not in web_html.read_text(encoding="utf-8")
+        text = web_html.read_text(encoding="utf-8")
+        return HTML_MARKER_START not in text and HTML_MARKER_END not in text
 
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
         _web_html, injected = self._web_injected(ctx)
@@ -687,13 +919,18 @@ class MusicArtistEnhancer(Patch):
     # 本地歌手目录与 artist.jpg 关联算法
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _connect_ro(db_path: Path, *, timeout: float = 10.0) -> sqlite3.Connection:
+        return sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro",
+                               uri=True, timeout=timeout)
+
     def get_artist_stats(self, db_path: Path | None = None) -> dict:
         db = db_path or self._find_music_db()
         if not db or not db.is_file():
             return {"total": 0, "has_cover": 0, "has_local": 0, "pending_import": 0, "missing": 0}
 
         try:
-            with sqlite3.connect(str(db), timeout=5.0) as conn:
+            with closing(self._connect_ro(db, timeout=5.0)) as conn:
                 artists_map = self._collect_artists_with_dirs(conn)
                 total = len(artists_map)
                 has_cover = sum(1 for a in artists_map.values() if a.get("cover_guid"))
@@ -710,51 +947,83 @@ class MusicArtistEnhancer(Patch):
             logger.warning(f"获取歌手封面统计失败: {e}")
             return {"total": 0, "has_cover": 0, "has_local": 0, "pending_import": 0, "missing": 0}
 
+    @staticmethod
+    def _match_artist_dir(name: str, paths: list[str]) -> str:
+        """在歌手的曲目路径里找「目录名 == 歌手名」的目录（规范化后精确相等）。
+
+        只认两种布局：<歌手>/<专辑>/<曲目> 与 <歌手>/<曲目>。
+        以前是「目录名包含歌手名，或者干脆退回上一级目录」—— 客串曲目、合辑、
+        「A & B」这类多歌手目录都会被当成该歌手的目录，导入时读到别人的 artist.jpg，
+        在线换图时还会把 artist.jpg 写进别人的文件夹。现在匹配不到就返回空串，
+        调用方据此跳过本地导入与写回。
+        """
+        key = _normalize_artist_name(name)
+        if not key:
+            return ""
+        seen: set[str] = set()
+        for path in paths:
+            album_dir = os.path.dirname(path)
+            for d in (os.path.dirname(album_dir), album_dir):
+                if not d or d in seen:
+                    continue
+                seen.add(d)
+                if _normalize_artist_name(os.path.basename(d)) != key:
+                    continue
+                try:
+                    if os.path.isdir(d):
+                        return d
+                except OSError:
+                    continue
+        return ""
+
     def _collect_artists_with_dirs(self, conn: sqlite3.Connection) -> dict[int, dict]:
         """关联 artist 表与 audio_file 表，探测每个歌手在磁盘上的媒体目录和本地封面文件。"""
         c = conn.cursor()
-        c.execute("""
-            SELECT a.id, a.guid, a.name, a.cover_guid, af.path
-            FROM artist a
-            LEFT JOIN track_artist ta ON a.id = ta.artist_id
-            LEFT JOIN track t ON ta.track_id = t.id
-            LEFT JOIN audio_file af ON t.audio_file_id = af.id
-            WHERE af.path IS NOT NULL
-            GROUP BY a.id
-        """)
-        rows = c.fetchall()
         artists: dict[int, dict] = {}
-        for aid, guid, name, cover_guid, sample_path in rows:
-            artists[aid] = {
-                "id": aid,
-                "guid": guid,
-                "name": name,
-                "cover_guid": cover_guid or "",
-                "sample_path": sample_path or "",
-                "artist_dir": "",
-                "local_cover": "",
-            }
+        paths_by_artist: dict[int, list[str]] = {}
 
-        # 补充从 album_artist 关联但没有在 track_artist 出现的歌手
+        def collect(rows) -> None:
+            for aid, guid, name, cover_guid, path in rows:
+                item = artists.get(aid)
+                if item is None:
+                    item = artists[aid] = {
+                        "id": aid,
+                        "guid": guid,
+                        "name": name,
+                        "cover_guid": cover_guid or "",
+                        "db_cover_guid": cover_guid,
+                        "sample_path": path or "",
+                        "artist_dir": "",
+                        "local_cover": "",
+                    }
+                if path:
+                    paths_by_artist.setdefault(aid, []).append(path)
+
+        # 取歌手的全部曲目路径而不是任意一条样本：样本恰好是客串曲目时，
+        # 只看它会错过歌手自己的目录（或误认成别人的目录）。
         c.execute("""
             SELECT a.id, a.guid, a.name, a.cover_guid, af.path
             FROM artist a
-            LEFT JOIN album_artist aa ON a.id = aa.artist_id
-            LEFT JOIN track t ON aa.album_id = t.album_id
-            LEFT JOIN audio_file af ON t.audio_file_id = af.id
-            WHERE af.path IS NOT NULL AND a.id NOT IN (%s)
-            GROUP BY a.id
-        """ % (",".join(str(i) for i in artists.keys()) if artists else "0"))
-        for aid, guid, name, cover_guid, sample_path in c.fetchall():
-            artists[aid] = {
-                "id": aid,
-                "guid": guid,
-                "name": name,
-                "cover_guid": cover_guid or "",
-                "sample_path": sample_path or "",
-                "artist_dir": "",
-                "local_cover": "",
-            }
+            JOIN track_artist ta ON a.id = ta.artist_id
+            JOIN track t ON ta.track_id = t.id
+            JOIN audio_file af ON t.audio_file_id = af.id
+            WHERE af.path IS NOT NULL
+            ORDER BY a.id, af.id
+        """)
+        collect(c.fetchall())
+
+        # 补充从 album_artist 关联的歌手（含没有在 track_artist 出现的），
+        # 其专辑曲目路径同样作为目录匹配的候选。
+        c.execute("""
+            SELECT a.id, a.guid, a.name, a.cover_guid, af.path
+            FROM artist a
+            JOIN album_artist aa ON a.id = aa.artist_id
+            JOIN track t ON aa.album_id = t.album_id
+            JOIN audio_file af ON t.audio_file_id = af.id
+            WHERE af.path IS NOT NULL
+            ORDER BY a.id, af.id
+        """)
+        collect(c.fetchall())
 
         # 解析歌手目录与检测本地封面
         # 寻找封面文件与核验官方封面真实有效性
@@ -770,47 +1039,28 @@ class MusicArtistEnhancer(Patch):
                 except Exception:
                     item["cover_guid"] = ""
 
-            sample_path = item.get("sample_path")
-            if not sample_path:
+            # 歌手名为空时无从判断目录归属，直接跳过（不导入、不写回）
+            if not (item.get("name") or "").strip():
                 continue
-            album_dir = os.path.dirname(sample_path)
-            parent_dir = os.path.dirname(album_dir)
-            artist_name = item.get("name", "").strip().lower()
-
-            # 智能判断歌手目录层级：如果上一级目录名与歌手名接近，或者是上一级目录，作为首选
-            candidate_dirs = []
-            if os.path.basename(parent_dir).lower() == artist_name or artist_name in os.path.basename(parent_dir).lower():
-                candidate_dirs.append(parent_dir)
-            if os.path.basename(album_dir).lower() == artist_name:
-                candidate_dirs.append(album_dir)
-            candidate_dirs.extend([parent_dir, album_dir])
-
-            # 去重候选目录
-            seen_dirs = set()
-            clean_dirs = []
-            for d in candidate_dirs:
-                if d and d not in seen_dirs and os.path.isdir(d):
-                    seen_dirs.add(d)
-                    clean_dirs.append(d)
-
-            item["artist_dir"] = clean_dirs[0] if clean_dirs else parent_dir
+            artist_dir = self._match_artist_dir(item["name"], paths_by_artist.get(aid, []))
+            item["artist_dir"] = artist_dir
+            if not artist_dir:
+                continue
 
             # 寻找封面文件（要求为真实合法图片格式，过滤损坏占位文件）
-            for d in clean_dirs:
-                for fn in COVER_FILENAMES:
-                    p = os.path.join(d, fn)
-                    try:
-                        if is_valid_image_file(p):
-                            item["local_cover"] = p
-                            break
-                    except Exception:
-                        pass
-                if item["local_cover"]:
-                    break
+            for fn in COVER_FILENAMES:
+                p = os.path.join(artist_dir, fn)
+                try:
+                    if is_valid_image_file(p):
+                        item["local_cover"] = p
+                        break
+                except Exception:
+                    pass
 
         return artists
 
-    def scan_and_import_local_covers(self, force: bool = False, artist_id: int | None = None) -> dict:
+    def scan_and_import_local_covers(self, force: bool = False, artist_id: int | None = None,
+                                     artist_guid: str | None = None) -> dict:
         """扫描并导入本地 artist.jpg。
 
         增量语义（解决「第三方工具改了封面，这里不动」的问题）：
@@ -819,87 +1069,218 @@ class MusicArtistEnhancer(Patch):
           · `force=True`：忽略时间戳，全部重新导入 —— 供「强制刷新」按钮使用
             （应对时间戳没变但内容被替换、或上次导入中断等情况）。
         """
+        with _music_write_lock:
+            return self._scan_and_import_local_covers_locked(
+                force=force, artist_id=artist_id, artist_guid=artist_guid
+            )
+
+    def _scan_and_import_local_covers_locked(self, force: bool = False, artist_id: int | None = None,
+                                             artist_guid: str | None = None) -> dict:
         db_path = self._find_music_db()
         cover_root = self._find_cover_root()
         if not db_path or not cover_root:
             raise RuntimeError("无法定位飞牛音乐数据库或封面目录")
 
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        conn = self._connect_ro(db_path, timeout=10.0)
+        try:
             artists_map = self._collect_artists_with_dirs(conn)
-            if artist_id is not None:
-                if artist_id not in artists_map:
-                    raise ValueError(f"歌手 ID {artist_id} 不存在")
-                artists_map = {artist_id: artists_map[artist_id]}
-            cur = conn.cursor()
-            imported = []
-            skipped = []
-            up_to_date = []
+        finally:
+            conn.close()
+        expected_guid = str(artist_guid).strip() if artist_guid is not None and str(artist_guid).strip() else None
+        if artist_id is not None:
+            if artist_id not in artists_map:
+                raise ValueError(f"歌手 ID {artist_id} 不存在")
+            if expected_guid is not None and artists_map[artist_id].get("guid") != expected_guid:
+                raise ValueError("歌手身份已变化，请刷新列表后重试")
+            artists_map = {artist_id: artists_map[artist_id]}
+        imported = []
+        skipped = []
+        up_to_date = []
+        pending: list[dict] = []
 
-            for aid, item in artists_map.items():
-                local_cover = item.get("local_cover")
-                if not local_cover or not is_valid_image_file(local_cover):
-                    skipped.append(item["name"])
+        # 第一阶段：在任何写事务之外读本地图片、原子写入封面库文件。
+        # 以前整库导入把全部文件 IO 包在一个写事务里，数千位歌手时会长时间锁住
+        # music.db，飞牛音乐自己的写入因此超时。
+        for aid, item in artists_map.items():
+            local_cover = item.get("local_cover")
+            if not local_cover or not is_valid_image_file(local_cover):
+                skipped.append(item["name"])
+                continue
+
+            # 增量判断：封面库里的现有封面是否已经比本地文件新
+            existing = item.get("cover_guid") or ""
+            if existing and not force:
+                stored = cover_root / existing[:2] / existing
+                try:
+                    if (stored.is_file() and
+                            os.path.getmtime(stored) >= os.path.getmtime(local_cover)):
+                        up_to_date.append(item["name"])
+                        continue
+                except OSError:
+                    pass    # 取不到时间戳就走正常导入流程
+
+            try:
+                # 读取图片并生成稳定的 cover_guid（拒绝符号链接与 FIFO）
+                data = _read_regular_nofollow(local_cover, max_bytes=25 * 1024 * 1024)
+                if not data or len(data) < 24:
                     continue
 
-                # 增量判断：封面库里的现有封面是否已经比本地文件新
-                existing = item.get("cover_guid") or ""
-                if existing and not force:
-                    stored = cover_root / existing[:2] / existing
+                # 稳定 GUID 算法：结合歌手名与图片数据哈希
+                digest = hashlib.md5(f"{item['name']}:{hashlib.md5(data).hexdigest()[:16]}".encode("utf-8")).hexdigest()
+                cover_guid = digest
+
+                # 写入官方封面目录: cover/artist/<guid[:2]>/<guid>（原子替换，不留半截文件）
+                target_dir = _ensure_dir_like_parent(cover_root / cover_guid[:2])
+                _atomic_write_image(target_dir / cover_guid, data)
+                pending.append({
+                    "id": aid,
+                    "guid": item.get("guid"),
+                    "name": item["name"],
+                    "cover_guid": cover_guid,
+                    "db_cover_guid": item.get("db_cover_guid"),
+                    "file": local_cover,
+                })
+            except Exception as e:
+                logger.warning(f"导入歌手 {item['name']} 本地封面失败: {e}")
+
+        # 第二阶段：短事务分批 CAS 更新数据库（每批 50 条提交一次），
+        # 严格校验 id + guid + 预读 cover_guid 恰好命中 1 行，避免并发替换/删行误挂到其他歌手。
+        replaced: set[str] = set()
+        conflicts: list[dict] = []
+        if pending:
+            conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+            try:
+                for start in range(0, len(pending), 50):
+                    batch = pending[start:start + 50]
+                    batch_imported: list[dict] = []
+                    batch_replaced: set[str] = set()
+                    batch_conflicts: list[dict] = []
                     try:
-                        if (stored.is_file() and
-                                os.path.getmtime(stored) >= os.path.getmtime(local_cover)):
-                            up_to_date.append(item["name"])
-                            continue
-                    except OSError:
-                        pass    # 取不到时间戳就走正常导入流程
-
-                try:
-                    # 读取图片并生成稳定的 cover_guid
-                    with open(local_cover, "rb") as fp:
-                        data = fp.read()
-                    if not data or len(data) < 24:
-                        continue
-
-                    # 稳定 GUID 算法：结合歌手名与图片数据哈希
-                    digest = hashlib.md5(f"{item['name']}:{hashlib.md5(data).hexdigest()[:16]}".encode("utf-8")).hexdigest()
-                    cover_guid = digest
-
-                    # 写入官方封面目录: cover/artist/<guid[:2]>/<guid>
-                    target_dir = cover_root / cover_guid[:2]
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    target_file = target_dir / cover_guid
-                    target_file.write_bytes(data)
-                    target_file.chmod(0o644)
-
-                    # 更新数据库
-                    cur.execute(
-                        "UPDATE artist SET cover_guid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                        (cover_guid, aid),
-                    )
-                    imported.append({
-                        "id": aid,
-                        "name": item["name"],
-                        "cover_guid": cover_guid,
-                        "file": local_cover,
-                    })
-                except Exception as e:
-                    logger.warning(f"导入歌手 {item['name']} 本地封面失败: {e}")
-
-            conn.commit()
+                        conn.execute("BEGIN IMMEDIATE")
+                        for entry in batch:
+                            cur = conn.execute(
+                                "UPDATE artist SET cover_guid = ?, updated_at = CURRENT_TIMESTAMP "
+                                "WHERE id = ? AND guid IS ? AND cover_guid IS ?",
+                                (entry["cover_guid"], entry["id"], entry["guid"], entry["db_cover_guid"]),
+                            )
+                            if cur.rowcount == 1:
+                                old = entry["db_cover_guid"] or ""
+                                if old and old != entry["cover_guid"]:
+                                    batch_replaced.add(old)
+                                batch_imported.append({
+                                    "id": entry["id"],
+                                    "name": entry["name"],
+                                    "cover_guid": entry["cover_guid"],
+                                    "file": entry["file"],
+                                })
+                            else:
+                                logger.warning(
+                                    f"批量导入跳过已并发变更或被删除的歌手：{entry['name']} (id={entry['id']})"
+                                )
+                                batch_replaced.add(entry["cover_guid"])
+                                batch_conflicts.append({"id": entry["id"], "name": entry["name"]})
+                        conn.execute("COMMIT")
+                        imported.extend(batch_imported)
+                        replaced.update(batch_replaced)
+                        conflicts.extend(batch_conflicts)
+                    except sqlite3.Error as e:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        logger.warning(f"批量写入歌手封面失败（{len(batch)} 位）: {e}")
+                        # 这一批没写进库：刚写的封面文件若没有其他引用就一并清掉
+                        replaced.update(e2["cover_guid"] for e2 in batch)
+                removed = self._remove_unreferenced_covers(conn, cover_root, replaced)
+            finally:
+                conn.close()
+        else:
+            removed = []
 
         return {
             "total_artists": len(artists_map),
             "imported_count": len(imported),
             "skipped_count": len(skipped),
             "up_to_date_count": len(up_to_date),
+            "conflict_count": len(conflicts),
             "force": bool(force),
             "imported": imported,
+            "removed_old_covers": len(removed),
         }
+
+    _SAFE_COVER_GUID = re.compile(r"[A-Za-z0-9_-]{8,128}")
+
+    @classmethod
+    def _remove_unreferenced_covers(cls, conn: sqlite3.Connection, cover_root: Path,
+                                    guids) -> list[str]:
+        """删除换图后不再被任何记录引用的旧封面文件，返回已删除的 GUID。
+
+        以前每换一次图就在封面库多留一个文件，只增不减。这里只删同时满足下列条件的文件：
+          · GUID 是安全的文件名（不含路径分隔符等，防目录穿越）；
+          · 库里所有带 cover_guid 列的表都没有再引用它；
+          · 磁盘上是 cover_root/<前两位>/<GUID> 的普通文件（不跟随符号链接）。
+        任何一步无法确认（如读表结构失败）就整体跳过，宁可多留文件也不误删。
+        本地 artist.jpg 的恢复点由 core/backup 管理，不在这里清理。
+        """
+        guids = {g for g in (guids or ()) if g and cls._SAFE_COVER_GUID.fullmatch(str(g))}
+        if not guids:
+            return []
+        removed = []
+        for guid in sorted(guids):
+            target = cover_root / guid[:2] / guid
+            try:
+                st = os.lstat(target)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            # 逐个封面在极短的 BEGIN IMMEDIATE 事务内完成「全表零引用复验 + unlink」，
+            # 阻止其他连接在引用检查与删文件之间写入对该 cover_guid 的新引用。
+            started_tx = False
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
+                tables = [r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                ref_tables = []
+                for table in tables:
+                    cols = {r[1] for r in conn.execute(
+                        f'PRAGMA table_info("{table.replace(chr(34), chr(34) * 2)}")').fetchall()}
+                    if "cover_guid" in cols:
+                        ref_tables.append(table)
+                if "artist" not in ref_tables:
+                    return removed
+                referenced = any(conn.execute(
+                    f'SELECT 1 FROM "{t.replace(chr(34), chr(34) * 2)}" WHERE cover_guid = ? LIMIT 1',
+                    (guid,)).fetchone() for t in ref_tables)
+                if referenced:
+                    continue
+                try:
+                    st2 = os.lstat(target)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st2.st_mode):
+                    continue
+                try:
+                    target.unlink()
+                    removed.append(guid)
+                except OSError as exc:
+                    logger.debug(f"删除旧封面 {guid} 失败：{exc}")
+            except sqlite3.Error as exc:
+                logger.warning(f"无法在写锁下确认旧封面引用，跳过清理：{exc}")
+                return removed
+            finally:
+                if started_tx and conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+        return removed
 
     def save_artist_cover(
         self,
         artist_id: int | None = None,
         artist_name: str | None = None,
+        artist_guid: str | None = None,
         image_bytes: bytes | None = None,
         image_url: str | None = None,
         save_local: bool = True,
@@ -910,43 +1291,66 @@ class MusicArtistEnhancer(Patch):
         if not db_path or not cover_root:
             raise RuntimeError("无法定位飞牛音乐数据库或封面目录")
 
-        # 1. 准备图片数据
+        if not image_bytes and not image_url:
+            raise ValueError("未提供图片数据或图片链接")
+        if image_bytes and not detect_image_type(image_bytes):
+            raise ValueError("图片不是 JPEG / PNG / WEBP 格式，已拒绝写入")
+        if not artist_id and not artist_name:
+            raise ValueError("必须指定歌手 ID 或名称")
+
+        expected_guid = str(artist_guid).strip() if artist_guid is not None and str(artist_guid).strip() else None
+
+        # 0. 在网络下载前先读取目标歌手身份快照（id + guid + cover_guid），
+        #    避免下载耗时期间同一 id 被替换为其他歌手后误将旧图挂到新歌手。
+        with closing(self._connect_ro(db_path, timeout=10.0)) as pre_conn:
+            pre_cur = pre_conn.cursor()
+            if artist_id:
+                pre_cur.execute("SELECT id, guid, name, cover_guid FROM artist WHERE id = ?", (artist_id,))
+            else:
+                pre_cur.execute("SELECT id, guid, name, cover_guid FROM artist WHERE name = ? COLLATE NOCASE", (artist_name,))
+            pre_row = pre_cur.fetchone()
+        if not pre_row:
+            raise ValueError("未找到对应歌手条目")
+        snap_id, snap_guid, snap_name, snap_cover_guid = pre_row
+        if expected_guid is not None and snap_guid != expected_guid:
+            raise ValueError("歌手身份已变化，请刷新列表后重试")
+
+        # 1. 准备图片数据（锁外执行网络下载，不阻塞全局操作锁）
         if not image_bytes:
-            if not image_url:
-                raise ValueError("未提供图片数据或图片链接")
             image_bytes, _ = download_image(image_url)
 
         if not image_bytes:
             raise ValueError("图片数据为空")
+        # 写封面库 / 媒体目录之前统一按魔数校验（在线下载与 base64 上传都走这里）
+        if not detect_image_type(image_bytes):
+            raise ValueError("图片不是 JPEG / PNG / WEBP 格式，已拒绝写入")
 
         save_local = bool(save_local) and _setting_enabled(
             _store.CONFIG.get("save_local_artist_jpg", True))
 
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        # 统一全局锁顺序：OPERATIONS -> _music_write_lock（下载图片已在锁外完成），
+        # 避免与补丁启停（先持 OPERATIONS 再取 _music_write_lock）发生 ABBA 死锁。
+        with _backup.OPERATIONS, _music_write_lock, closing(sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)) as conn:
             cur = conn.cursor()
-            # 定位歌手
-            if artist_id:
-                cur.execute("SELECT id, guid, name, cover_guid FROM artist WHERE id = ?", (artist_id,))
-            elif artist_name:
-                cur.execute("SELECT id, guid, name, cover_guid FROM artist WHERE name = ? COLLATE NOCASE", (artist_name,))
-            else:
-                raise ValueError("必须指定歌手 ID 或名称")
-
+            cur.execute("SELECT id, guid, name, cover_guid FROM artist WHERE id = ?", (snap_id,))
             row = cur.fetchone()
             if not row:
-                raise ValueError("未找到对应歌手条目")
+                raise RuntimeError("歌手记录已发生变化或被删除，已取消本次封面写入")
 
             aid, guid, name, old_cover_guid = row
+            if guid != snap_guid or old_cover_guid != snap_cover_guid:
+                raise RuntimeError("歌手记录在封面准备期间已发生变化，已取消本次封面写入")
 
             # 生成新 cover_guid
             cover_guid = hashlib.md5(
                 f"{name}:{time.time_ns()}:{os.urandom(8).hex()}".encode("utf-8")
             ).hexdigest()
-            target_dir = cover_root / cover_guid[:2]
-            target_dir.mkdir(parents=True, exist_ok=True)
+            target_dir = _ensure_dir_like_parent(cover_root / cover_guid[:2])
             target_file = target_dir / cover_guid
 
             # 写本地媒体文件前先留恢复点。原文件权限只会收紧，不临时 chmod 0666。
+            # 只写回「目录名与歌手名一致」的歌手目录（见 _match_artist_dir）：
+            # 客串歌手、多歌手合集目录匹配不到，直接跳过，不会写进别人的文件夹。
             local_target = None
             local_backup = None
             saved_local_path = None
@@ -956,6 +1360,8 @@ class MusicArtistEnhancer(Patch):
                 if art_info and art_info.get("artist_dir"):
                     art_dir = Path(art_info["artist_dir"])
                     if art_dir.is_dir():
+                        if art_dir.is_symlink():
+                            raise ValueError("歌手目录是符号链接，已拒绝写入")
                         local_target = art_dir / "artist.jpg"
                         if local_target.is_symlink():
                             raise ValueError("artist.jpg 是符号链接，已拒绝覆盖")
@@ -965,19 +1371,29 @@ class MusicArtistEnhancer(Patch):
             try:
                 _atomic_write_image(target_file, image_bytes)
                 if local_target is not None:
-                    old_mode = (stat.S_IMODE(local_target.stat().st_mode)
-                                if local_target.exists() else 0o644)
+                    try:
+                        lst = os.lstat(local_target)
+                        if stat.S_ISLNK(lst.st_mode):
+                            raise ValueError("artist.jpg 是符号链接，已拒绝覆盖")
+                        old_mode = stat.S_IMODE(lst.st_mode)
+                    except FileNotFoundError:
+                        old_mode = 0o644
                     _atomic_write_image(local_target, image_bytes, old_mode & 0o644)
                     saved_local_path = str(local_target)
                     local_backup.commit()
 
-                cur.execute(
-                    "UPDATE artist SET cover_guid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                    (cover_guid, aid),
+                conn.execute("BEGIN IMMEDIATE")
+                upd = conn.execute(
+                    "UPDATE artist SET cover_guid = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ? AND guid IS ? AND cover_guid IS ?",
+                    (cover_guid, aid, guid, old_cover_guid),
                 )
-                conn.commit()
+                if upd.rowcount != 1:
+                    raise RuntimeError("歌手记录已发生变化或被删除，已回滚本次封面写入")
+                conn.execute("COMMIT")
             except Exception:
-                conn.rollback()
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 if local_backup is not None:
                     try:
                         local_backup.rollback(force=True)
@@ -986,6 +1402,11 @@ class MusicArtistEnhancer(Patch):
                 target_file.unlink(missing_ok=True)
                 raise
 
+            # 新封面已生效：旧封面文件若不再被任何记录引用就删掉，避免封面库只增不减
+            removed_old = []
+            if old_cover_guid and old_cover_guid != cover_guid:
+                removed_old = self._remove_unreferenced_covers(conn, cover_root, {old_cover_guid})
+
         return {
             "ok": True,
             "id": aid,
@@ -993,6 +1414,7 @@ class MusicArtistEnhancer(Patch):
             "cover_guid": cover_guid,
             "saved_local_path": saved_local_path,
             "local_backup_id": local_backup.record.backup_id if local_backup else None,
+            "removed_old_cover": bool(removed_old),
         }
 
     def get_album_artist_stats(self, db_path: Path | None = None) -> dict:
@@ -1008,7 +1430,7 @@ class MusicArtistEnhancer(Patch):
                 "guest_artists": [],
             }
         try:
-            with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            with closing(self._connect_ro(db_path, timeout=5.0)) as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT COUNT(*) FROM artist")
                 total = cur.fetchone()[0]
@@ -1089,7 +1511,7 @@ class MusicArtistEnhancer(Patch):
         if not db_path:
             raise RuntimeError("未检测到飞牛音乐数据库")
 
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        with _backup.OPERATIONS, _music_write_lock, closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             conn.execute("BEGIN IMMEDIATE")
@@ -1161,6 +1583,22 @@ class MusicArtistEnhancer(Patch):
             for aid, artist_id, order in cur.fetchall():
                 album_artists_map.setdefault(aid, []).append((artist_id, order))
 
+            # 写前校验 track_artist 表结构：新增无默认值 NOT NULL 非主键列时拒绝写入，防删空关联
+            ta_cols = cur.execute("PRAGMA table_info(track_artist)").fetchall()
+            ta_names = {row[1] for row in ta_cols}
+            required_ta = {"track_id", "artist_id", "artist_order"}
+            if not required_ta.issubset(ta_names):
+                raise RuntimeError("track_artist 表缺少必要列，已中止净化以防破坏曲目关联")
+            extra_required = [
+                row[1] for row in ta_cols
+                if row[1] not in required_ta and int(row[3] or 0) == 1
+                and row[4] is None and int(row[5] or 0) == 0
+            ]
+            if extra_required:
+                raise RuntimeError(
+                    f"track_artist 表存在未兼容的必填列（{', '.join(extra_required)}），已中止净化"
+                )
+
             aligned_count = 0
             detached_artist_ids: set[int] = set()
             for tid, aid in tracks_to_align:
@@ -1176,12 +1614,23 @@ class MusicArtistEnhancer(Patch):
                     self._db_rows(cur, "track", "WHERE id = ?", (tid,))[0])
                 detached_artist_ids.update(row["artist_id"] for row in before)
                 cur.execute("DELETE FROM track_artist WHERE track_id = ?", (tid,))
+                seen_pairs: set[int] = set()
+                expected_pairs: list[tuple[int, int]] = []
                 for artist_id, order in target_artists:
+                    if artist_id in seen_pairs:
+                        continue
+                    seen_pairs.add(artist_id)
+                    expected_pairs.append((artist_id, order))
                     cur.execute(
-                        "INSERT OR IGNORE INTO track_artist (track_id, artist_id, artist_order) VALUES (?, ?, ?)",
+                        "INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (?, ?, ?)",
                         (tid, artist_id, order),
                     )
                 after = self._db_rows(cur, "track_artist", "WHERE track_id = ?", (tid,))
+                actual_pairs = [(row["artist_id"], row["artist_order"]) for row in
+                                sorted(after, key=lambda r: (r["artist_order"], r["artist_id"]))]
+                expected_sorted = sorted(expected_pairs, key=lambda pair: (pair[1], pair[0]))
+                if actual_pairs != expected_sorted:
+                    raise RuntimeError(f"曲目 {tid} 关联写入校验失败，已整笔回滚以防删空关联")
                 self._journal(cur, "track_artist", str(tid),
                               {"rows": before, "track_identity": track_identity,
                                "artist_identities": identities}, after)
@@ -1223,7 +1672,7 @@ class MusicArtistEnhancer(Patch):
         if not db_path:
             raise RuntimeError("未检测到飞牛音乐数据库")
 
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        with _backup.OPERATIONS, _music_write_lock, closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("""SELECT name FROM sqlite_master WHERE type='table'
@@ -1449,6 +1898,12 @@ class MusicArtistEnhancer(Patch):
                 return LocalLyricsStore(db_path, root, _env.BACKUP_DIR / "music-lyrics")
         return None
 
+    def scan_lyrics_import_candidates(self, cursor: int, limit: int) -> dict:
+        db_path = self._find_music_db()
+        if not db_path:
+            return {"error": "未找到飞牛音乐数据库"}
+        return LocalLyricsStore.list_import_candidates(db_path, cursor=cursor, limit=limit)
+
     def _read_audio_year(self, path: str) -> str:
         """只读取音频文件的时间字段，避免年份修复依赖其他标签。"""
         time_fields = (
@@ -1610,7 +2065,9 @@ class MusicArtistEnhancer(Patch):
                 except OSError:
                     # 不确定歌词目录是否可读时进入检查，而不是按未变更跳过。
                     latest_mtime = float("inf")
-                if db_ts and latest_mtime < db_ts:
+                # updated_ts 截断到秒：文件在库记录前不足 1 秒内被改，
+                # 仍可能晚于扫描器读取文件的时刻，所以按 db_ts - 1 比较。
+                if db_ts and latest_mtime < db_ts - 1:
                     skipped += 1
                     continue
             candidates.append({
@@ -1707,6 +2164,18 @@ class MusicArtistEnhancer(Patch):
 
     MUSIC_API_BASE = "http://127.0.0.1:5666/music/api/v1"
     MUSIC_API_TIMEOUT = 20
+    #: 飞牛音乐网页与 fnOS 同端口；面板（18080）展示歌手头像时需要拼音乐服务的绝对地址
+    MUSIC_WEB_HTTP_PORT = 5666
+    MUSIC_WEB_HTTPS_PORT = 5667
+    MUSIC_COVER_PATH = "/music/api/v1/static/cover"
+
+    def music_web_info(self) -> dict:
+        try:
+            panel_port = int(_env.PORT)
+        except (TypeError, ValueError, AttributeError):
+            panel_port = 18080
+        return {"http_port": self.MUSIC_WEB_HTTP_PORT, "https_port": self.MUSIC_WEB_HTTPS_PORT,
+                "panel_port": panel_port, "cover_path": self.MUSIC_COVER_PATH}
 
     def _music_api(self, path: str, token: str,
                    body: dict | None = None) -> tuple[bool, Any]:
@@ -1857,7 +2326,8 @@ class MusicArtistEnhancer(Patch):
             body = {
                 "guid": guid,
                 "title": tags.get("title") or row["title"],
-                "album": tags.get("album") or None,
+                # 文件没有 album 标签时回传现有专辑：提交 None 会把曲目移出原专辑
+                "album": tags.get("album") or cur_track.get("album") or None,
                 # 标签缺失或不能完整解析时保留旧项；完整解析则精确替换
                 "artistGUIDs": artist_guids,
                 "genreGUIDs": genre_guids,
@@ -2093,7 +2563,7 @@ class MusicArtistEnhancer(Patch):
             add("music.db 可读", os.access(str(db_path), os.R_OK), str(db_path))
             # 数据库结构：虚拟飞牛的版本可能表结构不同
             try:
-                with sqlite3.connect(str(db_path)) as conn:
+                with closing(self._connect_ro(db_path, timeout=5.0)) as conn:
                     tables = {r[0] for r in conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     need = {"artist", "album", "track", "track_artist"}
@@ -2110,8 +2580,9 @@ class MusicArtistEnhancer(Patch):
                         if any(k in tname.lower() for k in
                                ("lyric", "track", "album", "artist", "audio", "tag", "meta")):
                             try:
+                                quoted = tname.replace('"', '""')
                                 cols = sorted(r[1] for r in
-                                              conn.execute(f"PRAGMA table_info({tname})"))
+                                              conn.execute(f'PRAGMA table_info("{quoted}")'))
                                 report["fingerprint"]["table_columns"][tname] = cols
                             except Exception:
                                 continue
@@ -2120,7 +2591,8 @@ class MusicArtistEnhancer(Patch):
                         "其中歌词相关表见 fingerprint.table_columns")
                     for table, col in (("artist", "cover_guid"), ("artist", "name")):
                         if table in tables:
-                            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                            quoted = table.replace('"', '""')
+                            cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{quoted}")')}
                             report["fingerprint"][f"{table}.columns"] = sorted(cols)
                             add(f"{table}.{col} 字段存在", col in cols,
                                 f"{table} 字段：{sorted(cols)}",
@@ -2168,7 +2640,7 @@ class MusicArtistEnhancer(Patch):
         # ---- 3. 媒体目录（本地 artist.jpg 来源）----
         try:
             if db_path:
-                with sqlite3.connect(str(db_path)) as conn:
+                with closing(self._connect_ro(db_path, timeout=5.0)) as conn:
                     row = conn.execute(
                         "SELECT af.path FROM audio_file af LIMIT 1").fetchone()
                     if row and row[0]:
@@ -2206,6 +2678,43 @@ class MusicArtistEnhancer(Patch):
         report["ok"] = not blockers
         return report
 
+    @staticmethod
+    def _db_stamp(db_path: Path | None) -> tuple:
+        """music.db 及其 WAL 的修改时间：飞牛扫描入库后变化，用来判定缓存是否过期。"""
+        if not db_path:
+            return ()
+        stamp = []
+        for suffix in ("", "-wal"):
+            try:
+                st = os.stat(f"{db_path}{suffix}")
+                stamp.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamp.append(None)
+        return tuple(stamp)
+
+    def _run_heavy_scan(self, key: tuple | None, scan) -> dict | None:
+        """互斥执行重量级扫描；有缓存键时短时缓存。已有扫描在跑时返回 None。"""
+        if key is not None:
+            stamp = self._db_stamp(self._find_music_db())
+            now = time.monotonic()
+            with _scan_cache_lock:
+                hit = _scan_cache.get(key)
+                if (hit and now - hit[0] < SCAN_CACHE_TTL and hit[1] == stamp
+                        and hit[2] == _scan_generation):
+                    return {**hit[3], "cached": True}
+                generation = _scan_generation
+        if not _heavy_scan_lock.acquire(blocking=False):
+            return None
+        try:
+            result = scan()
+        finally:
+            _heavy_scan_lock.release()
+        if key is not None and isinstance(result, dict) and "error" not in result:
+            with _scan_cache_lock:
+                if generation == _scan_generation:
+                    _scan_cache[key] = (time.monotonic(), stamp, generation, result)
+        return result
+
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
         # GET /diagnose: 环境体检（虚拟飞牛等异常环境用来自助定位问题）
         if path == "/diagnose" and method == "GET":
@@ -2232,6 +2741,26 @@ class MusicArtistEnhancer(Patch):
                     return 200, p.read_text(encoding="utf-8")
             return 200, "/* fnmusic enhancer script */"
 
+        if path == "/lyrics-import-candidates" and method == "POST":
+            cursor, limit = body.get("cursor", 0), body.get("limit", 100)
+            if type(cursor) is not int or not 0 <= cursor <= 2**63 - 1:
+                return 400, {"error": "cursor 必须是有效的曲目 ID"}
+            if type(limit) is not int or not 1 <= limit <= 250:
+                return 400, {"error": "limit 必须是 1 到 250 之间的整数"}
+            try:
+                result = self._run_heavy_scan(
+                    None, lambda: self.scan_lyrics_import_candidates(cursor, limit))
+            except LyricsRefreshError as exc:
+                return 422, {"error": str(exc).removesuffix("，未写入")}
+            except (sqlite3.Error, OSError):
+                logger.exception("本地歌词待导入检测失败")
+                return 503, {"error": "无法读取飞牛音乐数据库，请稍后再试或运行环境体检"}
+            if result is None:
+                return 409, {"error": SCAN_BUSY_MESSAGE}
+            if "error" in result:
+                return 503, result
+            return 200, {"ok": True, **result}
+
         # GET /metadata-drift: 检测「文件内嵌标签」与「数据库值」的差异（只读）
         # 参数 full=1 全库检查（慢），limit=N 限制检查数量（先小范围试）
         if path.startswith("/metadata-drift") and method == "GET":
@@ -2245,7 +2774,12 @@ class MusicArtistEnhancer(Patch):
             except (TypeError, ValueError):
                 limit = 0
             try:
-                return 200, {"ok": True, "data": self.scan_metadata_drift(full=full, limit=limit)}
+                data = self._run_heavy_scan(
+                    ("metadata-drift", full, limit),
+                    lambda: self.scan_metadata_drift(full=full, limit=limit))
+                if data is None:
+                    return 200, {"ok": False, "busy": True, "error": SCAN_BUSY_MESSAGE}
+                return 200, {"ok": True, "data": data}
             except Exception as exc:
                 logger.exception("元数据差异检测失败")
                 return 200, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -2258,7 +2792,10 @@ class MusicArtistEnhancer(Patch):
             except (TypeError, ValueError):
                 return 200, {"ok": False, "error": "after_id 必须是整数"}
             try:
-                result = self.scan_missing_years(after_id)
+                result = self._run_heavy_scan(("missing-years", after_id),
+                                              lambda: self.scan_missing_years(after_id))
+                if result is None:
+                    return 200, {"ok": False, "busy": True, "error": SCAN_BUSY_MESSAGE}
                 return 200, {"ok": "error" not in result, "data": result,
                              **({"error": result["error"]} if "error" in result else {})}
             except Exception as exc:
@@ -2323,6 +2860,7 @@ class MusicArtistEnhancer(Patch):
                 "album_stats": album_stats,
                 "save_local_artist_jpg": _setting_enabled(
                     _store.CONFIG.get("save_local_artist_jpg", True)),
+                "music_web": self.music_web_info(),
             }
 
         # GET /align-status: 专辑艺术家对齐与客串歌手统计
@@ -2358,7 +2896,7 @@ class MusicArtistEnhancer(Patch):
             db_path = self._find_music_db()
             if not db_path:
                 return 500, {"error": "未检测到飞牛音乐数据库"}
-            with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            with closing(self._connect_ro(db_path, timeout=5.0)) as conn:
                 artists_map = self._collect_artists_with_dirs(conn)
                 kw = str(body.get("keyword") or body.get("search") or "").strip().lower()
                 results = list(artists_map.values())
@@ -2369,6 +2907,7 @@ class MusicArtistEnhancer(Patch):
                     "ok": True,
                     "total": len(results),
                     "artists": results,
+                    "music_web": self.music_web_info(),
                 }
 
         # GET /search-online: 在线搜图（网易云/QQ/酷狗）
@@ -2389,7 +2928,7 @@ class MusicArtistEnhancer(Patch):
             }
 
         # POST /scan-import-local: 默认全库；指定 artist_id 时只处理该歌手。
-        # body 可选 {"force": true} —— 忽略时间戳重导。
+        # body 可选 {"force": true, "artist_guid": "..."} —— 忽略时间戳重导 / 校验歌手身份。
         if path == "/scan-import-local" and method == "POST":
             try:
                 force = bool((body or {}).get("force"))
@@ -2397,7 +2936,10 @@ class MusicArtistEnhancer(Patch):
                 artist_id = int(raw_artist_id) if raw_artist_id is not None else None
                 if artist_id is not None and artist_id <= 0:
                     raise ValueError("歌手 ID 必须为正整数")
-                res = self.scan_and_import_local_covers(force=force, artist_id=artist_id)
+                artist_guid = (body or {}).get("artist_guid")
+                res = self.scan_and_import_local_covers(
+                    force=force, artist_id=artist_id, artist_guid=artist_guid
+                )
                 return 200, {"ok": True, "data": res}
             except ValueError as e:
                 return 400, {"error": str(e)}
@@ -2408,6 +2950,7 @@ class MusicArtistEnhancer(Patch):
         if path == "/save-cover" and method == "POST":
             aid = body.get("artist_id")
             aname = body.get("artist_name")
+            aguid = body.get("artist_guid")
             image_url = body.get("image_url")
             image_b64 = body.get("image_base64")
             save_local = bool(body.get("save_local", True))
@@ -2418,19 +2961,25 @@ class MusicArtistEnhancer(Patch):
                 if "," in image_b64:
                     image_b64 = image_b64.split(",", 1)[1]
                 try:
-                    image_bytes = base64.b64decode(image_b64)
+                    image_bytes = base64.b64decode(image_b64, validate=True)
                 except Exception:
                     return 400, {"error": "Base64 图片数据无效"}
+                if not detect_image_type(image_bytes):
+                    return 400, {"error": "图片不是 JPEG / PNG / WEBP 格式"}
 
             try:
                 res = self.save_artist_cover(
                     artist_id=int(aid) if aid else None,
                     artist_name=aname,
+                    artist_guid=aguid,
                     image_bytes=image_bytes,
                     image_url=image_url,
                     save_local=save_local,
                 )
                 return 200, {"ok": True, "data": res}
+            except ValueError as e:
+                # 链接不安全、内容不是图片、歌手不存在等都属于请求问题
+                return 400, {"error": str(e)}
             except Exception as e:
                 return 500, {"error": str(e)}
 

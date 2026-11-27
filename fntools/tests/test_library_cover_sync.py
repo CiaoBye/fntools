@@ -1,5 +1,6 @@
 """媒体库封面同步（Emby → 飞牛）：计划、预演、上传读回、去重与还原（无网络）。"""
 
+import hashlib
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ from core.patch import PatchContext
 from patches import library_cover_sync as lcs
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+JPEG = b"\xff\xd8\xff" + b"0" * 64
 
 
 class FakeEmby:
@@ -23,12 +25,18 @@ class FakeEmby:
                      {"name": "仅Emby", "id": "10", "tag": "t3"}]
         self.images = {"3": PNG, "117": PNG + b"2"}
         self.downloads = 0
+        self.reencoded = None
 
     def library_covers(self):
         return [dict(x) for x in self.libs]
 
-    def download_image(self, item_id, image_type="Primary", *, tag="", max_width=2000, quality=90):
+    def download_image(self, item_id, image_type="Primary", *, tag="", max_width=2000, quality=90,
+                       max_bytes=None, fmt=""):
         self.downloads += 1
+        self.max_bytes = max_bytes
+        self.formats = [*getattr(self, "formats", []), fmt]
+        if fmt and self.reencoded is not None:
+            return self.reencoded, "image/jpeg"
         return self.images.get(item_id), "image/png"
 
 
@@ -50,7 +58,9 @@ class FakeMedia:
 
     def upload_image(self, path, item_guid="", *, image_type="poster"):
         self.uploads += 1
-        assert Path(path).read_bytes().startswith(b"\x89PNG")
+        self.uploaded = Path(path).read_bytes()
+        self.uploaded_name = Path(path).name
+        assert self.uploaded.startswith((b"\x89PNG", b"\xff\xd8\xff"))
         return ApiResponse(True, 200, {"data": {"hash_path": f"h/{self.uploads}.png"}})
 
     def mdb_set_poster(self, guid, *, custom, poster=""):
@@ -121,6 +131,38 @@ class CoverSyncTests(unittest.TestCase):
         self.emby.libs[0]["tag"] = "t1-new"
         self.emby.images["3"] = PNG + b"changed"
         self.assertEqual(self.patch.sync_once()["synced"], ["A1_欧美电影"])
+
+    def _oversized_covers(self):
+        big = PNG + b"0" * lcs.MEDIA_UPLOAD_MAX_BYTES
+        self.emby.images.update({"3": big, "117": big})
+        return big
+
+    def test_oversized_cover_is_reencoded_before_upload(self):
+        big = self._oversized_covers()
+        self.emby.reencoded = JPEG
+        self.assertEqual(len(self.patch.sync_once()["synced"]), 2)
+        self.assertEqual(self.media.uploaded, JPEG)
+        self.assertTrue(self.media.uploaded_name.endswith(".jpg"), self.media.uploaded_name)
+        self.assertIn("jpg", self.emby.formats)
+        self.assertEqual(self.state["synced"]["g1"]["sha256"], hashlib.sha256(big).hexdigest())
+
+    def test_reencoded_cover_is_not_uploaded_again_when_original_is_unchanged(self):
+        self._oversized_covers()
+        self.emby.reencoded = JPEG
+        self.patch.sync_once()
+        self.emby.libs[0]["tag"] = "t1-new"
+        self.emby.reencoded = JPEG + b"different-encoder-output"
+        self.assertEqual(self.patch.sync_once()["synced"], [])
+        self.assertEqual(self.media.uploads, 2)
+
+    def test_cover_still_oversized_after_reencode_is_not_uploaded(self):
+        self._oversized_covers()
+        self.emby.reencoded = b"\xff\xd8\xff" + b"0" * lcs.MEDIA_UPLOAD_MAX_BYTES
+        result = self.patch.sync_once()
+        self.assertEqual(result["synced"], [])
+        self.assertIn("5MB", str(result["errors"]))
+        self.assertEqual(self.media.uploads, 0)
+        self.assertNotIn("g1", self.state.get("synced", {}))
 
     def test_invalid_download_is_reported_not_recorded(self):
         self.emby.images["3"] = b"<html>"

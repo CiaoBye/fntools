@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat as _stat
+import tempfile
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.5.13"
+APP_VERSION = "0.9.6"
 SERVER_PORT_DEFAULT = 18080
 
 
@@ -23,17 +25,56 @@ def _env_path(name: str) -> Path | None:
     return Path(value)
 
 
-def _first_writable(candidates: list[Path], fallback: Path) -> Path:
-    """返回第一个可写候选目录；都不行则返回 fallback（延迟到实际写入时报错）。"""
+def _is_under_tmp(path: Path) -> bool:
+    s = str(path)
+    tmp_root = tempfile.gettempdir().rstrip("/")
+    return s == "/tmp" or s.startswith("/tmp/") or (tmp_root and (s == tmp_root or s.startswith(tmp_root + "/")))
+
+
+def _ensure_safe_dir(cand: Path) -> bool:
+    """以 root 运行且目标位于 /tmp 等世界可写目录时，拒绝软链、非 root 属主或非 0700 目录。"""
+    is_root = os.geteuid() == 0
+    under_tmp = _is_under_tmp(cand)
+    if is_root and under_tmp:
+        if cand.is_symlink():
+            return False
+        if cand.exists():
+            st = cand.lstat()
+            if not _stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+                return False
+            if (st.st_mode & 0o077) != 0:
+                os.chmod(cand, 0o700)
+                st = cand.lstat()
+                if (st.st_mode & 0o077) != 0:
+                    return False
+        else:
+            cand.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = cand.lstat()
+            if cand.is_symlink() or not _stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+                return False
+            os.chmod(cand, 0o700)
+        return os.access(cand, os.W_OK)
+    cand.mkdir(parents=True, exist_ok=True)
+    return os.access(cand, os.W_OK)
+
+
+def _first_writable(candidates: list[Path | None], fallback: Path) -> Path:
+    """返回第一个可写候选目录；都不行则返回 fallback（root 绝不回退到不安全的 /tmp 目录）。"""
     for cand in candidates:
         if cand is None:
             continue
         try:
-            cand.mkdir(parents=True, exist_ok=True)
-            if os.access(cand, os.W_OK):
+            if _ensure_safe_dir(cand):
                 return cand
         except OSError:
             continue
+    if os.geteuid() == 0 and _is_under_tmp(fallback):
+        try:
+            if _ensure_safe_dir(fallback):
+                return fallback
+        except OSError:
+            pass
+        return Path(tempfile.mkdtemp(prefix="fntools-root-"))
     return fallback
 
 
@@ -165,6 +206,8 @@ CODE_WATCH_FILES = (
     "core/store.py",
     "core/locking.py",
     "core/icon_recovery.py",
+    "core/bind_mount.py",
+    "core/docker_web_mount.py",
     "patches/music_artist_enhancer.py",
     "patches/music_lyrics_refresh.py",
     "patches/music_features.py",
@@ -172,13 +215,21 @@ CODE_WATCH_FILES = (
     "patches/poster_search_all_langs.py",
     "patches/emby_poster_sync.py",
     "patches/hide_no_avatar_actors.py",
+    "patches/danmaku.py",
+    "patches/library_cover_sync.py",
     "patches/docker_icon_manager.py",
     "patches/fnos_app_icons.py",
     "patches/compose_icons.py",
     "clients/docker_api.py",
+    "clients/container_icon_probe.py",
     "clients/icon_library.py",
     "clients/secure_download.py",
     "clients/http_ipv4.py",
+    "clients/emby.py",
+    "clients/media.py",
+    "clients/tmdb.py",
+    "clients/fanart.py",
+    "clients/fn_cloud.py",
 )
 
 
@@ -359,6 +410,8 @@ DATA_ROOT = _first_writable(
 
 # 应用是否已安装到系统（用于 CLI 提示，不只是看环境变量）
 INSTALLED = PKG_VAR is not None or _installed_pkg_var() is not None
+# 进程启动时是否发生已安装应用的数据目录漂移（如包数据目录不可写回退到 /tmp）
+DATA_ROOT_DRIFTED = bool(INSTALLED and DATA_ROOT != EXPECTED_DATA_ROOT)
 
 # 当前进程是否真的能读写 DATA_ROOT。
 # 典型场景：普通用户在命令行执行 fntools doctor，而 root 应用的数据目录
@@ -383,11 +436,24 @@ PID_FILE = DATA_ROOT / "app.pid"
 AUDIT_LOG = LOG_DIR / "audit.log"
 APP_LOG = LOG_DIR / "app.log"
 
-PORT = int(os.environ.get("TRIM_SERVICE_PORT") or SERVER_PORT_DEFAULT)
+def _parse_port(raw: str | None) -> int:
+    if not raw:
+        return SERVER_PORT_DEFAULT
+    try:
+        port = int(raw)
+        return port if 1 <= port <= 65535 else SERVER_PORT_DEFAULT
+    except ValueError:
+        return SERVER_PORT_DEFAULT
+
+
+PORT = _parse_port(os.environ.get("TRIM_SERVICE_PORT"))
 
 
 def ensure_dirs() -> None:
     """创建运行所需目录（幂等）。"""
+    if os.geteuid() == 0 and _is_under_tmp(DATA_ROOT):
+        if not _ensure_safe_dir(DATA_ROOT):
+            raise RuntimeError(f"拒绝使用不安全的临时数据目录：{DATA_ROOT}")
     for d in (DATA_ROOT, BACKUP_DIR, LOG_DIR):
         d.mkdir(parents=True, exist_ok=True)
 

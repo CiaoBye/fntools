@@ -19,7 +19,7 @@ class NativePosterRouteTests(unittest.TestCase):
         tmdb.assert_not_called();media.save_edit_detail.assert_not_called();media.refresh_item.assert_not_called()
     def test_only_selected_native_image_is_imported_without_saving_movie(self):
         p=PosterSearchAllLanguages();media=Mock();cloud=Mock()
-        cloud.download.return_value=b'fake bytes'
+        cloud.download.return_value=b'RIFF\x10\x00\x00\x00WEBPVP8 fake'
         media.upload_image.return_value=ApiResponse(True,200,{'data':{'hash_path':'/new.webp','filename':'new.webp'}})
         p._images=Mock(return_value=({'images':[{'fntools_cloud_path':'/a.webp'}]},media,cloud))
         with patch.object(store,'patch_state',return_value={'enabled':True}):
@@ -75,7 +75,7 @@ class NativePosterRouteTests(unittest.TestCase):
 
     def test_photo_type_variants_in_import(self):
         p=PosterSearchAllLanguages();media=Mock();cloud=Mock()
-        cloud.download.return_value=b'bytes'
+        cloud.download.return_value=b'RIFF\x10\x00\x00\x00WEBPVP8 data'
         media.upload_image.return_value=ApiResponse(True,200,{'data':{'hash_path':'/h.webp','filename':'h.webp'}})
         p._images=Mock(return_value=({'images':[{'fntools_cloud_path':'/b.webp'}]},media,cloud))
         with patch.object(store,'patch_state',return_value={'enabled':True}):
@@ -113,9 +113,9 @@ class NativePosterRouteTests(unittest.TestCase):
         cloud.images.return_value={'posters':['/fallback.webp']}
         media=Mock()
         media.library_entries.return_value=[{'guid':'other','type':'Movie'}]
-        media.item_info.return_value=ApiResponse(True,200,{'data':{'guid':'g_target','tmdb_id':'200','type':'Movie'}})
+        media.item_info.return_value=ApiResponse(True,200,{'data':{'guid':'g-target','tmdb_id':'200','type':'Movie'}})
         with patch('patches.poster_search_all_langs.MediaClient',return_value=media), patch('patches.poster_search_all_langs.FnCloudClient',return_value=cloud):
-            data,_,_=PosterSearchAllLanguages()._images({'guid':'g_target','photo_type':'posters','source':'native'})
+            data,_,_=PosterSearchAllLanguages()._images({'guid':'g-target','photo_type':'posters','source':'native'})
         self.assertEqual([x['fntools_cloud_path'] for x in data['images']],['/fallback.webp'])
 
     def test_js_native_fetch_failure_falls_back_to_get_from_cloud(self):

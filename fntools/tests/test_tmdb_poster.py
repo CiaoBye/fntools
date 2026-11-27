@@ -47,8 +47,8 @@ class TmdbTests(unittest.TestCase):
             client.images('movie','42')
             self.assertEqual(build.call_args.args[0].proxies,{'http':'http://nas:1080','https':'http://nas:1080'})
             response.url='https://image.tmdb.org/t/p/original/a.jpg'
-            response.headers={'Content-Type':'image/jpeg'}; response.read.return_value=b'jpeg'
-            self.assertEqual(client.download('/a.jpg'),b'jpeg')
+            response.headers={'Content-Type':'image/jpeg'}; response.read.return_value=b'\xff\xd8\xffjpeg'
+            self.assertEqual(client.download('/a.jpg'),b'\xff\xd8\xffjpeg')
         self.assertEqual(opener.open.call_count,2)
         for proxy in ['socks5://nas:1080','http://user:pass@nas:1080','http://nas/path']:
             with self.assertRaises(TmdbError): TmdbClient('x',proxy_url=proxy)
@@ -63,7 +63,7 @@ class TmdbTests(unittest.TestCase):
     def test_import_only_selected_candidate(self):
         p=PosterSearchAllLanguages();store.set_patch_state(p.meta.id,enabled=True)
         media=Mock();media.upload_image.return_value=ApiResponse(ok=True,status=200,data={'data':{'hash_path':'img/new.jpg','filename':'new.jpg'}})
-        tmdb=Mock();tmdb.download.return_value=b'jpeg-content'
+        tmdb=Mock();tmdb.download.return_value=b'\xff\xd8\xffjpeg-content'
         data={'images':[{'fntools_tmdb_path':'/a.jpg'},{'fntools_tmdb_path':'/b.jpg'}]}
         p._images=Mock(return_value=(data,media,tmdb))
         status,result=p.handle_request('POST','/import',{'path':'/b.jpg','photo_type':'posters'})

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -43,18 +44,18 @@ def check_binary_compatibility(binary: bytes) -> tuple[bool, str, tuple[str, str
     if b'%s_%s_%d_%d_%s_%s' not in binary or b'nonce=%d&timestamp=%d&sign=%s' not in binary:
         return False, '缺少签名格式字符串', None
 
-    # 优先使用二进制中嵌入的官方认证签名凭据
-    if _OFFICIAL_CLIENT_ID.encode('ascii') in binary and _OFFICIAL_MATERIAL.encode('ascii') in binary:
+    # 只认已核验的官方签名凭据。新版若更换了 client id，二进制里的 UUID 很多，
+    # 无法确认哪个才是签名用的那一个；误用会让签名全部失败却显示「兼容」，
+    # 所以凭据不能确认时一律判为不兼容，等待 FnTools 适配。
+    has_id = _OFFICIAL_CLIENT_ID.encode('ascii') in binary
+    has_material = _OFFICIAL_MATERIAL.encode('ascii') in binary
+    if has_id and has_material:
         return True, '签名凭据自检通过', (_OFFICIAL_CLIENT_ID, _OFFICIAL_MATERIAL)
-
-    # 动态扫描备用 UUID 凭据（支持未来版本更新凭据）
-    uuid_matches = re.findall(rb'[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}', binary)
-    if uuid_matches and _OFFICIAL_MATERIAL.encode('ascii') in binary:
-        for u in uuid_matches:
-            uid_str = u.decode('ascii')
-            return True, '动态识别签名凭据自检通过', (uid_str, _OFFICIAL_MATERIAL)
-
-    return False, '未能在二进制中识别有效签名凭据', None
+    if has_material:
+        return False, '签名 client id 已变更，无法确认新凭据，需要 FnTools 适配该影视版本', None
+    if has_id:
+        return False, '签名密钥材料已变更，无法确认新凭据，需要 FnTools 适配该影视版本', None
+    return False, '未能在二进制中识别已核验的签名凭据，需要 FnTools 适配该影视版本', None
 
 
 def _credentials(binary: bytes) -> tuple[str, str]:
@@ -63,6 +64,42 @@ def _credentials(binary: bytes) -> tuple[str, str]:
     if not ok or creds is None:
         raise FnCloudError(unsupported)
     return creds
+
+
+# 解析结果按 (路径, mtime_ns, 大小) 缓存：影视程序 70MB+，不能每次签名都整读一遍。
+# 加锁保证并发请求只读一次，其余请求等待后直接命中缓存。
+_BINARY_CACHE: dict[str, dict] = {}
+_BINARY_CACHE_MAX = 16
+_BINARY_LOCK = threading.Lock()
+
+
+def _binary_info(path: Path) -> dict:
+    """读取并解析影视二进制（带缓存）：{sha256, ok, message, creds}；读取失败抛 OSError。"""
+    with _BINARY_LOCK:
+        st = path.stat()
+        path_key = str(path)
+        key = (path_key, st.st_mtime_ns, st.st_size)
+        cached = _BINARY_CACHE.get(path_key)
+        if cached is not None and cached['key'] == key:
+            return cached
+        if st.st_size > _MAX_BINARY:
+            ok, msg, creds, sha = False, '二进制大小异常', None, None
+        else:
+            with path.open('rb') as source:
+                binary = source.read(_MAX_BINARY + 1)
+            sha = hashlib.sha256(binary).hexdigest()
+            ok, msg, creds = check_binary_compatibility(binary)
+            del binary
+        entry = {'key': key, 'sha256': sha, 'ok': ok, 'message': msg, 'creds': creds}
+        if path_key not in _BINARY_CACHE and len(_BINARY_CACHE) >= _BINARY_CACHE_MAX:
+            _BINARY_CACHE.pop(next(iter(_BINARY_CACHE)))
+        _BINARY_CACHE[path_key] = entry
+        return entry
+
+
+def _clear_binary_cache() -> None:
+    with _BINARY_LOCK:
+        _BINARY_CACHE.clear()
 
 
 def get_installed_media_version() -> str | None:
@@ -113,8 +150,7 @@ class FnCloudClient:
                 'binary_path': str(self.binary_path),
             }
         try:
-            with self.binary_path.open('rb') as source:
-                binary = source.read(_MAX_BINARY + 1)
+            info = _binary_info(self.binary_path)
         except OSError as exc:
             return {
                 'compatible': False,
@@ -123,9 +159,9 @@ class FnCloudClient:
                 'installed_version': installed_ver,
                 'binary_path': str(self.binary_path),
             }
-        sha = hashlib.sha256(binary).hexdigest()
-        known_ver = next((v for v, h in AUDITED_SHA256S.items() if h == sha), None)
-        ok, msg, creds = check_binary_compatibility(binary)
+        sha = info['sha256']
+        known_ver = next((v for v, h in AUDITED_SHA256S.items() if h == sha), None) if sha else None
+        ok, msg = info['ok'], info['message']
         status = 'audited' if known_ver else ('self_adapted' if ok else 'incompatible')
         version_label = known_ver or installed_ver or '最新版'
         if ok:
@@ -145,15 +181,17 @@ class FnCloudClient:
             'binary_path': str(self.binary_path),
         }
 
-    def _sign(self, body: bytes, path='/meta/images') -> str:
+    def _cached_credentials(self) -> tuple[str, str]:
         try:
-            with self.binary_path.open('rb') as source:
-                binary = source.read(_MAX_BINARY + 1)
+            info = _binary_info(self.binary_path)
         except OSError:
             raise FnCloudError('无法读取本机飞牛影视程序，不能查询原生多语言海报') from None
-        if len(binary) > _MAX_BINARY:
-            raise FnCloudError('本机飞牛影视程序超出已适配大小')
-        client_id, material = _credentials(binary)
+        if not info['ok'] or info['creds'] is None:
+            raise FnCloudError('当前飞牛影视版本尚未适配原生多语言海报，请使用飞牛默认来源或 TMDB')
+        return info['creds']
+
+    def _sign(self, body: bytes, path='/meta/images') -> str:
+        client_id, material = self._cached_credentials()
         nonce = secrets.randbelow(900000) + 100000
         timestamp = time.time_ns() // 1000000
         digest = hashlib.md5(body).hexdigest()

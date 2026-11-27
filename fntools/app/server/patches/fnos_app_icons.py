@@ -1,16 +1,12 @@
-"""系统应用图标：替换飞牛桌面 / 应用中心里各应用的图标。
+"""系统应用图标：基于单文件只读 mount --bind 替换飞牛桌面内置系统应用图标。
 
-真机确认（fnOS 1.2.0701）：
-  * 应用图标位于 `/usr/trim/www/static/app/icons/<appid>/icon.png`，
-    当前设备有 23 个应用（trim.docker、trim.media、trim.photos、trim.file-manager …）；
-  * 这些文件是**系统安装时展开的 live 资源**（mtime = 系统安装时间），
-    而 `/usr/trim/share/.restore/www.zip` 更早，是安装包自带的归档；
-    平时不会从归档重建，因此改 live 文件即可持久生效；
-  * 若将来系统升级重建了 live 资源，本功能会在面板上提示「图标已被系统覆盖，请重新应用」，
-    而不是静默失效。
-
-与「Docker 容器图标」共用同一个图标库与下载缓存，但写入目标不同，
-因此拆成独立补丁，两者可分别启停。
+真机确认（fnOS 1.2.1102）：
+  * 内置系统应用图标位于 `/usr/trim/www/static/app/icons/<appid>/icon.png`（23 个）；
+  * `ngx_http_trim_recover_module` 仅通过纯 inotify 监听 `/usr/trim/www`，
+    而 Linux `mount --bind` + `remount,ro,bind` 修改内核挂载表且不触发底层 inotify 事件，
+    可实现零写入 `/usr/trim/www`、零恢复风暴、零前端断连；
+  * 自定义图标本体保存在 `DATA_ROOT/app-icons/<appid>.png`，停用或还原时 `umount` 即可
+    立即恢复底层未动过的官方图标；NAS 重启后 `on_start()` 自动恢复只读挂载。
 """
 
 from __future__ import annotations
@@ -20,17 +16,17 @@ import binascii
 import hashlib
 import logging
 import os
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from clients import secure_download
-from clients.icon_library import IconLibrary, IconLibraryError, is_png
+from clients.icon_library import IconLibrary, IconLibraryError, is_png, png_problem
 from core import backup as _backup
+from core import bind_mount as _bind_mount
+from core import docker_web_mount as _docker_web
 from core import env as _env
 from core import store as _store
-from core import icon_recovery as _icon_recovery
 from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
@@ -82,9 +78,13 @@ def _sha256(data: bytes) -> str:
 
 
 def _safe_appid(appid: str) -> str:
-    """应用 id 只允许字母数字与点/下划线/连字符，且不得含路径成分。"""
+    """应用 id 只允许字母数字与点/下划线/连字符，且不得含路径成分。
+
+    以 "." 开头的一律拒绝："." 本身会指向图标根目录（写到根下的 icon.png），
+    "._xxx" 是 macOS 元数据目录。
+    """
     value = (appid or "").strip()
-    if not value or len(value) > 64:
+    if not value or len(value) > 64 or value.startswith("."):
         return ""
     if "/" in value or "\\" in value or ".." in value:
         return ""
@@ -99,17 +99,15 @@ class FnosAppIcons(Patch):
         id=PATCH_ID,
         group="docker",
         name="系统应用图标",
-        desc="替换飞牛桌面与应用中心的应用图标，写入前自动备份，可单个或一键还原。",
-        version="1.0.0",
+        desc="替换飞牛桌面内置系统应用图标，只读挂载生效。",
+        version="1.1.0",
         mode="inject",
-        risk="medium",
+        risk="low",
         needs_root=True,
-        # 当前 fnOS 对 /usr/trim/www 有秒级还原保护，写进去也会被还原，
-        # 因此默认关闭，避免用户误开后反复触发 www 重建。
         default_enabled=False,
+        file_recovery_required=False,
         requires_paths=[str(FNOS_APP_ICONS_DIR)],
-        docs="写入 /usr/trim/www/static/app/icons/<appid>/icon.png；"
-             "注意该目录会被飞牛从 www.zip 在约 10 秒内还原，当前系统版本下无法持久生效。",
+        docs="只读挂载生效，飞牛系统大版本升级前建议先关闭。",
     )
 
     # ---- 内部工具 -----------------------------------------------------------
@@ -134,7 +132,8 @@ class FnosAppIcons(Patch):
     def _library(self) -> IconLibrary:
         return IconLibrary(self._cache_dir(), LIBRARY_INDEX,
                            proxy_url=str(_store.CONFIG.get("poster_proxy_url") or ""),
-                           local_dir=self._local_dir())
+                           local_dir=self._local_dir(),
+                           overlay_index_path=Path(_env.DATA_ROOT) / "icon-index-overlay.json")
 
     def _target(self, appid: str) -> Path:
         return FNOS_APP_ICONS_DIR / appid / "icon.png"
@@ -147,43 +146,63 @@ class FnosAppIcons(Patch):
     def _stored_path(self, appid: str) -> Path:
         return self._store_dir() / f"{appid}.png"
 
-    # ---- 关于自愈：已停用 ----------------------------------------------------
-    # 实测（fnOS 1.2.0701）：往 /usr/trim/www/ 写文件后，飞牛会在 **10 秒内**
-    # 从 /usr/trim/share/.restore/www.zip 还原，并且每次改动都触发一次 www 重建
-    # （前端与飞牛桌面客户端在重建瞬间会「连接已断开」）。
-    # 所以「反复写回」不是自愈而是拉锯：既无效又伤客户端。
-    # restore_missing() 保留为显式工具（例如将来配合「写 www.zip 归档」的方案使用），
-    # 但不再由守护线程自动调用。
     def on_start(self, ctx: PatchContext) -> None:
-        return
+        if self._enabled():
+            self.restore_missing()
 
     @operation_locked
-    def restore_missing(self) -> int:
-        """把被系统重置的图标按副本写回，返回恢复数量。"""
-        count = 0
-        for appid, entry in list(self._assignments().items()):
-            stored = self._stored_path(appid)
-            if not stored.is_file():
+    def _reapply_apps(self, appids: list[str]) -> dict[str, Any]:
+        """为已配置但未处于只读挂载状态的应用图标恢复 mount --bind。"""
+        assignments = self._assignments()
+        results: list[dict[str, Any]] = []
+        done = 0
+        for appid in appids:
+            safe = _safe_appid(appid)
+            if not safe or safe != appid:
+                results.append({"app": appid, "status": "failed", "message": "非法的应用 id"})
                 continue
-            target = self._target(appid)
-            try:
-                current = _sha256(target.read_bytes()) if target.is_file() else ""
-            except OSError:
-                current = ""
-            if current == entry.get("sha256"):
+            entry = assignments.get(safe)
+            if not isinstance(entry, dict) or not entry:
+                results.append({"app": safe, "status": "skipped", "message": "没有该图标的记录"})
+                continue
+            target = self._target(safe)
+            if _bind_mount.is_mounted(target):
+                results.append({"app": safe, "status": "skipped", "message": "图标已挂载，无需重新应用"})
+                continue
+            stored = self._stored_path(safe)
+            if not stored.is_file():
+                results.append({"app": safe, "status": "failed", "message": "没有可用的图标副本，请重新选择图标"})
                 continue
             try:
                 data = stored.read_bytes()
                 if not is_png(data):
+                    results.append({"app": safe, "status": "failed", "message": "图标副本损坏，请重新选择图标"})
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                updated = self._write_icon(appid, data, source=str(entry.get("source") or ""),
-                                           name=str(entry.get("name") or ""))
-                self._save_assignment(appid, {**updated, "recovered_at": int(time.time())})
-                count += 1
-            except OSError as exc:
-                LOG.warning("恢复应用图标失败 %s：%s", appid, exc)
-        return count
+                expected_sha = str(entry.get("sha256") or "")
+                if expected_sha and _sha256(data) != expected_sha:
+                    results.append({"app": safe, "status": "failed", "message": "图标副本摘要与记录不一致，请重新选择图标"})
+                    continue
+                ok, err = _bind_mount.bind_mount_ro(stored, target)
+                if not ok:
+                    results.append({"app": safe, "status": "failed", "message": f"只读挂载失败：{err}"})
+                    continue
+                self._save_assignment(safe, {
+                    **entry,
+                    "mounted": True,
+                    "recovered_at": int(time.time()),
+                })
+                results.append({"app": safe, "status": "reapplied", "message": "已恢复挂载"})
+                done += 1
+            except (OSError, ValueError) as exc:
+                LOG.warning("恢复应用图标挂载失败 %s：%s", safe, exc)
+                results.append({"app": safe, "status": "failed", "message": str(exc)})
+        return {"results": results, "reapplied": done}
+
+    @operation_locked
+    def restore_missing(self) -> int:
+        """把所有未挂载的自定义图标恢复只读挂载，返回恢复数量。"""
+        res = self._reapply_apps(list(self._assignments().keys()))
+        return int(res.get("reapplied") or 0)
 
     def _app_ids(self) -> list[str]:
         """扫描应用目录：只看含 icon.png 的子目录。"""
@@ -209,20 +228,25 @@ class FnosAppIcons(Patch):
         _store.update_patch_mapping(PATCH_ID, "assignments", appid, entry)
 
     def _state_of(self, appid: str) -> dict[str, Any]:
-        """返回该应用图标的当前状态（含「被系统覆盖」检测）。"""
+        """返回该应用图标的当前状态（含只读挂载状态）。"""
         target = self._target(appid)
         entry = self._assignments().get(appid) or {}
         exists = target.is_file()
+        mounted = _bind_mount.is_mounted(target)
+        assigned = bool(entry)
+        # 已配置但未挂载（如重启后尚未恢复挂载）标记为 overridden 以便一键恢复挂载
+        overridden = assigned and not mounted
         current = ""
-        if exists:
+        if mounted and self._stored_path(appid).is_file():
+            current = str(entry.get("sha256") or "")
+        elif exists:
             try:
                 current = _sha256(target.read_bytes())
             except OSError:
                 current = ""
-        # 内容不符、或文件已被系统重建抹掉，都算「被系统重置」
-        overridden = bool(entry) and current != entry.get("sha256")
         return {
-            "assigned": bool(entry),
+            "assigned": assigned,
+            "mounted": mounted,
             "overridden": overridden,
             "exists": exists,
             "sha256": current,
@@ -240,93 +264,118 @@ class FnosAppIcons(Patch):
         if not apps:
             return PatchStatus(available=False, message="图标目录下没有可替换的应用")
         assignments = self._assignments()
+        mounted_count = sum(1 for a in assignments if _bind_mount.is_mounted(self._target(a)))
         overridden = [a for a in assignments if self._state_of(a)["overridden"]]
-        enabled = bool(_store.patch_state(PATCH_ID).get("enabled"))
-        message = f"{len(apps)} 个应用，已换 {len(assignments)} 个"
-        if overridden:
-            message = f"有 {len(overridden)} 个图标已被系统覆盖，请重新应用"
+        enabled = self._enabled()
+        message = f"{len(apps)} 个应用，已换 {len(assignments)}"
+        if enabled and overridden:
+            message = f"{len(overridden)} 个图标未挂载，可点「恢复挂载」"
         return PatchStatus(
             available=True,
             enabled=enabled,
-            healthy=None if not enabled or not overridden else False,
+            healthy=None if not enabled else (len(overridden) == 0),
             message=message,
             details={"apps": len(apps), "assigned": len(assignments),
-                     "overridden": len(overridden)},
+                     "mounted_count": mounted_count,
+                     "overridden": len(overridden),
+                     "mount_mode": "bind_ro",
+                     "support_level": "supported"},
         )
 
     def apply(self, ctx: PatchContext) -> ApplyResult:
         apps = self._app_ids()
         if not apps:
             return ApplyResult(ok=False, message="未找到可替换的应用图标")
+        if ctx.dry_run:
+            return ApplyResult(ok=True, message=f"预演：可开启（{len(apps)} 个内置应用）",
+                               actions=[f"识别到 {len(apps)} 个应用", "将开启系统应用图标只读挂载"])
         _store.set_patch_state(PATCH_ID, enabled=True)
-        return ApplyResult(ok=True, message=f"系统应用图标已开启（{len(apps)} 个应用）",
-                           actions=[f"识别到 {len(apps)} 个应用"])
+        restored = self.restore_missing()
+        msg = f"系统应用图标已开启（{len(apps)} 个应用" + (f"，已恢复挂载 {restored} 个" if restored else "") + "）"
+        return ApplyResult(ok=True, message=msg, actions=[f"识别到 {len(apps)} 个应用"])
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
+        assignments = list(self._assignments().keys())
+        if ctx.dry_run:
+            return ApplyResult(ok=True, message="预演：将解除所有图标挂载并恢复官方原图（副本保留）",
+                               actions=[f"将解除 {len(assignments)} 个图标只读挂载"])
+        errors: list[str] = []
+        for appid in assignments:
+            ok, err = _bind_mount.bind_umount(self._target(appid))
+            if not ok:
+                errors.append(f"{appid}: {err}")
+        if errors:
+            return ApplyResult(ok=False, message="部分图标卸载失败：" + "; ".join(errors))
         _store.set_patch_state(PATCH_ID, enabled=False)
-        assigned = len(self._assignments())
         return ApplyResult(
             ok=True,
-            message=(f"已关闭入口；{assigned} 个自定义图标予以保留，如需还原请在面板里执行"
-                     if assigned else "已关闭入口"),
+            message=(f"已关闭并解除挂载，原系统图标已立即恢复（{len(assignments)} 个自定义副本保留）"
+                     if assignments else "已关闭入口"),
         )
 
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
+        if not FNOS_APP_ICONS_DIR.is_dir():
+            return False, "未找到飞牛应用图标目录"
         apps = self._app_ids()
         if not apps:
             return False, "没有可替换的应用图标"
         probe_dir = self._target(apps[0]).parent
-        try:
-            probe = probe_dir / ".fntools-write-probe"
-            probe.write_bytes(b"")
-            probe.unlink(missing_ok=True)
-        except OSError as exc:
-            return False, f"图标目录不可写：{exc}"
+        if not os.access(probe_dir, os.R_OK):
+            return False, f"图标目录不可读：{probe_dir}"
         return True, ""
+
+    @operation_locked
+    def on_rollback(self, ctx: PatchContext) -> None:
+        """回滚时按受影响范围卸载只读挂载并清理副本与状态映射；卸载失败时保留对应记录。"""
+        if ctx.backup is not None:
+            rec = ctx.backup.record
+            paths = {item.path for item in rec.items}
+            # 非本补丁主恢复点的旧单条回滚仅按路径匹配对应 appid，避免误清其他应用图标
+            cur_bid = _store.patch_state(PATCH_ID).get("backup_id")
+            if rec.items or (cur_bid and rec.backup_id != cur_bid):
+                for appid in list(self._assignments()):
+                    if str(self._target(appid)) in paths:
+                        ok, _err = _bind_mount.bind_umount(self._target(appid))
+                        if ok:
+                            self._drop_stored(appid)
+                            self._save_assignment(appid, None)
+                return
+        for appid in list(self._assignments()):
+            ok, _err = _bind_mount.bind_umount(self._target(appid))
+            if ok:
+                self._drop_stored(appid)
+                self._save_assignment(appid, None)
 
     # ---- 写入 / 还原 --------------------------------------------------------
     @operation_locked
-    def _write_icon(self, appid: str, data: bytes, *, source: str, name: str) -> dict[str, Any]:
+    def _write_icon(self, appid: str, data: bytes, *, source: str, name: str,
+                    require_enabled: bool = False) -> dict[str, Any]:
+        if require_enabled and not self._enabled():
+            raise PermissionError("「系统应用图标」功能未开启，请先开启后再替换")
         safe = _safe_appid(appid)
         if not safe:
             raise ValueError("非法的应用 id")
         target = self._target(safe)
         if not target.parent.is_dir():
             raise ValueError(f"应用目录不存在：{safe}")
-        if target.is_symlink():
+        if target.parent.is_symlink() or target.is_symlink():
             raise ValueError("目标图标是符号链接，已拒绝覆盖")
-        if not is_png(data):
-            raise ValueError("图标内容不是 PNG 图片")
         if len(data) > MAX_ICON_BYTES:
             raise ValueError("图标不能超过 5 MB")
-        previous = self._assignments().get(safe) or {}
+        problem = png_problem(data)
+        if problem:
+            raise ValueError(f"图标内容不合格：{problem}")
 
-        mgr = _backup.BackupManager(PATCH_ID, reason=f"替换系统应用图标：{safe}")
-        mgr.track(target)
+        stored = self._stored_path(safe)
         digest = _sha256(data)
-        try:
-            mode = (target.stat().st_mode & 0o777) if target.exists() else 0o644
-            _backup.atomic_write(str(target), data, mode=mode)
-            if _sha256(target.read_bytes()) != digest:
-                raise RuntimeError("写入后校验不一致")
-            mgr.commit()
-        except BaseException:
-            try:
-                mgr.rollback(force=True)
-            except Exception:  # noqa: BLE001
-                LOG.exception("系统应用图标写入失败后回滚也失败：%s", target)
-            raise
 
-        recovery = _icon_recovery.finish_write(PATCH_ID, target, previous, mgr)
+        def write_stored(dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _backup.atomic_write(str(dest), data, mode=0o644)
 
-        # 另外留一份副本：/usr/trim/www 会被飞牛从 www.zip 整体重建，
-        # 届时官方图标会覆盖我们的改动，靠这份副本自动写回。
-        try:
-            store_dir = self._store_dir()
-            store_dir.mkdir(parents=True, exist_ok=True)
-            _backup.atomic_write(str(self._stored_path(safe)), data, mode=0o644)
-        except OSError as exc:
-            LOG.warning("保存应用图标副本失败 %s：%s", safe, exc)
+        ok, err = _bind_mount.remount_replace(stored, target, write_stored)
+        if not ok:
+            raise OSError(f"只读挂载应用图标失败：{err}")
 
         entry = {
             "app": safe,
@@ -334,7 +383,7 @@ class FnosAppIcons(Patch):
             "name": name,
             "sha256": digest,
             "at": int(time.time()),
-            "backup_id": recovery.backup_id,
+            "mounted": True,
         }
         self._save_assignment(safe, entry)
         return entry
@@ -351,33 +400,37 @@ class FnosAppIcons(Patch):
             if not _safe_appid(appid) or self._target(appid).is_symlink():
                 results.append({"app": appid, "status": "skipped", "message": "目标路径不安全，未修改"})
                 continue
-            record = _icon_recovery.normalize(PATCH_ID, self._target(appid), entry)
-            if record is None:
-                results.append({"app": appid, "status": "skipped", "message": "找不到恢复点"})
+            ok, err = _bind_mount.bind_umount(self._target(appid))
+            if not ok:
+                results.append({"app": appid, "status": "failed", "message": f"解除挂载失败：{err}"})
                 continue
-            if record.backup_id != entry.get("backup_id"):
-                self._save_assignment(appid, {**entry, "backup_id": record.backup_id})
-            mgr = _backup.BackupManager.__new__(_backup.BackupManager)
-            mgr.record = record
-            mgr._counter = 0
-            res = mgr.rollback(force=False)
-            if res.get("errors"):
-                results.append({"app": appid, "status": "failed",
-                                "message": "; ".join(str(e) for e in res["errors"])})
-                continue
-            if res.get("skipped"):
-                results.append({"app": appid, "status": "skipped",
-                                "message": "文件已被外部修改，未覆盖"})
-                continue
-            results.append({"app": appid, "status": "restored", "message": "已还原"})
+            results.append({"app": appid, "status": "restored", "message": "已还原为官方图标"})
             done.append(appid)
         for appid in done:
             self._save_assignment(appid, None)
-            try:
-                self._stored_path(appid).unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._drop_stored(appid)
         return {"results": results, "restored": len(done)}
+
+    def _drop_stored(self, appid: str) -> None:
+        try:
+            self._stored_path(appid).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @operation_locked
+    def _forget_app(self, appid: str) -> dict[str, Any]:
+        """放弃记录：解除挂载（若有）、删除副本与状态记录，不动底层原图标文件。"""
+        entry = self._assignments().get(appid)
+        if not entry:
+            return {"app": appid, "status": "skipped", "message": "没有该图标的记录"}
+        ok_u, err_u = _bind_mount.bind_umount(self._target(appid))
+        if not ok_u:
+            return {"app": appid, "status": "failed", "retired_backups": [],
+                    "message": f"解除挂载失败，保留原记录：{err_u}"}
+        self._save_assignment(appid, None)
+        self._drop_stored(appid)
+        return {"app": appid, "status": "forgotten", "retired_backups": [],
+                "message": "已放弃记录，原系统图标保持不变"}
 
     # ---- HTTP 接口 ----------------------------------------------------------
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
@@ -389,9 +442,15 @@ class FnosAppIcons(Patch):
                 return self._api_apps()
             if route == "/assign" and method == "POST":
                 return self._api_assign(body)
+            if route == "/reapply" and method == "POST":
+                return self._api_reapply(body)
             if route == "/restore" and method == "POST":
                 return self._api_restore(body)
+            if route == "/forget" and method == "POST":
+                return self._api_forget(body)
             return None
+        except PermissionError as exc:
+            return 409, {"error": str(exc)}
         except ValueError as exc:
             return 400, {"error": str(exc)}
         except IconLibraryError as exc:
@@ -424,9 +483,10 @@ class FnosAppIcons(Patch):
 
     def _resolve(self, body: dict) -> tuple[bytes, str, str]:
         source = str(body.get("source") or "").strip()
-        name = str(body.get("name") or "").strip()
-        if body.get("image_base64"):
-            raw = str(body["image_base64"])
+        name = str(body.get("name") or body.get("filename") or "").strip()
+        b64_raw = body.get("data_base64") or body.get("image_base64")
+        if b64_raw:
+            raw = str(b64_raw)
             if raw.startswith("data:"):
                 _, _, raw = raw.partition(",")
             try:
@@ -436,19 +496,35 @@ class FnosAppIcons(Patch):
         if body.get("url"):
             proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
             return (secure_download.download_image(str(body["url"]), proxy_url=proxy),
-                    source or "url", name)
+                    source or "url", name or Path(str(body["url"])).name)
+        if body.get("reuse_source") and body.get("reuse_name"):
+            reused = _docker_web.read_existing_icon_bytes(
+                str(body["reuse_source"]), str(body["reuse_name"]))
+            if not reused:
+                raise ValueError("未找到可复用的本地图标")
+            return reused, source or "reuse", name or str(body["reuse_name"])
         if source and name:
             lib = self._library()
             return lib.ensure_cached(source, name).read_bytes(), source, name
         raise ValueError("请提供图标库条目、上传内容或图片直链")
 
+    @staticmethod
+    def _enabled() -> bool:
+        return bool(_store.patch_state(PATCH_ID).get("enabled"))
+
     def _api_assign(self, body: dict) -> tuple[int, Any]:
+        # 写 /usr/trim/www 会触发飞牛 www 重建（客户端断连），所以本补丁默认关闭；
+        # 后端必须自己把关，不能只靠面板按钮隐藏。
+        if not self._enabled():
+            return 409, {"error": "「系统应用图标」功能未开启，请先开启后再替换"}
         appid = _safe_appid(str(body.get("app") or ""))
         if not appid:
             raise ValueError("请指定要替换的应用")
+        if appid not in self._app_ids():
+            raise ValueError(f"不是可替换的飞牛应用：{appid}")
         data, source, name = self._resolve(body)
         entry = self._write_icon(appid, data, source=source or "library",
-                                 name=name or appid)
+                                 name=name or appid, require_enabled=True)
         return 200, {
             "ok": True,
             "app": appid,
@@ -457,7 +533,32 @@ class FnosAppIcons(Patch):
             "message": "已替换，刷新飞牛桌面或应用中心即可看到",
         }
 
+    def _api_reapply(self, body: dict) -> tuple[int, Any]:
+        if not self._enabled():
+            return 409, {"error": "「系统应用图标」功能未开启，请先开启后再重新应用"}
+        raw_app = str(body.get("app") or "").strip()
+        if raw_app:
+            appid = _safe_appid(raw_app)
+            if not appid:
+                raise ValueError("请指定有效的应用 id")
+            return 200, self._reapply_apps([appid])
+        if "all" in body and not body.get("all"):
+            raise ValueError("请指定要重新应用的应用，或显式传入 all")
+        apps = [a for a in self._assignments() if self._state_of(a)["overridden"]]
+        if not apps:
+            return 200, {"results": [], "reapplied": 0}
+        return 200, self._reapply_apps(apps)
+
+    def _api_forget(self, body: dict) -> tuple[int, Any]:
+        # 放弃记录不写 www，停用状态下也允许；只支持逐个操作
+        appid = _safe_appid(str(body.get("app") or ""))
+        if not appid:
+            raise ValueError("请指定要放弃记录的应用")
+        return 200, self._forget_app(appid)
+
     def _api_restore(self, body: dict) -> tuple[int, Any]:
+        # 还原允许在停用状态下进行：停用后用户仍需要清掉残留的自定义图标，
+        # 走的是正常的恢复点回滚（带漂移检测，不覆盖外部改动）。
         appid = _safe_appid(str(body.get("app") or ""))
         if appid:
             return 200, self._restore_apps([appid])
@@ -473,8 +574,15 @@ class FnosAppIcons(Patch):
         if source != "app":
             return None
         appid = _safe_appid(name)
-        if not appid:
+        if not appid or appid not in self._app_ids():
             return None
+        if appid in self._assignments():
+            stored = self._stored_path(appid)
+            try:
+                if stored.is_file():
+                    return stored.read_bytes()
+            except OSError as exc:
+                LOG.info("应用图标副本不可读 %s：%s", appid, exc)
         target = self._target(appid)
         try:
             if target.is_file():

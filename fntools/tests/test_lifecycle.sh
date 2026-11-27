@@ -160,6 +160,8 @@ ck "端口已释放（连接被拒绝）" wait_down 40
 run_main status
 ck "停止后 status 返回 3" test $? -eq 3
 ck "PID 文件已清理" test ! -f "${WORK}/var/app.pid"
+# stop 发送 SIGTERM：服务应走正常退出路径（执行 on_stop / finally 清理），而不是被直接杀死
+ck "SIGTERM 触发正常退出流程" bash -c "grep -q '收到 SIGTERM' '${WORK}/var/logs/app.log'"
 
 # 错误的 pidfile 不得让测试/生命周期脚本杀掉无关进程。
 sleep 30 &

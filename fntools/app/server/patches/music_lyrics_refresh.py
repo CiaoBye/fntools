@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import uuid
 
 MAX_CONTENT_BYTES = 1024 * 1024
@@ -63,11 +64,14 @@ def _decode(value):
     return raw
 
 
-def _signature(path):
-    stat = Path(path).stat()
-    if not Path(path).is_file():
+def _stat_signature(info):
+    if not stat.S_ISREG(info.st_mode):
         raise LyricsRefreshError("歌词或音频路径不是文件")
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _signature(path):
+    return _stat_signature(Path(path).stat())
 
 
 class LocalLyricsStore:
@@ -93,27 +97,34 @@ class LocalLyricsStore:
             raise
 
     @staticmethod
-    def _schema(conn, table, columns):
+    def _schema(conn, table, columns, optional=None):
         info = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
         actual = {r["name"]: (r["type"].upper(), r["pk"]) for r in info}
+        # 新版飞牛音乐会追加列（如 1.1.19 的 lyric.path）；只接受已知的可选列，
+        # 其余任何差异仍视为不兼容。
+        for name, spec in (optional or {}).items():
+            if actual.get(name) == spec:
+                del actual[name]
         if actual != columns:
             raise LyricsRefreshError(f"{table} 表结构不兼容，未写入")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
                         (table,)).fetchone():
             raise LyricsRefreshError(f"{table} 存在未知触发器，未写入")
 
-    def _main_schema(self, conn):
-        self._schema(conn, "lyric", {
+    @classmethod
+    def _main_schema(cls, conn):
+        cls._schema(conn, "lyric", {
             "id": ("INTEGER", 1), "guid": ("TEXT", 0), "track_id": ("INTEGER", 0),
             "source": ("INTEGER", 0), "stored_guid": ("TEXT", 0),
             "created_at": ("DATETIME", 0), "updated_at": ("DATETIME", 0),
-        })
+        }, optional={"path": ("TEXT", 0)})
         columns = {r["name"]: r["type"].upper() for r in conn.execute('PRAGMA table_info("track")')}
         if columns.get("id") != "INTEGER" or columns.get("guid") != "TEXT" or columns.get("audio_file_id") != "INTEGER":
             raise LyricsRefreshError("track 表结构不兼容")
         audio_columns = {r["name"]: r["type"].upper() for r in conn.execute('PRAGMA table_info("audio_file")')}
         if audio_columns.get("id") != "INTEGER" or audio_columns.get("path") != "TEXT":
             raise LyricsRefreshError("audio_file 表结构不兼容")
+        return columns
 
     def _shard(self, stored_guid):
         if not isinstance(stored_guid, str) or not _GUID.fullmatch(stored_guid):
@@ -126,10 +137,74 @@ class LocalLyricsStore:
         })
 
     @staticmethod
-    def _sidecars(audio):
-        return sorted(str(p.resolve()) for p in audio.parent.iterdir()
-                      if p.is_file() and p.suffix.casefold() in (".lrc", ".txt")
-                      and p.stem.casefold() == audio.stem.casefold())
+    def _sidecar_paths(audio):
+        return [p for p in audio.parent.iterdir()
+                if p.suffix.casefold() in (".lrc", ".txt")
+                and p.stem.casefold() == audio.stem.casefold() and p.is_file()]
+
+    @classmethod
+    def _sidecars(cls, audio):
+        return sorted(str(p.parent.resolve() / p.name) for p in cls._sidecar_paths(audio))
+
+    @classmethod
+    def _import_candidate(cls, audio_path):
+        if not isinstance(audio_path, str) or not Path(audio_path).is_absolute():
+            raise LyricsRefreshError("曲目没有有效的音频路径")
+        audio = Path(audio_path)
+        audio_sig = _signature(audio)
+        paths = cls._sidecar_paths(audio)
+        if not any(p.suffix.casefold() == ".lrc" for p in paths):
+            return None
+        if len(paths) != 1:
+            raise LyricsRefreshError("同名 LRC/TXT 不唯一")
+        sidecar = paths[0]
+        if sidecar.is_symlink():
+            raise LyricsRefreshError("同名 LRC 是符号链接")
+
+        # Open the regular file itself and avoid blocking if it is replaced with a FIFO.
+        with open(sidecar, "rb", opener=lambda path, flags: os.open(
+                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            lyric_sig = _stat_signature(os.fstat(stream.fileno()))
+            _decode(stream.read(MAX_CONTENT_BYTES + 1))
+            if (lyric_sig != _stat_signature(sidecar.lstat()) or
+                    audio_sig != _signature(audio)):
+                raise LyricsRefreshError("读取期间歌词或音频文件发生变化")
+        return str(sidecar)
+
+    @classmethod
+    def list_import_candidates(cls, db_path, *, cursor, limit):
+        """Read a bounded page of existing tracks with no indexed lyrics from any source."""
+        conn = cls._connect(Path(db_path).resolve(), readonly=True)
+        try:
+            conn.execute("BEGIN")
+            if not {"title", "is_cue"}.issubset(cls._main_schema(conn)):
+                raise LyricsRefreshError("track 表缺少识别普通曲目所需的字段")
+            rows = conn.execute("""
+                SELECT t.id, t.guid, t.title, af.path AS audio_path
+                FROM track t
+                LEFT JOIN audio_file af ON af.id=t.audio_file_id
+                LEFT JOIN lyric l ON l.track_id=t.id
+                WHERE t.id>? AND t.is_cue=0 AND l.track_id IS NULL
+                ORDER BY t.id LIMIT ?
+            """, (cursor, limit + 1)).fetchall()
+        finally:
+            conn.close()
+
+        page = rows[:limit]
+        items, issues = [], []
+        for row in page:
+            track = {key: row[key] for key in ("guid", "title", "audio_path")}
+            try:
+                lyric_path = cls._import_candidate(track["audio_path"])
+            except UnicodeError:
+                issues.append({**track, "reason": "LRC 编码无法识别"})
+            except (OSError, ValueError) as exc:
+                issues.append({**track, "reason": str(exc)})
+            else:
+                if lyric_path is not None:
+                    items.append({**track, "lyric_path": lyric_path})
+        return {"checked": len(page), "items": items, "issues": issues,
+                "next_cursor": page[-1]["id"] if len(rows) > limit else None}
 
     def _identity(self, conn, change):
         columns = {r["name"] for r in conn.execute('PRAGMA table_info("track")')}
@@ -142,6 +217,13 @@ class LocalLyricsStore:
         expected = {k: change[k] for k in ("id", "guid", "track_id", "source", "stored_guid")}
         if len(rows) != 1 or dict(rows[0]) != expected or change["source"] not in (1, 2):
             raise LyricsRefreshError("歌词记录身份已变化，未覆盖")
+        if "path" in {r["name"] for r in conn.execute('PRAGMA table_info("lyric")')}:
+            # 飞牛音乐 1.1.19 起记录外置歌词的文件路径；有值时必须就是要写入的那份文件。
+            path = conn.execute("SELECT path FROM lyric WHERE id=?", (change["id"],)).fetchone()["path"]
+            sidecar = change.get("sidecar_path")
+            if path and change["source"] == 2 and (
+                    not sidecar or os.path.realpath(path) != os.path.realpath(sidecar)):
+                raise LyricsRefreshError("外置歌词记录指向的文件与同名 LRC/TXT 不一致，未覆盖")
         tracks = conn.execute("SELECT id FROM track WHERE guid=?", (change["track_guid"],)).fetchall()
         if len(tracks) != 1 or tracks[0]["id"] != change["track_id"]:
             raise LyricsRefreshError("曲目身份已变化，未覆盖")
@@ -202,14 +284,22 @@ class LocalLyricsStore:
                         if len(paths) != 1:
                             raise LyricsRefreshError("同名 LRC/TXT 不唯一，未覆盖")
                         sidecar = paths[0]
-                        sig = _signature(sidecar)
-                        with open(sidecar, "rb") as stream:
+                        sidecar_path = Path(sidecar)
+                        if sidecar_path.is_symlink():
+                            raise LyricsRefreshError("同名 LRC/TXT 是符号链接，未覆盖")
+                        sig = _stat_signature(sidecar_path.lstat())
+                        with open(sidecar_path, "rb", opener=lambda path, flags: os.open(
+                                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                            if sig != _stat_signature(os.fstat(stream.fileno())):
+                                raise LyricsRefreshError("读取期间文件发生变化")
                             new = _decode(stream.read(MAX_CONTENT_BYTES + 1))
-                        if sig != _signature(sidecar):
+                        if sig != _stat_signature(sidecar_path.lstat()):
                             raise LyricsRefreshError("读取期间文件发生变化")
                     if not source_rows:
                         raise LyricsRefreshError("存在新歌词但没有对应来源记录，暂不支持新增")
                     change = dict(source_rows[0], track_guid=track_guid, audio_path=plan["audio_path"])
+                    if sidecar:
+                        change["sidecar_path"] = sidecar
                     self._identity(main, change)
                     shard = self._connect(self._shard(change["stored_guid"]), readonly=True)
                     try:
@@ -309,19 +399,43 @@ class LocalLyricsStore:
             self._check_plan(plan, check_files=not restoring)
             if not plan["changes"]:
                 return result
-            main = self._connect(self.db_path)
-            main.execute("BEGIN IMMEDIATE")
+            # 1. 无写锁下先只读预检主库与各歌词分片，避免在备份 fsync 或等待分片锁期间占住 music.db 写锁
+            main = self._connect(self.db_path, readonly=True)
             self._main_schema(main)
+            shard_paths: list[Path] = []
             for change in plan["changes"]:
                 self._identity(main, change)
                 path = self._shard(change["stored_guid"])
                 if path not in shards:
-                    conn = self._connect(path)
-                    shards[path] = conn
-                    conn.execute("BEGIN IMMEDIATE")
-                    self._shard_schema(conn)
+                    shards[path] = self._connect(path)
+                    shard_paths.append(path)
+                self._shard_schema(shards[path])
                 stored = shards[path].execute("SELECT content FROM lyric_content WHERE guid=?",
-                                               (change["stored_guid"],)).fetchone()
+                                              (change["stored_guid"],)).fetchone()
+                if stored is None:
+                    raise LyricsRefreshError("歌词内容记录缺失，未覆盖")
+                current = _value(stored["content"])
+                if restoring and current == change["old"]:
+                    continue
+                if current != change[before]:
+                    raise LyricsRefreshError("歌词内容已变化，请重新检测；未覆盖")
+            main.close()
+            main = None
+            # 2. 在零数据库事务锁下完成备份落盘与文件复验
+            if not restoring:
+                # Backup must reach durable storage before the first content write.
+                result["backup"] = self._backup(plan)
+                self._check_plan(plan, check_files=True)
+            # 3. 先按稳定顺序锁定歌词分片并复验内容；随后仅在最终「主库身份复验 + 分片提交」
+            #    这一极短窗口内对 music.db 持 BEGIN IMMEDIATE，彻底消除备份 fsync 阻塞与提交窗口竞态。
+            for path in sorted(shard_paths):
+                conn = shards[path]
+                conn.execute("BEGIN IMMEDIATE")
+                self._shard_schema(conn)
+            for change in plan["changes"]:
+                path = self._shard(change["stored_guid"])
+                stored = shards[path].execute("SELECT content FROM lyric_content WHERE guid=?",
+                                              (change["stored_guid"],)).fetchone()
                 if stored is None:
                     raise LyricsRefreshError("歌词内容记录缺失，未覆盖")
                 current = _value(stored["content"])
@@ -330,22 +444,35 @@ class LocalLyricsStore:
                 if current != change[before]:
                     raise LyricsRefreshError("歌词内容已变化，请重新检测；未覆盖")
                 pending.append(change)
-            if not restoring:
-                # Backup must reach durable storage before the first content write.
-                result["backup"] = self._backup(plan)
-                self._check_plan(plan, check_files=True)
-            for path, conn in shards.items():
+            if pending:
+                main = self._connect(self.db_path)
+                main.execute("BEGIN IMMEDIATE")
+                self._main_schema(main)
+                for change in pending:
+                    self._identity(main, change)
+            for path in sorted(shard_paths):
+                conn = shards[path]
                 group = [c for c in pending if self._shard(c["stored_guid"]) == path]
                 for change in group:
                     self._write_content(conn, change, before, after)
                 conn.commit()
                 committed.extend(group)
+            if main is not None:
+                if main.in_transaction:
+                    main.execute("ROLLBACK")
+                main.close()
+                main = None
             result["updated"] = len(committed)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             result["issues"].append(f"歌词{'回滚' if restoring else '刷新'}失败：{exc}")
             for conn in shards.values():
                 if conn.in_transaction:
                     conn.rollback()
+            if main is not None and main.in_transaction:
+                try:
+                    main.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             recovered = True
             for change in reversed(committed):
                 conn = shards[self._shard(change["stored_guid"])]
@@ -365,6 +492,11 @@ class LocalLyricsStore:
             for conn in shards.values():
                 conn.close()
             if main is not None:
+                if main.in_transaction:
+                    try:
+                        main.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
                 main.close()
         return result
 

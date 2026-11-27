@@ -8,10 +8,11 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any
-from clients.media import MediaClient
+from clients.media import MEDIA_UPLOAD_MAX_BYTES, MediaClient
 from clients.tmdb import TmdbClient, TmdbError
 from clients.fn_cloud import FnCloudClient, FnCloudError
 from clients.fanart import FanartClient, FanartError
+from core import env as _env
 from core import store as _store
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
@@ -312,8 +313,14 @@ class PosterSearchAllLanguages(Patch):
         directory = self._assets_dir(ctx)
         if not directory.is_dir():
             return []
-        return [p for p in sorted(directory.glob("*.js"))
-                if "modals.searchImage.selectRequired" in self._read_text(p)]
+        matched: list[Path] = []
+        for p in sorted(directory.glob("*.js")):
+            try:
+                if "modals.searchImage.selectRequired" in self._read_text(p):
+                    matched.append(p)
+            except (OSError, UnicodeDecodeError, gzip.BadGzipFile, EOFError):
+                continue
+        return matched
 
     def check(self, ctx: PatchContext) -> PatchStatus:
         files = self._candidates(ctx)
@@ -356,8 +363,13 @@ class PosterSearchAllLanguages(Patch):
         path = files[0]
         text = self._read_text(path)
         try:
+            port = int(ctx.settings.get("port") or getattr(_env, "PORT", 18080) or 18080)
+        except (TypeError, ValueError):
+            port = 18080
+        try:
             changed, count = prepare_image_transform(text,
-                proxy_url=ctx.settings.get("poster_proxy_url") or "")
+                proxy_url=ctx.settings.get("poster_proxy_url") or "",
+                port=port)
         except ValueError as exc:
             return ApplyResult(ok=False, message=str(exc))
         if text == changed:
@@ -420,6 +432,9 @@ class PosterSearchAllLanguages(Patch):
         photo_type = photo_type_map.get(raw_photo_type.lower())
         if not guid or not photo_type:
             raise ValueError("缺少有效条目或不支持的图片类型")
+        # guid 会拼进 /item/{guid} 路径，只接受影视条目 guid 的字符集，防止路径注入。
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", guid):
+            raise ValueError("无效的条目 guid")
         target = None
         entries = media.library_entries()
         if entries:
@@ -611,14 +626,19 @@ class PosterSearchAllLanguages(Patch):
             if not any((row.get("fntools_cloud_path") or row.get("fntools_tmdb_path") or row.get("fntools_fanart_path")) == wanted for row in data["images"]):
                 raise ValueError("选中图片不属于当前条目的候选结果")
             image = client.download(wanted)
+            if len(image) > MEDIA_UPLOAD_MAX_BYTES:
+                raise ValueError(
+                    f"图片体积 {len(image) / 1_000_000:.1f} MB 超过飞牛影视 5 MB 上传上限，"
+                    "请选择其他尺寸较小的图片"
+                )
             if image.startswith(b"\xff\xd8\xff"):
                 suffix = ".jpg"
-            elif image.startswith(b"\x89PNG"):
+            elif image.startswith(b"\x89PNG\r\n\x1a\n"):
                 suffix = ".png"
             elif image.startswith(b"RIFF") and image[8:12] == b"WEBP":
                 suffix = ".webp"
             else:
-                suffix = Path(wanted).suffix or ".jpg"
+                raise ValueError("下载的内容不是有效 JPEG / PNG / WebP 图片，已拒绝导入")
             fd, name = tempfile.mkstemp(suffix=suffix, prefix="fntools-poster-")
             try:
                 with os.fdopen(fd, "wb") as output:

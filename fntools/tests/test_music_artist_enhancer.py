@@ -63,6 +63,9 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             self.assertFalse(missing.healthy)
             self.assertFalse(missing.details["is_injected"])
             self.html_path.write_text(self.html_path.read_text() + HTML_MARKER_START)
+            dangling = self.patch.check(PatchContext(settings=settings))
+            self.assertFalse(dangling.healthy)
+            self.html_path.write_text("<html><body>" + make_inject_tag(18080) + "</body></html>")
             restored = self.patch.check(PatchContext(settings=settings))
             self.assertTrue(restored.healthy)
 
@@ -413,12 +416,14 @@ class TestMusicArtistEnhancer(unittest.TestCase):
 
     def test_local_write_setting_is_enforced_and_old_cover_is_recoverable(self):
         before = self.artist1_cover.read_bytes()
+        # 写盘前有魔数校验：用合法 JPEG 头的数据代表新封面
+        new_cover = b"\xff\xd8\xff\xe0\x00\x10JFIF-new-cover"
         self.artist1_cover.chmod(0o666)
         with patch.object(self.patch, "_find_music_db", return_value=self.db_path), \
              patch.object(self.patch, "_find_cover_root", return_value=self.cover_root), \
              patch("patches.music_artist_enhancer._store.CONFIG.get", return_value=False):
             disabled = self.patch.save_artist_cover(
-                artist_id=1, image_bytes=b"new-cover", save_local=True)
+                artist_id=1, image_bytes=new_cover, save_local=True)
             code, status = self.patch.handle_request("GET", "/status", {})
         self.assertEqual(code, 200)
         self.assertFalse(status["save_local_artist_jpg"])
@@ -429,8 +434,8 @@ class TestMusicArtistEnhancer(unittest.TestCase):
              patch.object(self.patch, "_find_cover_root", return_value=self.cover_root), \
              patch("patches.music_artist_enhancer._store.CONFIG.get", return_value=True):
             enabled = self.patch.save_artist_cover(
-                artist_id=1, image_bytes=b"new-cover", save_local=True)
-        self.assertEqual(self.artist1_cover.read_bytes(), b"new-cover")
+                artist_id=1, image_bytes=new_cover, save_local=True)
+        self.assertEqual(self.artist1_cover.read_bytes(), new_cover)
         self.assertEqual(self.artist1_cover.stat().st_mode & 0o777, 0o644)
         from core.backup import BackupManager, find_record
         record = find_record(enabled["local_backup_id"])
@@ -485,7 +490,8 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             self.assertEqual(data["artists"][0]["name"], "田馥甄")
 
             # POST /save-cover via base64
-            b64_img = base64.b64encode(b"imgdata").decode()
+            # 上传内容须通过 JPEG/PNG/WEBP 魔数校验（审计修复后非图片会被拒绝）
+            b64_img = base64.b64encode(self.fake_jpg_bytes).decode()
             code, data = self.patch.handle_request("POST", "/save-cover", {
                 "artist_name": "田馥甄",
                 "image_base64": f"data:image/jpeg;base64,{b64_img}",

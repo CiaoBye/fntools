@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import backup as _backup
+from . import bind_mount as _bind_mount
 from . import env
 from . import log as _log
 from . import store as _store
@@ -125,6 +126,8 @@ class PatchContext:
     runner: Runner | None = None
     backup: _backup.BackupManager | None = None
     settings: dict = field(default_factory=dict)
+    #: dry-run 时记录「本应执行」的文件动作，由框架汇总进 ApplyResult.actions
+    planned: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.runner is None:
@@ -137,15 +140,29 @@ class PatchContext:
         assert self.runner is not None
         return self.runner.run(cmd, **kw)
 
+    # 预演由框架强制：dry_run 时 write/copy/track 只记录动作，不登记备份、不写盘。
+    # 补丁即使忘了判断 ctx.dry_run，经 ctx 的写入也不会真正改动系统文件。
     def write(self, path, content, *, mode: int | None = None) -> None:
+        if self.dry_run:
+            size = len(content.encode("utf-8") if isinstance(content, str) else content)
+            self.planned.append(f"[dry-run] 写入 {path}（{size} 字节）")
+            return
         assert self.backup is not None, "补丁未提供备份管理器"
         _backup.write_file_tracked(self.backup, path, content, mode=mode)
 
     def copy(self, src, dest, *, mode: int | None = None) -> None:
+        if self.dry_run:
+            self.planned.append(f"[dry-run] 复制 {src} → {dest}")
+            return
         assert self.backup is not None, "补丁未提供备份管理器"
         _backup.copy_file_tracked(self.backup, src, dest, mode=mode)
 
     def track(self, path) -> Any:
+        if self.dry_run:
+            p = Path(path)
+            self.planned.append(f"[dry-run] 登记 {p}")
+            return _backup.BackupItem(path=str(p), kind="file",
+                                      existed=p.exists() or p.is_symlink())
         assert self.backup is not None
         return self.backup.track(path)
 
@@ -188,6 +205,9 @@ class Patch:
 
     def on_stop(self, ctx: PatchContext) -> None:
         """服务停止时调用。"""
+
+    def on_rollback(self, ctx: PatchContext) -> None:
+        """备份被回滚或全部还原时调用，用于清理补丁残留状态（如 assignments）。"""
 
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
         """处理补丁自定义的 HTTP 请求；返回 None 表示不处理。"""
@@ -282,6 +302,40 @@ def build_ctx(patch: Patch, *, dry_run: bool = False, with_backup: bool = True) 
     )
 
 
+def _finish_dry_run(ctx: PatchContext, result: ApplyResult, patch: Patch) -> None:
+    """预演收尾：汇总计划动作，并清掉绕过 ctx 直接登记产生的备份记录。
+
+    记录里若真有被改动的文件（补丁绕过 ctx 写盘），先按记录还原再删除；
+    还原不完整时保留记录，避免丢失唯一的恢复依据。
+    """
+    for action in ctx.planned:
+        if action not in result.actions:
+            result.actions.append(action)
+    mgr = ctx.backup
+    if mgr is None or not mgr.record.items:
+        return
+    try:
+        # 停用预演的记录带有 recovery_role=revert：直接 rollback 会转去还原
+        # 原始启用记录，这里只撤销本次预演自身登记的条目。
+        mgr.record.meta.pop("recovery_role", None)
+        mgr.record.meta.pop("source_backup_id", None)
+        mgr.capture_after()
+        rb = mgr.rollback()
+        if rb.get("skipped") or rb.get("errors"):
+            result.warnings.append(
+                f"预演期间补丁绕过框架写入了文件，自动还原未完成，"
+                f"已保留备份记录 {mgr.record.backup_id}")
+            _log.warn(f"预演遗留写入未能完全还原：{rb}", tag=patch.meta.id)
+            return
+        if rb.get("restored") or rb.get("removed"):
+            result.warnings.append("预演期间补丁绕过框架写入了文件，已按备份还原")
+            _log.warn("预演期间补丁绕过框架写入了文件，已按备份还原", tag=patch.meta.id)
+        _backup.delete_record(mgr.record.backup_id)
+    except Exception as exc:
+        result.warnings.append(f"清理预演备份记录失败：{exc}")
+        _log.warn(f"清理预演备份记录失败：{exc}", tag=patch.meta.id)
+
+
 def status_of(patch: Patch) -> PatchStatus:
     ok, missing = patch.dep_status()
     if not ok:
@@ -346,22 +400,77 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
             result.warnings.append("已清除旧版本无效的服务恢复记录")
         elif not result.ok or not result.backup_id:
             result.backup_id = old_id
-        elif old and old.applied and not old.reverted:
+        elif old and old.applied and not old.reverted and old.items and ctx.backup.record.items:
+            # 逐路径决定延续旧基线或采用新官方基线：
+            #   - 重叠路径若仍在旧注入链上（cur.sha256 == prev.after_sha256），保留首次基线并更新 after_*；
+            #   - 重叠路径若被系统/应用部分升级替换（如仅 index.html 升级、静态配置未变），该路径采用新官方基线，
+            #     其余仍在链上的路径与未改动旧路径仍完整保留首次基线，避免停用后复活旧配置。
+            #   - 若全部重叠路径均已升级且无残留未改动文件（如整体升级或换文件名），不合并，采用新记录并退役旧记录。
             old_items = {item.path: item for item in old.items}
             new_items = {item.path: item for item in ctx.backup.record.items}
-            if (old_items.keys() == new_items.keys() and
-                    all(new_items[path].sha256 == item.after_sha256
-                        for path, item in old_items.items())):
-                # 本次只是在旧恢复点之上重写注入：把「应用后」状态合并进旧记录，
-                # 并丢弃本次记录（它的原文只是上一版注入），避免留下孤儿记录。
-                for path, item in old_items.items():
+            overlap = old_items.keys() & new_items.keys()
+
+            def _same_chain(prev: _backup.BackupItem, cur: _backup.BackupItem) -> bool:
+                return bool(
+                    (prev.after_sha256 and cur.sha256 == prev.after_sha256)
+                    or (prev.kind == "symlink" and prev.after_target is not None and cur.target == prev.after_target)
+                    or (prev.kind == "dir" and prev.after_dir_digest and cur.existed)
+                )
+
+            def _untouched_still_live(prev: _backup.BackupItem) -> bool:
+                p = Path(prev.path)
+                try:
+                    if prev.kind == "symlink":
+                        return p.is_symlink() and prev.after_target is not None and os.readlink(p) == prev.after_target
+                    if prev.kind == "dir":
+                        return p.is_dir() and not p.is_symlink()
+                    if not p.is_file() or p.is_symlink():
+                        return False
+                    if prev.after_sha256:
+                        return _backup._content_digest(p) == prev.after_sha256
+                    return not prev.existed
+                except OSError:
+                    return False
+
+            has_chain_overlap = any(_same_chain(old_items[p], new_items[p]) for p in overlap)
+            live_old_only = [item for item in old.items if item.path not in new_items and _untouched_still_live(item)]
+
+            if has_chain_overlap:
+                merged_items: list[_backup.BackupItem] = []
+                seen_paths: set[str] = set()
+                for item in old.items:
+                    path = item.path
+                    seen_paths.add(path)
+                    if path not in new_items:
+                        if _untouched_still_live(item):
+                            merged_items.append(item)
+                        continue
                     fresh = new_items[path]
-                    item.after_sha256 = fresh.after_sha256
-                    item.after_size = fresh.after_size
-                    item.after_mtime = fresh.after_mtime
+                    if _same_chain(item, fresh):
+                        item.after_sha256 = fresh.after_sha256
+                        item.after_size = fresh.after_size
+                        item.after_mtime = fresh.after_mtime
+                        item.after_target = fresh.after_target
+                        item.after_dir_digest = fresh.after_dir_digest
+                        merged_items.append(item)
+                    else:
+                        # 该单文件已被外部升级替换：采用新官方基线，保留其余路径原始基线
+                        merged_items.append(fresh)
+                for fresh in ctx.backup.record.items:
+                    if fresh.path not in seen_paths:
+                        merged_items.append(fresh)
+                        seen_paths.add(fresh.path)
+                old.items = merged_items
+                old.phase = "committed"
+                old.rollback_completed = []
                 old.save()
                 _backup.delete_record(ctx.backup.record.backup_id)
                 result.backup_id = old_id
+            elif overlap and live_old_only:
+                # 所有重叠路径均被外部升级，但补丁此前新增/改动的其他附属文件仍在磁盘上：
+                # 将这些仍存活的附属文件首次基线并入新恢复点，避免退役旧记录后停用漏删或残留。
+                ctx.backup.record.items = list(live_old_only) + list(ctx.backup.record.items)
+                ctx.backup.record.save()
 
     rollback_ok = True
     if not result.ok and not dry_run and ctx.backup and ctx.backup.record.items:
@@ -391,13 +500,19 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
         except Exception as exc:
             _log.warn(f"整理旧备份记录失败：{exc}", tag=patch.meta.id)
 
-    if not dry_run:
-        _store.set_patch_state(patch.meta.id,
-                               enabled=result.ok or (bool(previous.get("enabled")) and rollback_ok),
-                               last_apply=time.strftime("%Y-%m-%d %H:%M:%S"),
-                               backup_id=result.backup_id,
-                               rollback_pending=not rollback_ok,
-                               message=result.message)
+    if dry_run:
+        _finish_dry_run(ctx, result, patch)
+    else:
+        state_updates: dict[str, Any] = {
+            "enabled": result.ok or (bool(previous.get("enabled")) and rollback_ok),
+            "last_apply": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "backup_id": result.backup_id,
+            "rollback_pending": not rollback_ok,
+            "message": result.message,
+        }
+        if result.ok:
+            state_updates.update(degraded=False, degraded_reason="", degraded_at="")
+        _store.set_patch_state(patch.meta.id, **state_updates)
 
     _log.audit("patch.enable.done", patch=patch.meta.id,
                result="ok" if result.ok else "fail",
@@ -471,12 +586,18 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
                 result.ok = False
                 result.message += "；文件回滚未完成，可从备份记录重试或强制还原"
 
-    if not dry_run:
-        _store.set_patch_state(patch.meta.id,
-                               enabled=bool(st.get("enabled")) if not revert_ok else False,
-                               last_disable=time.strftime("%Y-%m-%d %H:%M:%S"),
-                               rollback_pending=rollback_pending,
-                               message=result.message)
+    if dry_run:
+        _finish_dry_run(ctx, result, patch)
+    else:
+        disable_updates: dict[str, Any] = {
+            "enabled": bool(st.get("enabled")) if not revert_ok else False,
+            "last_disable": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "rollback_pending": rollback_pending,
+            "message": result.message,
+        }
+        if revert_ok:
+            disable_updates.update(degraded=False, degraded_reason="", degraded_at="")
+        _store.set_patch_state(patch.meta.id, **disable_updates)
     detail = result.message
     if rolled_back:
         detail += (f" | 文件回滚 还原{len(rolled_back['restored'])} "
@@ -492,10 +613,94 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
     return result
 
 
+def _invoke_on_rollback(patch_id: str, record: _backup.BackupRecord | None = None) -> None:
+    p = get(patch_id)
+    if p is None:
+        return
+    try:
+        ctx = build_ctx(p, with_backup=False)
+        if record is not None:
+            mgr = _backup.BackupManager.__new__(_backup.BackupManager)
+            mgr.record = record
+            mgr._counter = 0
+            ctx.backup = mgr
+        p.on_rollback(ctx)
+    except Exception as exc:
+        _log.warn(f"补丁 {patch_id} on_rollback 清理失败：{exc}", tag=patch_id)
+
+
+def _sync_state_after_rollback(rec: _backup.BackupRecord, rolled_ids: set[str]) -> None:
+    """回滚完全成功且记录对应补丁当前恢复点时，同步清理 state.json 并触发 on_rollback。"""
+    rec_pid = getattr(rec, "patch_id", None)
+    if not isinstance(rec_pid, str) or not rec_pid:
+        return
+    all_records = _backup.list_records()
+    rec_ns = getattr(rec, "created_ns", 0) or 0
+    rec_reason = str(getattr(rec, "reason", "") or "")
+    has_newer_active = any(
+        r.patch_id == rec_pid and r.backup_id not in rolled_ids
+        and r.applied and not r.reverted and r.created_ns > rec_ns
+        for r in all_records
+    )
+    patches_state = _store.STATE.get("patches", {}) or {}
+    if not isinstance(patches_state, dict):
+        return
+    matched_pids: list[str] = []
+    for pid, pstate in patches_state.items():
+        if not isinstance(pstate, dict):
+            continue
+        cur_bid = pstate.get("backup_id")
+        if cur_bid in rolled_ids:
+            matched_pids.append(pid)
+        elif (pid == rec_pid and pstate.get("enabled") and rec_reason.startswith("apply ")
+              and not has_newer_active and (not cur_bid or cur_bid in rolled_ids)):
+            matched_pids.append(pid)
+    for pid in matched_pids:
+        _store.set_patch_state(
+            pid,
+            enabled=False,
+            backup_id=None,
+            degraded=False,
+            degraded_reason="",
+            degraded_at="",
+            rollback_pending=False,
+        )
+        _invoke_on_rollback(pid, rec)
+    if rec_pid not in matched_pids:
+        _invoke_on_rollback(rec_pid, rec)
+
+
+@operation_locked
+def rollback_backup(backup_id: str, *, force: bool = False) -> dict[str, Any] | None:
+    """统一单条回滚入口：回滚文件并同步更新 state.json 与触发 on_rollback。"""
+    before = _backup.find_record(backup_id)
+    if before is None:
+        return None
+    was_reverted = bool(before.reverted)
+    res = _backup.rollback_record(backup_id, force=force)
+    if res is None:
+        return None
+    if was_reverted:
+        # 已回滚记录再次执行单条回滚不发生状态跃迁，禁止再次触发 on_rollback 误删后续新指派。
+        return res
+    complete = not (res.get("errors") or res.get("skipped"))
+    rec = _backup.find_record(backup_id)
+    if complete and rec is not None and isinstance(getattr(rec, "patch_id", None), str):
+        rolled_ids = {backup_id}
+        meta = getattr(rec, "meta", None)
+        if isinstance(meta, dict):
+            src_id = meta.get("source_backup_id")
+            if isinstance(src_id, str) and src_id:
+                rolled_ids.add(src_id)
+        _sync_state_after_rollback(rec, rolled_ids)
+    return res
+
+
 @operation_locked
 def rollback_everything(*, force: bool = False) -> dict:
     """停用所有已启用补丁并回滚剩余备份；面板「全部还原」与卸载共用。"""
     disabled = []
+    rolled_back_pids: set[str] = set()
     for p in all_patches():
         try:
             state = _store.patch_state(p.meta.id)
@@ -503,10 +708,54 @@ def rollback_everything(*, force: bool = False) -> dict:
             if state.get("enabled") or st.enabled:
                 outcome = disable(p, force=force)
                 disabled.append({"id": p.meta.id, **outcome.to_dict()})
+                if outcome.ok:
+                    rolled_back_pids.add(p.meta.id)
         except Exception as exc:
             _log.error(f"全部还原停用补丁 {p.meta.id} 失败：{exc}")
             disabled.append({"id": p.meta.id, "ok": False, "message": str(exc)})
     results = _backup.rollback_all(force=force)
+    for r in results:
+        if not (r.get("skipped") or r.get("errors")):
+            bid = r.get("backup_id")
+            rec = _backup.find_record(bid) if isinstance(bid, str) else None
+            if rec is not None:
+                _sync_state_after_rollback(rec, {bid})
+            pid = r.get("patch_id")
+            if isinstance(pid, str) and pid:
+                rolled_back_pids.add(pid)
+    for p in all_patches():
+        _invoke_on_rollback(p.meta.id)
+    # 极端兜底：即使 state.json 记录已关闭或映射为空，也清理 FnTools 托管单文件上的残余挂载
+    mount_errors: list[dict[str, str]] = []
+    strict_mounts = getattr(_bind_mount.mounted_targets, "__module__", "") == _bind_mount.__name__
+    try:
+        residual_mps = (
+            _bind_mount.mounted_targets(Path("/usr/trim/www"), strict=True)
+            if strict_mounts else _bind_mount.mounted_targets(Path("/usr/trim/www"))
+        )
+    except _bind_mount.MountInfoError as exc:
+        residual_mps = []
+        mount_errors.append({"path": "/proc/self/mountinfo", "error": str(exc)})
+    real_umount = getattr(_bind_mount.bind_umount, "__module__", "") == _bind_mount.__name__
+    for mp in residual_mps:
+        if (mp == "/usr/trim/www/apps/docker/index.html"
+                or (mp.startswith("/usr/trim/www/static/app/icons/") and mp.endswith("/icon.png"))):
+            if real_umount:
+                ok_u, err_u = _bind_mount.bind_umount(Path(mp), owned_roots=(env.DATA_ROOT,))
+            else:
+                ok_u, err_u = _bind_mount.bind_umount(Path(mp))
+            if not ok_u:
+                mount_errors.append({"path": mp, "error": err_u})
+    if mount_errors:
+        results.append({
+            "backup_id": "bind-mounts",
+            "patch_id": "bind-mount",
+            "restored": [],
+            "removed": [],
+            "skipped": [],
+            "retained": [],
+            "errors": mount_errors,
+        })
     complete = all(r.get("ok") for r in disabled) and all(
         not (r.get("skipped") or r.get("errors")) for r in results)
     return {"ok": complete, "disabled": disabled, "results": results}

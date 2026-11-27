@@ -128,6 +128,8 @@ if os.path.exists('/proc'):
                     sys.exit(0)
         except Exception:
             pass
+    # Linux 上 /proc 精确扫描未命中时绝不回退到不校验端口的 ps -ax，防止误杀同源码不同端口实例
+    sys.exit(1)
 
 try:
     out = subprocess.check_output(['ps', '-ax', '-o', 'pid,command'], stderr=subprocess.DEVNULL).decode('utf-8', errors='ignore')
@@ -259,16 +261,21 @@ stop_process() {
         log_msg "发现运行中的 server.py (${pid})，继续停止"
     fi
 
+    if ! is_our_pid "${pid}"; then
+        log_msg "进程 ${pid} 身份已变化，取消发送信号"
+        rm -f "${PID_FILE}"
+        return 0
+    fi
     log_msg "停止进程 ${pid} ..."
     kill -TERM "${pid}" 2>/dev/null
 
     local count=0
-    while check_process "${pid}" && [ $count -lt 10 ]; do
+    while check_process "${pid}" && is_our_pid "${pid}" && [ $count -lt 10 ]; do
         sleep 1
         count=$((count + 1))
     done
 
-    if check_process "${pid}"; then
+    if check_process "${pid}" && is_our_pid "${pid}"; then
         log_msg "进程未响应 TERM，发送 KILL"
         kill -KILL "${pid}" 2>/dev/null
         sleep 1

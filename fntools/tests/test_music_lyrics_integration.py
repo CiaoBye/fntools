@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/server"))
-from patches.music_artist_enhancer import MusicArtistEnhancer
+from patches.music_artist_enhancer import MusicArtistEnhancer, _heavy_scan_lock
 from patches.music_lyrics_refresh import LocalLyricsStore
 
 
@@ -64,6 +64,20 @@ class LyricsIntegrationTests(unittest.TestCase):
         self.assertEqual(result["drifted"], 1)
         self.assertEqual(result["items"][0]["diffs"][0]["field"], "外置歌词")
         self.assertEqual(result["lyric_issues"], [])
+
+    def test_edit_just_before_db_second_boundary_is_not_skipped(self):
+        # updated_at 只精确到秒：文件在入库记录前 0.5 秒被改，仍须进入检查。
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            db_ts = conn.execute("SELECT strftime('%s', updated_at) FROM track").fetchone()[0]
+        edited = int(db_ts) - 0.5
+        os.utime(self.audio, (edited - 100, edited - 100))
+        os.utime(self.sidecar, (edited, edited))
+        with patch.object(self.svc, "_find_music_db", return_value=self.db), \
+             patch.object(self.svc, "_local_lyrics_store", return_value=self.store), \
+             patch.object(self.svc, "_read_audio_tags", return_value=self.tags):
+            result = self.svc.scan_metadata_drift()
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["drifted"], 1)
 
     def refresh(self, api):
         with patch.object(self.svc, "_find_music_db", return_value=self.db), \
@@ -178,6 +192,64 @@ class LyricsIntegrationTests(unittest.TestCase):
         self.assertEqual(plan["changes"], [])
         self.assertTrue(plan["issues"])
         self.assertEqual(self.content(), "旧歌词".encode())
+
+    def import_candidates(self, **body):
+        with patch.object(self.svc, "_find_music_db", return_value=self.db):
+            return self.svc.handle_request("POST", "/lyrics-import-candidates", body)
+
+    def add_track(self, track_id, *, is_cue=0):
+        audio = self.root / f"track-{track_id}.m4a"
+        audio.write_bytes(b"audio")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO audio_file VALUES (?, ?, 5)", (track_id, str(audio)))
+            conn.execute("INSERT INTO track VALUES (?, ?, ?, ?, NULL, NULL, ?, NULL, NULL)",
+                         (track_id, f"{track_id:032x}", track_id, f"Track {track_id}", is_cue))
+        return audio
+
+    def test_import_candidates_are_paged_and_never_write_or_return_lyric_text(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE lyric SET source=3 WHERE track_id=7")
+        self.add_track(20).with_suffix(".LRC").write_text("[00:00.01]绝不返回正文", encoding="utf-8")
+        ambiguous = self.add_track(21)
+        ambiguous.with_suffix(".lrc").write_text("[00:00.01]一", encoding="utf-8")
+        ambiguous.with_suffix(".txt").write_text("[00:00.01]二", encoding="utf-8")
+        self.add_track(22, is_cue=1).with_suffix(".lrc").write_bytes(b"cue only")
+        self.add_track(23).with_suffix(".lrc").write_bytes(b"\x80\x80")
+        txt_only = self.add_track(24)
+        txt_only.with_suffix(".txt").write_bytes(b"txt only")
+        before = self.db.read_bytes(), self.shard.read_bytes()
+
+        status, first = self.import_candidates(limit=2)
+        self.assertEqual(status, 200)
+        self.assertEqual((first["checked"], first["next_cursor"]), (2, 21))
+        self.assertEqual([item["title"] for item in first["items"]], ["Track 20"])
+        self.assertIn("不唯一", first["issues"][0]["reason"])
+        self.assertNotIn("绝不返回正文", json.dumps(first, ensure_ascii=False))
+
+        status, second = self.import_candidates(cursor=first["next_cursor"], limit=2)
+        self.assertEqual(status, 200)
+        self.assertEqual((second["checked"], second["next_cursor"]), (2, None))
+        self.assertEqual(second["items"], [])
+        self.assertIn("编码", second["issues"][0]["reason"])
+        self.assertEqual((self.db.read_bytes(), self.shard.read_bytes()), before)
+        self.assertFalse((self.root / "backups").exists())
+
+    def test_import_candidates_report_busy_invalid_and_unknown_schema(self):
+        self.assertEqual(self.import_candidates(cursor=True)[0], 400)
+        self.assertEqual(self.import_candidates(limit=251)[0], 400)
+        with _heavy_scan_lock:
+            self.assertEqual(self.import_candidates()[0], 409)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("ALTER TABLE lyric ADD COLUMN unsupported TEXT")
+        status, result = self.import_candidates()
+        self.assertEqual(status, 422)
+        self.assertIn("表结构不兼容", result["error"])
+
+    def test_import_candidates_are_not_cached_when_sidecar_changes(self):
+        audio = self.add_track(20)
+        self.assertEqual(self.import_candidates()[1]["items"], [])
+        audio.with_suffix(".lrc").write_bytes(b"[00:00.01]lyrics")
+        self.assertEqual(len(self.import_candidates()[1]["items"]), 1)
 
 
 if __name__ == "__main__":
