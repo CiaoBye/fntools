@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.9.6"
+APP_VERSION = "0.9.7"
 SERVER_PORT_DEFAULT = 18080
 
 
