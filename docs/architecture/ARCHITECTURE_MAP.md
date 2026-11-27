@@ -11,7 +11,7 @@
 | 约束维度 | 真实约束 | 架构守卫与边界 |
 | :--- | :--- | :--- |
 | 后端运行时 | fnOS NAS 上运行 Python 3.11+（`install_type = root`），仅标准库 + `requests` | 零新增第三方运行时依赖；保持 Python 3.11+ 兼容 |
-| 前端运行时 | 零构建（no npm/webpack）直接由 `server.py` 托管 `app/ui/`，并嵌入 fnOS 桌面 iframe | 拆分为薄 `index.html`（397L）+ `app/ui/assets/` 11 个原生 CSS/JS 静态资产，`server.py` 动态注入 `?v=__ASSET_V__` 并折叠进 `ETag`；保留 `#boot-mask` 关键内联样式防白屏 |
+| 前端运行时 | 零构建（no npm/webpack）直接由 `server.py` 托管 `app/ui/`，并嵌入 fnOS 桌面 iframe | 拆分为薄 `index.html`（396L）+ `app/ui/assets/` 10 个原生 CSS/JS 静态资产，`server.py` 动态注入 `?v=__ASSET_V__` 并折叠进 `ETag`；保留 `#boot-mask` 关键内联样式防白屏 |
 | 外部注入脚本 | `app/ui/music_enhancer.js`（注入飞牛音乐 `:5666`）、`app/ui/danmaku_overlay.js`（复制到飞牛影视 `/v/static/`） | 保持单文件自包含、零外部模块依赖；`danmaku_overlay.js` 与 `clients/media.py` 签名密钥受 `test_architecture_guards.py` 同步校验 |
 | 系统文件修改 | 所有修改通过 `core/backup.py` 内容寻址快照或 `core/bind_mount.py` 只读挂载完成 | 严守锁顺序 `OPERATIONS -> STATE`（音乐写操作 `OPERATIONS -> _music_write_lock`）与备份事务恢复点协议 |
 | 打包边界 | `tools/deploy.sh` 打包 `fntools/` 为 `fntools.fpk`；禁止包内出现 `tests`/`tools`/`__pycache__` | 架构治理文档位于仓库根 `docs/architecture/`，不影响 `.fpk` 产物；所有 `tests/test_*.py` 必须登记在 `tools/deploy.sh` |
@@ -61,7 +61,7 @@ flowchart TD
 | 音乐增强域内协作者 | `patches/_music/{common,online_search,album_align,metadata_sync,diagnostics}.py` | 3 处重复 5 元组 stat 签名与 `.lrc/.txt` sidecar 扫描；`music_features.py` 原生 SQLite 重复对齐逻辑 |
 | HTTP 鉴权与业务路由 | `server_auth.py` + `server_routes.py` | `server.py` 巨型单文件路由、重复 `PREVIEW_API_PATHS` 与 3 段同构预览路由 |
 | 生命周期 Shell 公共原语 | `cmd/_common.sh` | 全部 9 个 `cmd/*` 脚本重复的 `SERVER_DIR` 探测循环、`/tmp` root 安全守卫、安全生命周期日志追加与 `.install_gen` 锁更新 |
-| 前端面板模块与弹窗焦点管理 | `app/ui/assets/{tokens,layout,workbench,components}.css` + `{core,patches,views,dialogs,icon-workbench,music-drawer,boot}.js` | 6,120 行单体 `index.html`；5 处重复 `app.inert`/焦点陷阱（统一为 `attachModalBehavior`）；2 处配置表单收集（统一为 `collectConfigFields`）；零引用旧版卡片 CSS |
+| 前端面板模块与弹窗焦点管理 | `app/ui/assets/{tokens,layout,workbench,components}.css` + `{core,patches,views,dialogs,icon-workbench,boot}.js` | 6,120 行单体 `index.html`；5 处重复 `app.inert`/焦点陷阱（统一为 `attachModalBehavior`）；2 处配置表单收集（统一为 `collectConfigFields`）；零引用旧版卡片 CSS；与 `music_enhancer.js` 重复的面板精简音乐抽屉 `music-drawer.js` |
 | 前端测试统一加载器 | `tests/_ui_loader.py` | 9 个前端测试直接绑定单文件 `index.html` 读取方式 |
 | 自动化架构防回归守卫 | `tests/test_architecture_guards.py` | 无机器约束（现已接入 `tools/test_local.py` 与 `tools/deploy.sh`） |
 
@@ -94,7 +94,7 @@ flowchart TD
 
 | 文件 | 基线行数 | 治理后行数 | 净变化 | 现行棘轮上限 |
 | :--- | ---: | ---: | ---: | ---: |
-| `fntools/app/ui/index.html` | 6,120 | 397 | **-5,723 (-93.5%)** | 450 |
+| `fntools/app/ui/index.html` | 6,120 | 396 | **-5,724 (-93.5%)** | 450 |
 | `fntools/app/server/patches/music_artist_enhancer.py` | 2,986 | 1,204 | **-1,782 (-59.7%)** | 1,260 |
 | `fntools/app/server/patches/emby_poster_sync.py` | 2,427 | 1,397 | **-1,030 (-42.4%)** | 1,430 |
 | `fntools/app/server/patches/docker_icon_manager.py` | 2,132 | 1,582 | **-550 (-25.8%)** | 1,620 |

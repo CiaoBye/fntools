@@ -15,15 +15,16 @@
 | **Batch 6** | `378d20c` | HTTP 服务层模块化 & 生命周期脚本归一 | 拆出 `server_auth.py`、`server_routes.py`（`server.py` 1670L→822L）；删除 `PREVIEW_API_PATHS` 重复与 3× 同构预览路由；抽出 `cmd/_common.sh` 消除 5 个生命周期脚本重复逻辑 | 已完成 |
 | **Batch 7** | `6d86e4c` | 前端 UI 模块化与测试加载器 | 拆分 6,120 行 `app/ui/index.html`（→397L）+ `assets/` 11 个原生 CSS/JS 静态资产，服务端自动注入 `?v=__ASSET_V__` 哈希与 ETag；统一 5 处弹窗焦点陷阱（`attachModalBehavior`）与 2 处表单收集（`collectConfigFields`）；删除零引用旧卡片 CSS；新建 `tests/_ui_loader.py` 迁移 9 个 UI 测试（注：`music_enhancer.js` 依 ADR-006 保持自包含稳定） | 已完成 |
 | **Batch 8** | `bbd09e7` + `f22ccac` | 自动化架构守卫与终审验收 | 新增 `tests/test_architecture_guards.py` 并登记到 `tools/deploy.sh`；收尾清理 `BackupManager.__new__`、`_read_regular_nofollow`、全部 9 个 `cmd/*` 生命周期脚本与 `music-drawer.js` 定时清理；独立复审与文档归档 | 已完成 |
-| **Batch 9** | PD-02~06 拍板落地 | 移除 `/upload-test` 与 `media_host`，同步线程状态实例化 | 彻底移除 `/upload-test` 与 `media_host`/`base_from_host`；`EmbyPosterSync`/`LibraryCoverSync` 后台线程与队列状态迁入实例并迁移测试夹具；补充防回退守卫；确认 PD-04/05 维持现状 | 已完成 |
+| **Batch 9** | `40a5256` | 移除 `/upload-test` 与 `media_host`，同步线程状态实例化 | 彻底移除 `/upload-test` 与 `media_host`/`base_from_host`；`EmbyPosterSync`/`LibraryCoverSync` 后台线程与队列状态迁入实例并迁移测试夹具；补充防回退守卫；确认 PD-04/05 维持现状 | 已完成 |
+| **Batch 10** | PD-01 方案 B | 移除面板精简音乐抽屉，统一以飞牛音乐注入弹窗为主力 | 删除 `app/ui/assets/music-drawer.js` 与 `music-manage` 动作，保留 `views.js:musicWebOrigin()` 支撑「打开飞牛音乐」及快捷导入/重导/对齐操作 | 已完成 |
 
 ---
 
-## 二、待用户确认与已拍板产品/架构决策
+## 二、已拍板产品/架构决策（6/6 全部收口）
 
 | ID | 事项 | 决策与现状 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **PD-01** | 面板音乐歌手抽屉 vs 飞牛音乐页注入弹窗的功能分工 | 两者面向同一件事（管理歌手头像），但「工具箱面板里的抽屉」较精简、「飞牛音乐网页里嵌进去的弹窗」功能更全（带 5 分类标签、批量导入、仅保留专辑艺术家）；待确认是否统一或明确主次分工 | 待确认 |
+| **PD-01** | 面板音乐歌手抽屉 vs 飞牛音乐页注入弹窗的功能分工 | 采用方案 B：以飞牛音乐注入弹窗（`music_enhancer.js`）为唯一完整管理界面，彻底删除面板精简抽屉 `music-drawer.js`，面板保留快捷导入/强制刷新/仅保留专辑艺术家及「打开飞牛音乐」 | 已完成 |
 | **PD-02** | `emby_poster_sync.py` 废弃路由 `/upload-test` | 已彻底移除，并纳入 `test_architecture_guards.py` 防回流守卫 | 已完成 |
 | **PD-03** | 遗留配置字段 `media_host` 退场 | 已全仓移除 `media_host` 与无调用方的 `clients.media.base_from_host`，统一仅以 `media_base` 为准，并纳入 `test_architecture_guards.py` 防回流守卫 | 已完成 |
 | **PD-04** | `danmaku_overlay.js` 与 `clients/media.py` 签名密钥双写 | 维持零构建双写现状，由 `test_architecture_guards.py:test_danmaku_and_media_signing_key_in_sync` 自动校验防漂移 | 已确认维持 |

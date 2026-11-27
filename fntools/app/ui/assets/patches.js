@@ -122,7 +122,6 @@ const FEATURE_UI = {
     ops: [
       { act: 'music-import-local', label: '导入本地封面' },
       { act: 'music-force-refresh', label: '重导本地封面' },
-      { act: 'music-manage', label: '管理歌手封面' },
       { act: 'music-open-web', label: '打开飞牛音乐' },
     ],
     settings: [

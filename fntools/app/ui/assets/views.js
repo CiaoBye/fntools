@@ -703,8 +703,6 @@ document.addEventListener('click', async (e) => {
     }
   } else if (act === 'music-open-web') {
     window.open(`${musicWebOrigin()}/music/artists`, '_blank');
-  } else if (act === 'music-manage') {
-    showMusicManageModal().catch(err => toast('打开歌手管理失败：' + err.message, 'err'));
   } else if (act === 'docker-manage') {
     openIconWorkbench('images').catch(err => toast('打开图标工作台失败：' + err.message, 'err'));
   } else if (act === 'docker-auto') {
@@ -717,6 +715,20 @@ document.addEventListener('click', async (e) => {
     openIconWorkbench('compose').catch(err => toast('打开图标工作台失败：' + err.message, 'err'));
   }
 });
+
+/* 飞牛音乐与 fnOS 网页同端口（http 5666 / https 5667），面板独立运行在 18080。
+   「打开飞牛音乐」需指向音乐服务的绝对地址；面板被反代到其它端口时沿用当前地址。 */
+let MUSIC_WEB = null;
+function musicWebOrigin() {
+  const statusWeb = (typeof PATCHES !== 'undefined' && Array.isArray(PATCHES))
+    ? PATCHES.find(x => x.meta?.id === 'music-artist-cover')?.status?.details?.music_web
+    : null;
+  const web = MUSIC_WEB || statusWeb || {};
+  const panelPort = String(web.panel_port || 18080);
+  if (location.port !== panelPort) return location.origin;
+  const port = location.protocol === 'https:' ? (web.https_port || 5667) : (web.http_port || 5666);
+  return `${location.protocol}//${location.hostname}:${port}`;
+}
 
 /* ---------- Switch Toggle 事件 ---------- */
 document.addEventListener('change', async (e) => {

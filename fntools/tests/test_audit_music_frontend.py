@@ -140,28 +140,31 @@ class LoaderTagTests(unittest.TestCase):
 
 
 class PanelTests(unittest.TestCase):
-    def test_artist_avatar_uses_music_service_origin(self):
+    def test_panel_uses_music_web_origin_and_no_slim_drawer(self):
         self.assertNotIn('src="/music/api/v1/static/cover', HTML)
-        self.assertGreaterEqual(HTML.count("musicArtistCoverUrl("), 3)
+        self.assertNotIn("showMusicManageModal", HTML)
+        self.assertNotIn("music-manage", HTML)
+        self.assertIn("music-open-web", HTML)
+        self.assertIn("${musicWebOrigin()}/music/artists", HTML)
 
     @unittest.skipUnless(NODE, "需要 node")
     def test_music_web_origin_in_node(self):
-        funcs = _function_source(HTML, "musicWebOrigin") + _function_source(HTML, "musicArtistCoverUrl")
+        funcs = _function_source(HTML, "musicWebOrigin")
         cases = [
-            ("http:", "nas", "18080", None, "http://nas:5666/music/api/v1/static/cover?coverId=artist_ab"),
-            ("https:", "nas", "18080", None, "https://nas:5667/music/api/v1/static/cover?coverId=artist_ab"),
+            ("http:", "nas", "18080", None, "http://nas:5666"),
+            ("https:", "nas", "18080", None, "https://nas:5667"),
             ("http:", "nas", "19000", {"panel_port": 19000, "http_port": 5666},
-             "http://nas:5666/music/api/v1/static/cover?coverId=artist_ab"),
+             "http://nas:5666"),
             # 面板被反代到其它端口：沿用当前地址
             ("https:", "nas.example", "", None,
-             "https://nas.example/music/api/v1/static/cover?coverId=artist_ab"),
+             "https://nas.example"),
         ]
         for proto, host, port, web, expected in cases:
             with self.subTest(proto=proto, port=port):
                 origin = f"{proto}//{host}" + (f":{port}" if port else "")
                 script = (f"const location={{protocol:'{proto}',hostname:'{host}',port:'{port}',origin:'{origin}'}};"
                           f"let MUSIC_WEB={json.dumps(web)};" + funcs +
-                          "console.log(musicArtistCoverUrl('ab'));")
+                          "console.log(musicWebOrigin());")
                 self.assertEqual(_run_node(script), expected)
 
     def test_app_icons_ops_require_enabled_patch(self):

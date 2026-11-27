@@ -103,4 +103,11 @@
   3. **PD-04**：维持 `danmaku_overlay.js` 与 `clients/media.py` 零构建双写现状，由 `test_architecture_guards.py` 自动守卫一致性。
   4. **PD-05**：`fntools.fpk` 继续由 Git 跟踪。
   5. **PD-06**：将 `EmbyPosterSync` 与 `LibraryCoverSync` 的后台线程、停止事件、重试计时、Webhook 队列与锁全部由类属性迁移至 `__init__` 实例属性，消除多实例/单测间共享可变全局状态，并同步迁移测试夹具与新增架构守卫防止回退。
-- **状态**：已实施（Batch 9）。
+- **状态**：已实施（`40a5256`）。
+
+---
+
+## ADR-012：音乐歌手封面管理统一入口（PD-01 方案 B）
+- **背景**：飞牛音乐注入弹窗（`app/ui/music_enhancer.js`）已提供完整的 5 分类筛选、搜图换封面、批量导入与仅保留专辑艺术家管理能力；FnTools 面板内另存一套精简版抽屉（`assets/music-drawer.js`），形成两套平行 UI。
+- **决策**：采用方案 B，以飞牛音乐网页内嵌弹窗作为唯一权威完整管理入口，彻底删除面板精简抽屉 `app/ui/assets/music-drawer.js` 及 `music-manage` 动作；FnTools 面板保留「导入本地封面」「重导本地封面」「仅保留专辑艺术家」快捷操作与「打开飞牛音乐」（通过 `views.js:musicWebOrigin()` 跳转至 `/music/artists`）。
+- **状态**：已实施（Batch 10）。
