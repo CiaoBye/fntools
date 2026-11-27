@@ -624,7 +624,7 @@ class UninstallLifecycleTests(TempDataMixin, unittest.TestCase):
         self.root = self.make_tmp()
         self.cmd = self.root / "cmd"
         self.cmd.mkdir()
-        for name in ("uninstall_init", "uninstall_callback"):
+        for name in ("_common.sh", "uninstall_init", "uninstall_callback"):
             (self.cmd / name).write_text((ROOT / "cmd" / name).read_text(encoding="utf-8"))
         self.calls = self.root / "calls.log"
         (self.cmd / "main").write_text(f'#!/bin/bash\necho "main $*" >> "{self.calls}"\n')

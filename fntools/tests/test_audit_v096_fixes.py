@@ -390,10 +390,10 @@ class BatchASecurityBackupAndLifecycleTests(unittest.TestCase):
                 server_mod._revoke_session(tok)
 
         # 验证 /api/auth/logout 落盘失败返回 500，以及令牌模式匿名访问 /api/docker-icon 仅读缓存
-        src = (Path(__file__).resolve().parents[1] / "app" / "server" / "server.py").read_text(encoding="utf-8")
-        self.assertIn("cache_only = _admin_auth_required() and not self._auth_kind()", src)
-        self.assertIn("p.icon_bytes(source, name, cache_only=True)", src)
-        self.assertIn("注销失败（服务端撤销会话异常）", src)
+        routes_src = (Path(__file__).resolve().parents[1] / "app" / "server" / "server_routes.py").read_text(encoding="utf-8")
+        self.assertIn("cache_only = srv._admin_auth_required() and not h._auth_kind()", routes_src)
+        self.assertIn("p.icon_bytes(source, name, cache_only=True)", routes_src)
+        self.assertIn("注销失败（服务端撤销会话异常）", routes_src)
 
 
 class BatchBIconsProbeComposeAndUITests(unittest.TestCase):

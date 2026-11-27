@@ -13,25 +13,12 @@ ERR_FILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
 PORT="${TRIM_SERVICE_PORT:-18080}"
 PYTHON="$(command -v python3 || echo /usr/bin/python3)"
 
-# 解析真正的代码目录。
-# 飞牛的真实布局是两层（实测）：
-#   /var/apps/<app>/            应用注册目录：cmd/ 与 manifest 在这里
-#   /var/apps/<app>/target ->   实际安装目录：server/ 与 ui/ 在这里
-# 平台在回调里给的 TRIM_APPDEST 可能是前者，直接拼 /server 会得到不存在的路径，
-# 于是「重启」只完成了 stop、start 直接失败 —— 表面现象却是「升级后版本不更新」。
+_CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_common.sh
+. "${_CMD_DIR}/_common.sh"
+
 resolve_server_dir() {
-    local cand
-    for cand in \
-        "${APP_DEST}/server" \
-        "${APP_DEST}/target/server" \
-        "/usr/local/apps/@appcenter/${APP_NAME}/server" \
-        "/var/apps/${APP_NAME}/target/server" \
-        "/var/apps/${APP_NAME}/server"; do
-        if [ -d "${cand}" ]; then
-            printf "%s" "${cand}"
-            return 0
-        fi
-    done
+    fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" && return 0
     printf "%s" "${APP_DEST}/server"
     return 1
 }

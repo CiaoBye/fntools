@@ -5,55 +5,17 @@ APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
 DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
 LOG="${DATA_DIR}/logs/install.log"
-if [ "${DATA_DIR}" = "/tmp/fntools-dev" ]; then
-    [ -L "${DATA_DIR}" ] && exit 0
-    if [ "$(id -u)" = "0" ]; then
-        if [ -e "${DATA_DIR}" ]; then
-            [ -d "${DATA_DIR}" ] && [ "$(stat -c '%u' "${DATA_DIR}" 2>/dev/null || stat -f '%u' "${DATA_DIR}" 2>/dev/null)" = "0" ] || exit 0
-            chmod 700 "${DATA_DIR}" 2>/dev/null || true
-        else
-            (umask 077 && mkdir -p "${DATA_DIR}") 2>/dev/null || exit 0
-        fi
-    fi
-fi
+_CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_common.sh
+. "${_CMD_DIR}/_common.sh"
+
+fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 0
 mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" 2>/dev/null
 [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && exit 0
-# 在生命周期锁内刷新安装代次，阻止可能仍在等待中的旧版延迟卸载助手误回滚
-GEN_FILE="${DATA_DIR}/.install_gen"
-LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
-if command -v flock >/dev/null 2>&1; then
-    (
-        if flock -x 9; then
-            printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}"
-        else
-            echo "！无法获取生命周期锁，跳过更新安装代次" >> "${LOG}" 2>&1
-            exit 1
-        fi
-    ) 9>"${LOCK_FILE}" 2>/dev/null || true
-else
-    printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}" 2>/dev/null || true
-fi
+fntools_bump_install_gen "${DATA_DIR}" "${LOG}"
 
-# 生命周期脚本 cmd/main 与代码目录在真实布局里是分开的两层（见 upgrade_callback 的说明），
-# 写死其中一种会在另一种布局下静默跳过重启 —— 必须先探测再调用。
-SERVER_DIR=""
-for cand in \
-    "${APP_DEST}/server" \
-    "${APP_DEST}/target/server" \
-    "/usr/local/apps/@appcenter/${APP_NAME}/server" \
-    "/var/apps/${APP_NAME}/target/server" \
-    "/var/apps/${APP_NAME}/server"; do
-    if [ -d "${cand}" ]; then SERVER_DIR="${cand}"; break; fi
-done
-[ -n "${SERVER_DIR}" ] || SERVER_DIR="${APP_DEST}/server"
-
-MAIN=""
-for cand in \
-    "${APP_DEST}/cmd/main" \
-    "/var/apps/${APP_NAME}/cmd/main" \
-    "/usr/local/apps/@appcenter/${APP_NAME}/cmd/main"; do
-    if [ -x "${cand}" ]; then MAIN="${cand}"; break; fi
-done
+SERVER_DIR="$(fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || printf '%s' "${APP_DEST}/server")"
+MAIN="$(fntools_resolve_main_script "${APP_NAME}" "${APP_DEST}" || true)"
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 安装 ====="

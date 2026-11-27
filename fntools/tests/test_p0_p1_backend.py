@@ -57,7 +57,8 @@ class P0P1BackendTests(unittest.TestCase):
         work = self.root / "u1"
         cmd_dir = work / "cmd"
         cmd_dir.mkdir(parents=True)
-        (cmd_dir / "uninstall_init").write_text((ROOT / "cmd" / "uninstall_init").read_text(encoding="utf-8"))
+        for name in ("_common.sh", "uninstall_init"):
+            (cmd_dir / name).write_text((ROOT / "cmd" / name).read_text(encoding="utf-8"))
         calls = work / "calls.log"
         bin_dir = work / "target" / "server" / "bin"
         bin_dir.mkdir(parents=True)
@@ -93,7 +94,8 @@ class P0P1BackendTests(unittest.TestCase):
         work = self.root / "u2"
         cmd_dir = work / "cmd"
         cmd_dir.mkdir(parents=True)
-        (cmd_dir / "uninstall_init").write_text((ROOT / "cmd" / "uninstall_init").read_text(encoding="utf-8"))
+        for name in ("_common.sh", "uninstall_init"):
+            (cmd_dir / name).write_text((ROOT / "cmd" / name).read_text(encoding="utf-8"))
         calls = work / "calls.log"
         bin_dir = work / "target" / "server" / "bin"
         bin_dir.mkdir(parents=True)

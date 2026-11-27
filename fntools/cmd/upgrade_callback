@@ -7,49 +7,17 @@ DATA_DIR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/fntools}"
 export TRIM_PKGVAR="${DATA_DIR}"
 export TRIM_APPDEST="${APP_DEST}"
 LOG="${DATA_DIR}/logs/upgrade.log"
+_CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_common.sh
+. "${_CMD_DIR}/_common.sh"
+
+fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 0
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
 [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && exit 0
-GEN_FILE="${DATA_DIR}/.install_gen"
-LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
-if command -v flock >/dev/null 2>&1; then
-    (
-        if flock -x 9; then
-            printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}"
-        else
-            echo "！无法获取生命周期锁，跳过更新安装代次" >> "${LOG}" 2>&1
-            exit 1
-        fi
-    ) 9>"${LOCK_FILE}" 2>/dev/null || true
-else
-    printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${GEN_FILE}" 2>/dev/null || true
-fi
+fntools_bump_install_gen "${DATA_DIR}" "${LOG}"
 
-# ── 路径解析（关键）──────────────────────────────────────────────
-# 飞牛的真实布局是两层（实测）：
-#   /var/apps/<app>/            应用注册目录：cmd/ 与 manifest 在这里
-#   /var/apps/<app>/target ->   实际安装目录：server/ 与 ui/ 在这里
-# 回调拿到的是前者还是后者并不固定，写死其中一种就会落空：
-#   · 只认 $TRIM_APPDEST/cmd/main  → 找不到脚本，「重启以加载新代码」被静默跳过；
-#   · 只认 $TRIM_APPDEST/server    → 目录不存在，start 直接失败。
-# 两种都表现为「升级后版本不更新」，因此这里逐一探测。
-SERVER_DIR=""
-for cand in \
-    "${APP_DEST}/server" \
-    "${APP_DEST}/target/server" \
-    "/usr/local/apps/@appcenter/${APP_NAME}/server" \
-    "/var/apps/${APP_NAME}/target/server" \
-    "/var/apps/${APP_NAME}/server"; do
-    if [ -d "${cand}" ]; then SERVER_DIR="${cand}"; break; fi
-done
-[ -n "${SERVER_DIR}" ] || SERVER_DIR="${APP_DEST}/server"
-
-MAIN=""
-for cand in \
-    "${APP_DEST}/cmd/main" \
-    "/var/apps/${APP_NAME}/cmd/main" \
-    "/usr/local/apps/@appcenter/${APP_NAME}/cmd/main"; do
-    if [ -x "${cand}" ]; then MAIN="${cand}"; break; fi
-done
+SERVER_DIR="$(fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || printf '%s' "${APP_DEST}/server")"
+MAIN="$(fntools_resolve_main_script "${APP_NAME}" "${APP_DEST}" || true)"
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 升级 ====="

@@ -24,23 +24,11 @@ DISAPPEAR_WAIT="${FNTOOLS_UNINSTALL_DISAPPEAR_WAIT:-60}"
 MANIFEST="${FNTOOLS_APP_MANIFEST:-/var/apps/${APP_NAME}/manifest}"
 FOREGROUND="${FNTOOLS_UNINSTALL_FOREGROUND:-0}"
 
-# 以 root 运行时若回退到 /tmp，必须确认不是软链且属主为当前用户、权限严格（防预占/软链攻击）
-if [ "${DATA_DIR}" = "/tmp/fntools-dev" ]; then
-    if [ -L "${DATA_DIR}" ]; then
-        exit 0
-    fi
-    if [ "$(id -u)" = "0" ]; then
-        if [ -e "${DATA_DIR}" ]; then
-            if [ ! -d "${DATA_DIR}" ] || [ "$(stat -c '%u' "${DATA_DIR}" 2>/dev/null || stat -f '%u' "${DATA_DIR}" 2>/dev/null)" != "0" ]; then
-                exit 0
-            fi
-            chmod 700 "${DATA_DIR}" 2>/dev/null || true
-        else
-            (umask 077 && mkdir -p "${DATA_DIR}") 2>/dev/null || exit 0
-        fi
-    fi
-fi
+_CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_common.sh
+. "${_CMD_DIR}/_common.sh"
 
+fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 0
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
 if [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ]; then
     exit 0
@@ -54,15 +42,7 @@ fi
     if [ "${TRIM_APP_STATUS:-}" != "UNINSTALL" ]; then
         echo "不是卸载流程，保留已应用的补丁，不回滚"
     else
-        SERVER_DIR=""
-        for cand in \
-            "${APP_DEST}/server" \
-            "${APP_DEST}/target/server" \
-            "/usr/local/apps/@appcenter/${APP_NAME}/server" \
-            "/var/apps/${APP_NAME}/target/server" \
-            "/var/apps/${APP_NAME}/server"; do
-            if [ -d "${cand}" ]; then SERVER_DIR="${cand}"; break; fi
-        done
+        SERVER_DIR="$(fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || true)"
         PY="$(command -v python3 || echo /usr/bin/python3)"
         if [ -z "${SERVER_DIR}" ] || [ ! -f "${SERVER_DIR}/bin/fntools" ]; then
             echo "！程序目录不存在（已探测 5 个候选位置），无法自动回滚"

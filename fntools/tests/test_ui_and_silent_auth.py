@@ -103,9 +103,9 @@ class UiAndSilentAuthTests(unittest.TestCase):
         self.assertTrue(len(msg) > 0)
 
     def test_server_backup_delete_routes_registered(self):
-        server_file = Path(__file__).resolve().parent.parent / "app" / "server" / "server.py"
-        self.assertTrue(server_file.is_file(), "server.py 应当存在")
-        content = server_file.read_text(encoding="utf-8")
+        routes_file = Path(__file__).resolve().parent.parent / "app" / "server" / "server_routes.py"
+        self.assertTrue(routes_file.is_file(), "server_routes.py 应当存在")
+        content = routes_file.read_text(encoding="utf-8")
         self.assertIn("/api/backups/prune-reverted", content)
         self.assertIn("_backup.delete_reverted_records()", content)
         self.assertIn("_backup.delete_record(bid)", content)

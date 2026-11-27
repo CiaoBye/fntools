@@ -6,17 +6,14 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
-import ipaddress
 import json
 import mimetypes
 import os
 import re
-import secrets
 import signal
 import socket
-import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -29,16 +26,15 @@ from core import env
 from core import log as _log
 from core import patch as _patch
 from core import store as _store
+import server_auth as _auth
+import server_routes as _routes
 
-UI_DIR = env.UI_DIR   # 与 server 平级的 ui/ 目录
+UI_DIR = env.UI_DIR
 START_TS = time.time()
 
 # 版本漂移状态：磁盘已装新版本但本进程仍是旧代码（详见 version_watch_loop）
 _RESTART_STATE: dict[str, Any] = {"required": False, "disk_version": ""}
-# 上一次自动重启前记录的 PID：用于判断「平台是否真的把我们重新拉起过」，
-# 避免服务起不来时陷入无限自动重启。
 _AUTO_RESTART_PID = 0
-# 最近一次发出 restart 的时间：用于判断它是否真的把服务停掉了
 _RESTART_ATTEMPT_TS = 0.0
 
 # 配置白名单、敏感键与地址-凭据联动均以 core.store 为唯一权威来源
@@ -47,208 +43,41 @@ SECRET_KEYS = _store.SECRET_KEYS
 ADDRESS_CREDENTIALS = _store.ADDRESS_CREDENTIALS
 ADMIN_TOKEN_FILE = env.DATA_ROOT / "admin_token"
 AUTH_POLICY_SENTINEL = env.DATA_ROOT / ".auth_required"
-SESSION_COOKIE = "fntools_session"
-#: 已注销会话的撤销表（会话 Cookie 是无状态签名，注销必须在服务端记下来）
+SESSION_COOKIE = _auth.SESSION_COOKIE
 SESSION_REVOKE_FILE = env.DATA_ROOT / "revoked_sessions.json"
-SESSION_TTL = 86400
+SESSION_TTL = _auth.SESSION_TTL
+TRUSTED_HOST_SUFFIXES = _auth.TRUSTED_HOST_SUFFIXES
 _ADMIN_TOKEN_LOCK = threading.Lock()
 _SESSION_LOCK = threading.Lock()
 
-
-def _auth_policy_sentinel() -> Path:
-    return _store.CONFIG.path.with_name(".auth_required")
-
-
-def _sync_auth_policy_sentinel(explicit_value: Any) -> None:
-    """将磁盘配置里的令牌模式同步到独立哨兵，防止 config.json 丢失或损坏时静默降级为免令牌。"""
-    try:
-        _store.sync_auth_sentinel_file(_store.CONFIG.path, explicit_value)
-    except OSError:
-        pass
-
-
-def _data_root_drifted() -> bool:
-    return bool(getattr(env, "DATA_ROOT_DRIFTED", False))
-
-
-def _admin_auth_required() -> bool:
-    raw = _store.CONFIG.get("require_admin_token", False)
-    if _store.CONFIG.read_error or _data_root_drifted():
-        return True
-    sentinel = _auth_policy_sentinel()
-    if _store.CONFIG.path.is_file():
-        try:
-            disk_cfg = json.loads(_store.CONFIG.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return True
-        if not isinstance(disk_cfg, dict):
-            return True
-        if "require_admin_token" in disk_cfg:
-            parsed = _store.parse_auth_toggle(disk_cfg.get("require_admin_token"))
-            if parsed is None:
-                # 鉴权字段存在但畸形（如 null / 非法字符串）：fail-closed 要求令牌
-                return True
-            if parsed is True:
-                _sync_auth_policy_sentinel(True)
-                return True
-            # 显式、合法关闭令牌模式：清除哨兵
-            _sync_auth_policy_sentinel(False)
-            return False
-        # 配置文件缺少 require_admin_token（如被截断为 {}）：始终尊重已有哨兵
-        if sentinel.exists():
-            return True
-    elif sentinel.exists():
-        # 已开启过令牌模式的实例如果 config.json 缺失，绝不降级成免令牌
-        return True
-    parsed_raw = _store.parse_auth_toggle(raw)
-    return True if parsed_raw is None else parsed_raw
+# ---- 鉴权与会话薄绑定（保持模块级属性可被测试按需打桩） --------------------
+_auth_policy_sentinel = _auth.auth_policy_sentinel
+_sync_auth_policy_sentinel = _auth.sync_auth_policy_sentinel
+_data_root_drifted = _auth.data_root_drifted
+_admin_auth_required = _auth.admin_auth_required
+_safe_equal = _auth.safe_equal
+_session_value = _auth.session_value
+_session_key = _auth.session_key
+_trusted_host = _auth.trusted_host
+_is_private_base = _auth.is_private_base
+_film_browser_port = _auth.film_browser_port
+_mask = _store.mask_secret
 
 
 def _admin_token() -> str:
-    """Read or create the local admin credential; never expose it through HTTP."""
-    with _ADMIN_TOKEN_LOCK:
-        try:
-            token = ADMIN_TOKEN_FILE.read_text(encoding="ascii").strip()
-        except FileNotFoundError:
-            ADMIN_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fresh = secrets.token_urlsafe(32)
-            try:
-                fd = os.open(ADMIN_TOKEN_FILE,
-                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                token = ADMIN_TOKEN_FILE.read_text(encoding="ascii").strip()
-            else:
-                with os.fdopen(fd, "w", encoding="ascii") as output:
-                    output.write(fresh + "\n")
-                token = fresh
-        if len(token) < 32:
-            raise RuntimeError("管理员令牌无效，请检查本地 admin_token 文件")
-        return token
-
-
-def _safe_equal(a: str, b: str) -> bool:
-    """常量时间比较；先编码成字节，避免非 ASCII 输入让 compare_digest 抛 TypeError（变成 500）。"""
-    return hmac.compare_digest(str(a).encode("utf-8", "surrogateescape"),
-                               str(b).encode("utf-8", "surrogateescape"))
-
-
-def _session_value(token: str, issued_at: int | None = None) -> str:
-    issued_at = int(time.time()) if issued_at is None else issued_at
-    digest = hmac.new(token.encode("ascii"),
-                      f"fntools-session-v1:{issued_at}".encode("ascii"),
-                      hashlib.sha256).hexdigest()
-    return f"{issued_at}.{digest}"
-
-
-def _session_key(value: str) -> str:
-    return hashlib.sha256(value.encode("ascii", "replace")).hexdigest()
+    return _auth.read_or_create_admin_token(ADMIN_TOKEN_FILE, _ADMIN_TOKEN_LOCK)
 
 
 def _revoked_sessions(*, strict: bool = False) -> dict | None:
-    """读取会话撤销表：文件不存在视为合法空表；损坏或不可读时返回 None（strict=True 时抛错）。"""
-    try:
-        data = json.loads(SESSION_REVOKE_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        _log.warn(f"读取会话撤销表失败：{exc}", tag="auth")
-        if strict:
-            raise RuntimeError(f"会话撤销表损坏或不可读：{exc}") from exc
-        return None
-    if not isinstance(data, dict):
-        _log.warn("会话撤销表格式异常（非 JSON 对象）", tag="auth")
-        if strict:
-            raise RuntimeError("会话撤销表格式异常")
-        return None
-    return data
+    return _auth.revoked_sessions(SESSION_REVOKE_FILE, strict=strict)
 
 
 def _revoke_session(value: str) -> None:
-    """注销：把该会话写入撤销表，顺带清理已自然过期的条目。"""
-    timestamp = value.partition(".")[0]
-    issued_at = int(timestamp) if timestamp.isascii() and timestamp.isdecimal() else int(time.time())
-    now = time.time()
-    with _SESSION_LOCK:
-        existing = _revoked_sessions(strict=True)
-        assert existing is not None
-        data = {k: v for k, v in existing.items()
-                if isinstance(v, (int, float)) and now - v <= SESSION_TTL}
-        data[_session_key(value)] = issued_at
-        _store.save_json_atomic(SESSION_REVOKE_FILE, data)
+    _auth.revoke_session(value, SESSION_REVOKE_FILE, _SESSION_LOCK, session_ttl=SESSION_TTL)
 
 
 def _valid_session(token: str, value: str) -> bool:
-    timestamp, sep, _ = value.partition(".")
-    if not sep or len(timestamp) > 12 or not timestamp.isascii() or not timestamp.isdecimal():
-        return False
-    issued_at = int(timestamp)
-    if not 0 <= time.time() - issued_at <= SESSION_TTL:
-        return False
-    if not _safe_equal(value, _session_value(token, issued_at)):
-        return False
-    revoked = _revoked_sessions(strict=False)
-    if revoked is None:
-        return False
-    return _session_key(value) not in revoked
-
-
-#: fnOS 远程访问（FN Connect）使用的域名后缀。
-#: 这些子域由飞牛官方 DNS 分配与解析（<FN ID>.fnos.net），第三方网页无法直接改写，
-#: 免令牌模式下默认信任以免破坏 FN Connect 访问。但任何飞牛用户都能申请自己的子域，
-#: 若官方解析允许设备上报内网地址，理论上仍可被用作 DNS 重绑定 —— 这一点无法从本机确认。
-#: 因此：一旦在 allowed_hosts 里登记了具体的 *.fnos.net / *.fnnas.net 域名，
-#: 就只信任登记的这些，不再信任整个后缀（推荐 FN Connect 用户这样配置）。
-TRUSTED_HOST_SUFFIXES = (".fnos.net", ".fnnas.net")
-
-
-def _trusted_host(host_header: str) -> bool:
-    """免令牌模式下只接受可信主机名，防止 DNS 重绑定把外部网页变成「同源」。
-
-    IP 字面量、localhost、本机主机名与 FN Connect 域名直接放行；
-    自定义域名（如反向代理）可用 `fntools config --set allowed_hosts=a.example,b.example`。
-    """
-    if not host_header:
-        return False
-    try:
-        host = urllib.parse.urlsplit("//" + host_header).hostname or ""
-    except ValueError:
-        return False
-    host = host.rstrip(".").lower()
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        pass
-    if host == "localhost":
-        return True
-    local = socket.gethostname().lower()
-    names = {local, local.split(".")[0], f"{local.split('.')[0]}.local"}
-    extra = _store.CONFIG.get("allowed_hosts") or ""
-    if isinstance(extra, str):
-        extra = extra.split(",")
-    elif not isinstance(extra, (list, tuple)):
-        extra = []
-    configured = {str(x).strip().rstrip(".").lower() for x in extra if str(x).strip()}
-    names.update(configured)
-    if host.endswith(TRUSTED_HOST_SUFFIXES):
-        pinned = {n for n in configured if n.endswith(TRUSTED_HOST_SUFFIXES)}
-        return host in pinned if pinned else True
-    return host in names
-
-
-def _is_private_base(base: str) -> bool:
-    """影视登录只允许发往本机/内网 IP 字面量，避免账号密码被送到任意主机。"""
-    try:
-        host = urllib.parse.urlsplit(base if "//" in base else "//" + base).hostname or ""
-    except ValueError:
-        return False
-    if host == "localhost":
-        return True
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return addr.is_private or addr.is_loopback or addr.is_link_local
+    return _auth.valid_session(token, value, SESSION_REVOKE_FILE, session_ttl=SESSION_TTL)
 
 
 def _as_bool(value: Any) -> bool:
@@ -268,17 +97,12 @@ def _int_arg(value: Any, default: int, lo: int = 1, hi: int = 5000) -> int:
         return default
 
 
-_mask = _store.mask_secret
-
-
 def public_config() -> dict:
     return _store.public_config()
 
 
 def patch_view(p: _patch.Patch) -> dict:
     if os.environ.get("FNTOOLS_TEST_MODE") == "1":
-        # 生命周期测试只需确认注册成功；真实 check 可能探测 NAS 服务，
-        # 甚至把发现的凭据写进测试实例的配置文件。
         return {"meta": p.meta.to_dict(),
                 "status": _patch.PatchStatus(available=False,
                     message="生命周期测试模式，不检查现网服务").to_dict(),
@@ -307,20 +131,22 @@ def is_poster_search_enabled() -> bool:
     return False
 
 
-def _film_browser_port() -> int:
-    """影视网页使用自身端口；API 则常经 fnOS 的 5666 网关访问。"""
-    for manifest in (Path("/var/apps/trim.media/manifest"),
-                     Path("/usr/local/apps/@appcenter/trim.media/manifest")):
-        try:
-            for line in manifest.read_text(encoding="utf-8").splitlines():
-                key, sep, value = line.partition("=")
-                if sep and key.strip() == "service_port":
-                    port = int(value.strip().strip("\"'`"))
-                    if 1 <= port <= 65535:
-                        return port
-        except (OSError, ValueError):
+def _ui_asset_version() -> str:
+    """计算 app/ui/assets 静态资源指纹，供 index.html 缓存破坏与 ETag 联动。"""
+    assets_dir = UI_DIR / "assets"
+    if not assets_dir.is_dir():
+        return env.APP_VERSION
+    h = hashlib.sha256()
+    for p in sorted(assets_dir.rglob("*")):
+        if not p.is_file():
             continue
-    return 8005
+        try:
+            st = p.stat()
+            rel = p.relative_to(assets_dir).as_posix()
+            h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()[:12]
 
 
 class _BodyTooLarge(Exception):
@@ -332,12 +158,7 @@ class _InvalidJSON(Exception):
 
 
 class _RequestDeadlines:
-    """为「读取请求头 + 请求体」设置整体截止时间。
-
-    Handler.timeout 只限制单次 recv：每隔 29 秒送 1 字节的慢速客户端
-    可以无限期占住一个线程。这里由一个看门狗线程统一检查，超时就 shutdown
-    连接，阻塞中的读取随即返回，线程得以释放。处理请求本身（可能很久）不计时。
-    """
+    """为「读取请求头 + 请求体」设置整体截止时间，防慢速连接耗尽线程。"""
 
     def __init__(self, interval: float = 0.5):
         self.interval = interval
@@ -373,8 +194,6 @@ class _RequestDeadlines:
 
 _DEADLINES = _RequestDeadlines()
 
-#: 公开预览接口（被注入的影视页面跨源调用，不能要求登录）的并发上限：
-#: 飞牛原生预览每次要整读一遍约 73MB 的 trim-media 二进制，不限流可被并发打满内存。
 PREVIEW_CONCURRENCY = 4
 _PREVIEW_SLOTS = threading.BoundedSemaphore(PREVIEW_CONCURRENCY)
 
@@ -382,10 +201,7 @@ _PREVIEW_SLOTS = threading.BoundedSemaphore(PREVIEW_CONCURRENCY)
 class Handler(BaseHTTPRequestHandler):
     server_version = f"FnTools/{env.APP_VERSION}"
     protocol_version = "HTTP/1.1"
-    #: 单次读写的超时（秒）。没有它，慢速或半开连接会永久占住一个线程；
-    #: 读请求发生在鉴权之前，令牌模式也一样会受影响。
     timeout = 30
-    #: 读取请求头 + 请求体的整体截止时间（秒），防慢速连接（slowloris）耗尽线程
     REQUEST_DEADLINE = 60
 
     CORS_ALLOWED_PATHS = {
@@ -402,14 +218,28 @@ class Handler(BaseHTTPRequestHandler):
                         "/api/docker-icon", "/api/patch-custom/compose-icons/script.js"}
     PREVIEW_PATHS = {"/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview", "/api/docker-icon"}
     MUSIC_PREFIX = "/api/patch-custom/music-artist-enhancer/"
-    #: 飞牛音乐页面（:5666）里注入脚本 music_enhancer.js 实际调用的接口。
-    #: 只有这些对音乐网关源开放跨源（含写接口）；诊断、元数据刷新等其余接口只能从面板同源调用。
     MUSIC_CORS_SUBPATHS = {
         "artists", "status", "search-online", "settings", "missing-years",
         "ingest-watermark", "save-cover", "scan-import-local", "align-album-artists",
         "revert-album-artists", "refresh-missing-years",
         "script.js", "fnmusic_enhancer.js",
     }
+
+    MAX_BODY_BYTES = 1024 * 1024
+    UPLOAD_BODY_BYTES = 8 * 1024 * 1024
+    UPLOAD_PATHS = {
+        "/api/patch-custom/docker-icon-manager/upload",
+        "/api/patch-custom/docker-icon-manager/assign",
+        "/api/patch-custom/docker-icon-manager/container-upload",
+        "/api/patch-custom/docker-icon-manager/container-assign",
+        "/api/patch-custom/docker-icon-manager/reapply",
+        "/api/patch-custom/docker-icon-manager/forget",
+        "/api/patch-custom/fnos-app-icons/forget",
+        "/api/patch-custom/fnos-app-icons/assign",
+        "/api/patch-custom/compose-icons/assign",
+        "/api/patch-custom/music-artist-enhancer/save-cover",
+    }
+    QUIET_PATHS = ("/api/health", "/api/logs", "/api/env", "/api/version")
 
     @classmethod
     def _is_cors_allowed(cls, path: str) -> bool:
@@ -422,78 +252,36 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _poster_origin(self, *, music: bool = False) -> str | None:
-        """按功能限定同机来源；音乐管理只接受 fnOS 音乐网关。"""
-        origin = self.headers.get("Origin", "")
-        try:
-            parsed = urllib.parse.urlsplit(origin)
-            media = urllib.parse.urlsplit(_store.CONFIG.get("media_base") or
-                                           "http://127.0.0.1:5666")
-            request_host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname
-            allowed_ports = {media.port or (443 if media.scheme == "https" else 80)}
-            if not music:
-                allowed_ports.add(_film_browser_port())
-            if (parsed.scheme == media.scheme and parsed.hostname in
-                    {media.hostname, request_host} and
-                    (parsed.port or (443 if parsed.scheme == "https" else 80)) in
-                    allowed_ports and
-                    not parsed.username and not parsed.password and not parsed.path and
-                    not parsed.query and not parsed.fragment):
-                return origin
-        except ValueError:
-            pass
-        return None
+        return _auth.poster_origin(self.headers, music=music, film_port_fn=_film_browser_port)
 
     def _cors_origin(self, path: str = "") -> str | None:
-        """根据路径返回允许的跨域来源。"""
-        if path == self.COMPOSE_MAP_PATH:
-            # Only this authenticated, read-only map is shared across fnOS
-            # ports. No icon assignment or other management API is included.
-            origin = self.headers.get("Origin", "")
-            try:
-                parsed = urllib.parse.urlsplit(origin)
-                requested = urllib.parse.urlsplit("//" + self.headers.get("Host", ""))
-                if (parsed.scheme in {"http", "https"} and parsed.hostname and
-                        parsed.hostname == requested.hostname and not parsed.username and
-                        not parsed.password and not parsed.path and not parsed.query and
-                        not parsed.fragment):
-                    return origin
-            except ValueError:
-                pass
-            return None
-        return (self._poster_origin(
-            music=path.startswith("/api/patch-custom/music-artist-enhancer/"))
-            if self._is_cors_allowed(path) else None)
+        return _auth.cors_origin(
+            self.headers, path,
+            compose_map_path=self.COMPOSE_MAP_PATH,
+            is_cors_allowed_fn=self._is_cors_allowed,
+            poster_origin_fn=self._poster_origin,
+        )
 
     def _same_origin(self) -> bool:
-        origin = self.headers.get("Origin", "")
-        host = self.headers.get("Host", "")
-        try:
-            parsed = urllib.parse.urlsplit(origin)
-            requested = urllib.parse.urlsplit("//" + host)
-            return (parsed.scheme in {"http", "https"} and
-                    parsed.hostname == requested.hostname and
-                    parsed.port == requested.port and
-                    not parsed.username and not parsed.password and
-                    not parsed.path and not parsed.query and not parsed.fragment)
-        except ValueError:
-            return False
+        return _auth.same_origin(self.headers)
 
     def _auth_kind(self) -> str:
-        token = _admin_token()
-        auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and _safe_equal(auth[7:].strip(), token):
-            return "bearer"
-        cookie_header = self.headers.get("Cookie", "")
-        for part in cookie_header.split(";"):
-            name, sep, value = part.strip().partition("=")
-            if sep and name == SESSION_COOKIE and _valid_session(token, value):
-                return "cookie"
-        return ""
+        return _auth.auth_kind(
+            self.headers,
+            admin_token_fn=_admin_token,
+            valid_session_fn=_valid_session,
+            session_cookie=SESSION_COOKIE,
+        )
 
-    PREVIEW_API_PATHS = {"/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview", "/api/docker-icon"}
+    def _browser_context_allowed(self, path: str) -> bool:
+        return _auth.browser_context_allowed(
+            self.headers, path,
+            same_origin_fn=self._same_origin,
+            cors_origin_fn=self._cors_origin,
+        )
 
     def _authorize_api(self, method: str, path: str) -> bool:
-        if path in self.PREVIEW_API_PATHS:
+        if path in self.PREVIEW_PATHS:
             site = str(self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
             origin = self.headers.get("Origin", "")
             if site == "cross-site" and not (
@@ -515,31 +303,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json(401, {"error": "需要管理员授权"})
             return False
         if kind != "bearer" and not self._browser_context_allowed(path):
-            # 免令牌模式下 GET 也会触发重量级扫描（如音乐元数据差异）：外部网页可用
-            # <img>/fetch 反复调用。浏览器跨站请求会带 Sec-Fetch-Site: cross-site
-            # （<img> 不带 Origin），跨源 fetch 会带 Origin，两者都拒绝。
             self.json(403, {"error": "不允许其他网页调用此接口"})
             return False
         if method in {"POST", "DELETE"} and kind != "bearer":
-            # 免令牌模式仍拒绝其他网页的写入。无 Origin 的本机脚本请求
-            # 只有在免令牌模式下放行；令牌模式的会话写入必须附带来源。
             origin = self.headers.get("Origin", "")
             if (origin or token_required) and not (
                     self._same_origin() or self._cors_origin(path)):
                 self.json(403, {"error": "不允许此来源执行写入"})
                 return False
-        return True
-
-    def _browser_context_allowed(self, path: str) -> bool:
-        """浏览器来源校验：同源、白名单跨源，或非浏览器客户端（无 Origin、无 Sec-Fetch-Site）。"""
-        origin = self.headers.get("Origin", "")
-        site = str(self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
-        if origin and not (self._same_origin() or self._cors_origin(path)):
-            return False
-        if site and site not in {"same-origin", "none"}:
-            # same-site 也算：同一 NAS 其他端口上的网页（如某个 Docker 应用）同样不可信，
-            # 只有附带白名单 Origin 的真正跨源 fetch（注入脚本）才放行。
-            return bool(origin and self._cors_origin(path))
         return True
 
     def do_OPTIONS(self) -> None:
@@ -555,15 +326,12 @@ class Handler(BaseHTTPRequestHandler):
             "Access-Control-Max-Age": "600",
         })
 
-    # ---- 基础输出 -----------------------------------------------------------
+    # ---- 基础输出与请求体分帧 -----------------------------------------------
     def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8",
               extra: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        # 默认不缓存（API 状态必须实时）；静态资源由 _static 通过 extra 覆盖为可校验缓存。
-        # 这里必须先合并再发送，否则 extra 会追加出第二个 Cache-Control 头，
-        # 客户端对重复头的取值不确定，静态与 API 的策略会互相打架。
         extra = dict(extra or {})
         self.send_header("Cache-Control", extra.pop("Cache-Control", "no-store"))
         path = urllib.parse.urlsplit(self.path).path
@@ -576,7 +344,6 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
-        # 304 按规范不携带响应体；写入会让客户端把它误解析成后续响应的一部分。
         if self.command != "HEAD" and body:
             self.wfile.write(body)
 
@@ -585,23 +352,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def text(self, code: int, s: str, ctype: str = "text/plain; charset=utf-8") -> None:
         self._send(code, s.encode("utf-8"), ctype)
-
-    MAX_BODY_BYTES = 1024 * 1024
-    #: 图标 / 歌手封面上传（JSON 内 base64，体积约为原图 4/3）单独放宽；
-    #: 补丁侧图标上限 MAX_ICON_BYTES=5MB，base64 后约 6.7MB。其余接口保持 1MB。
-    UPLOAD_BODY_BYTES = 8 * 1024 * 1024
-    UPLOAD_PATHS = {
-        "/api/patch-custom/docker-icon-manager/upload",
-        "/api/patch-custom/docker-icon-manager/assign",
-        "/api/patch-custom/docker-icon-manager/container-upload",
-        "/api/patch-custom/docker-icon-manager/container-assign",
-        "/api/patch-custom/docker-icon-manager/reapply",
-        "/api/patch-custom/docker-icon-manager/forget",
-        "/api/patch-custom/fnos-app-icons/forget",
-        "/api/patch-custom/fnos-app-icons/assign",
-        "/api/patch-custom/compose-icons/assign",
-        "/api/patch-custom/music-artist-enhancer/save-cover",
-    }
 
     def _body_limit(self, path: str | None = None) -> int:
         if path is None:
@@ -618,12 +368,6 @@ class Handler(BaseHTTPRequestHandler):
         return [str(value)] if value is not None else []
 
     def _prepare_body(self, path: str) -> bool:
-        """校验请求体分帧。返回 False 时已回错误响应并关闭连接。
-
-        protocol_version 是 HTTP/1.1（keep-alive）：只要有一个分支没读完请求体，
-        剩余字节就会被当成同一连接上的下一个请求执行（请求夹带）。因此这里统一
-        确定请求体长度，由 _route 在分发前一次读完。
-        """
         self._body: bytes | None = None
         self._body_length = 0
         if self._header_values("Transfer-Encoding"):
@@ -649,7 +393,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_body(self) -> bytes:
         if not hasattr(self, "_body_length"):
-            # 未经 _route 的直接调用（单元测试）：按请求头现算
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -666,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
                 if connection is not None:
                     _DEADLINES.disarm(connection)
             if len(data) < self._body_length:
-                self.close_connection = True       # 客户端提前断开或超时，连接不可复用
+                self.close_connection = True
             self._body = data
         return self._body
 
@@ -682,21 +425,15 @@ class Handler(BaseHTTPRequestHandler):
             raise _InvalidJSON("请求体必须是 JSON 对象")
         return data
 
-    #: 面板自身的高频轮询端点：成功时不写日志。
-    #: 之前每个 /api/health 都记一行，300 行日志里 95% 是心跳，
-    #: 真正有价值的补丁/升级事件被淹没 —— 用户反馈「日志看不出有效信息」。
-    QUIET_PATHS = ("/api/health", "/api/logs", "/api/env", "/api/version")
-
-    def log_message(self, fmt: str, *args) -> None:  # 收敛默认 stderr 噪音
+    def log_message(self, fmt: str, *args) -> None:
         text = fmt % args
         text = re.sub(r"(/hook/emby/)[^ ?\"/]+", r"\1<redacted>", text)
-        # 形如 `"GET /api/health HTTP/1.1" 200 -`
         if any(f'"{m} {p}' in text for p in self.QUIET_PATHS for m in ("GET", "POST")):
             if " 200 " in text or " 304 " in text:
-                return                      # 成功的心跳不记；失败仍要留下
+                return
         _log.info(f"{self.address_string()} {text}", tag="http")
 
-    # ---- 路由 ---------------------------------------------------------------
+    # ---- 请求分发 -----------------------------------------------------------
     def do_GET(self) -> None:
         self._route("GET")
 
@@ -710,14 +447,12 @@ class Handler(BaseHTTPRequestHandler):
         self._route("DELETE")
 
     def handle_one_request(self) -> None:
-        # 截止时间覆盖「等待并读取请求行与请求头」；进入 _route 后由请求体读取完成时解除。
         connection = getattr(self, "connection", None)
         if connection is not None:
             _DEADLINES.arm(connection, self.REQUEST_DEADLINE)
         try:
             super().handle_one_request()
         except OSError:
-            # 截止时间到被 shutdown、或客户端中途断开：直接结束这个连接
             self.close_connection = True
         finally:
             if connection is not None:
@@ -730,17 +465,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._prepare_body(path):
             return
         if self._body is None:
-            # 在截止时间内一次读完请求体（受 _body_limit 限制）：之后无论鉴权失败
-            # 还是其他分支提前返回，连接上都不会残留可被当作下一个请求的字节；
-            # 处理请求本身（启用补丁等可能很久）也就不再受读取截止时间约束。
             body = self._read_body()
             if len(body) < self._body_length:
-                self.close_connection = True       # 读不完整：不处理、不复用连接
+                self.close_connection = True
                 return
         else:
             connection = getattr(self, "connection", None)
             if connection is not None:
-                _DEADLINES.disarm(connection)       # 无请求体：读取阶段已结束
+                _DEADLINES.disarm(connection)
         self._dispatch(method, path, query)
 
     def _dispatch(self, method: str, path: str, query: dict) -> None:
@@ -776,10 +508,8 @@ class Handler(BaseHTTPRequestHandler):
             _log.error(traceback.format_exc()[-1000:])
             self.json(500, {"error": "服务内部错误，详见应用日志"})
 
-    # ---- REST API -----------------------------------------------------------
     def _api(self, method: str, path: str, query: dict) -> None:
         if path in self.PREVIEW_PATHS and method == "GET":
-            # 公开接口不能要求登录，只能限并发：超出直接 429，不排队占线程
             if not _PREVIEW_SLOTS.acquire(blocking=False):
                 return self.json(429, {"error": "预览请求过多，请稍后重试"})
             try:
@@ -789,481 +519,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._api_inner(method, path, query)
 
     def _api_inner(self, method: str, path: str, query: dict) -> None:
-        if path == "/api/auth/status" and method == "GET":
-            required = _admin_auth_required()
-            return self.json(200, {"required": required,
-                                   "authenticated": not required or bool(self._auth_kind()),
-                                   "token_file": str(ADMIN_TOKEN_FILE)})
-
-        if path == "/api/auth/session" and method == "POST":
-            auth = self.headers.get("Authorization", "")
-            token = _admin_token()
-            if not (auth.startswith("Bearer ") and
-                    _safe_equal(auth[7:].strip(), token)):
-                return self.json(401, {"error": "管理员令牌无效"})
-            cookie = (f"{SESSION_COOKIE}={_session_value(token)}; Path=/api/; "
-                      "HttpOnly; SameSite=Strict; Max-Age=86400")
-            if isinstance(self.connection, ssl.SSLSocket):
-                cookie += "; Secure"
-            return self._send(200, b'{"ok":true}', extra={"Set-Cookie": cookie})
-
-        if path == "/api/auth/logout" and method == "POST":
-            # 会话 Cookie 是无状态签名：只让浏览器删 Cookie 并不能让已泄露的副本失效，
-            # 必须在服务端撤销当前会话；撤销失败必须报错而不是假装成功。
-            revoke_err = ""
-            for part in self.headers.get("Cookie", "").split(";"):
-                name, sep, value = part.strip().partition("=")
-                if sep and name == SESSION_COOKIE and value:
-                    try:
-                        if _valid_session(_admin_token(), value):
-                            _revoke_session(value)
-                            _log.audit("auth.logout", detail="已撤销当前会话")
-                    except (RuntimeError, OSError) as exc:
-                        _log.warn(f"撤销会话失败：{exc}", tag="auth")
-                        revoke_err = str(exc)
-            clear_cookie = f"{SESSION_COOKIE}=; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=0"
-            if revoke_err:
-                return self._send(
-                    500,
-                    json.dumps({"ok": False, "error": f"注销失败（服务端撤销会话异常）：{revoke_err}"},
-                               ensure_ascii=False).encode("utf-8"),
-                    extra={"Set-Cookie": clear_cookie},
-                )
-            return self._send(200, b'{"ok":true}', extra={"Set-Cookie": clear_cookie})
-
-        # 仅代理固定 TMDB CDN 的图片路径，不接受任意 URL。
-        if path == "/api/tmdb-preview" and method == "GET":
-            from clients import image_format
-            from clients.tmdb import TmdbClient, TmdbError
-            if not is_poster_search_enabled():
-                return self.json(409, {"error": "海报搜索补丁未启用"})
-            try:
-                client = TmdbClient("", proxy_url=_store.CONFIG.get("tmdb_proxy_url") or "")
-                content = client.download(query.get("path", ""), size="w500")
-            except (TmdbError, ValueError):
-                return self.json(502, {"error": "TMDB 预览下载失败"})
-            return self._send(200, content, image_format.guess_preview_content_type(content),
-                              extra={"Cache-Control": "private, max-age=3600"})
-
-        if path == "/api/fn-preview" and method == "GET":
-            from clients import image_format
-            from clients.fn_cloud import FnCloudClient, FnCloudError
-            if not is_poster_search_enabled():
-                return self.json(409, {"error": "海报搜索补丁未启用"})
-            try:
-                size = query.get("size")
-                kwargs = {"size": size} if size else {}
-                content = FnCloudClient().download(query.get("path", ""), **kwargs)
-            except (FnCloudError, ValueError):
-                return self.json(502, {"error": "飞牛原生海报预览下载失败"})
-            return self._send(200, content, image_format.guess_preview_content_type(content),
-                              extra={"Cache-Control": "private, max-age=3600"})
-
-        if path == "/api/fanart-preview" and method == "GET":
-            from clients import image_format
-            from clients.fanart import FanartClient, FanartError
-            if not is_poster_search_enabled():
-                return self.json(409, {"error": "海报搜索补丁未启用"})
-            try:
-                proxy_url = _store.CONFIG.get("fanart_proxy_url") or _store.CONFIG.get("tmdb_proxy_url") or ""
-                client = FanartClient("", proxy_url=proxy_url)
-                content = client.download(query.get("path", ""), preview=True)
-            except (FanartError, ValueError):
-                return self.json(502, {"error": "Fanart 预览下载失败"})
-            return self._send(200, content, image_format.guess_preview_content_type(content),
-                              extra={"Cache-Control": "private, max-age=3600"})
-
-        # 图标缩略图（按 source 精确分派，不再逐个补丁轮询——
-        # 轮询会让 compose/app 名字落到图标库去联网下载，同名时还会返回错图）：
-        #   source=compose -> Compose 项目图标
-        #   source=app     -> 飞牛系统应用当前图标（会随替换变化，不缓存）
-        #   其余（hd/dash…）-> 图标库（由本机按需下载并长期缓存，浏览器不必直连 GitHub）
-        if path == "/api/docker-icon" and method == "GET":
-            source = str(query.get("source") or "hd")
-            name = str(query.get("name") or "")
-            pid = {"compose": "compose-icons", "app": "fnos-app-icons"}.get(
-                source, "docker-icon-manager")
-            p = _patch.get(pid)
-            content = None
-            if p is not None and hasattr(p, "icon_bytes"):
-                # 令牌模式下未登录的匿名预览仅允许读取本地已有缓存，禁止触发服务端出站下载
-                anon_cache_only = _admin_auth_required() and not self._auth_kind()
-                if anon_cache_only:
-                    try:
-                        content = p.icon_bytes(source, name, cache_only=True)
-                    except TypeError:
-                        content = p.icon_bytes(source, name)
-                else:
-                    content = p.icon_bytes(source, name)
-            if not content:
-                return self.json(404, {"error": "图标不存在或下载失败"})
-            cache = ("no-cache" if (source in {"app", "compose", "docker", "upload", "url", "reuse", "container", "image-fallback", "local"}
-                                    or source.startswith("auto-"))
-                     else "private, max-age=86400")
-            return self._send(200, content, "image/png", extra={"Cache-Control": cache})
-
-        # GET /api/health
-        if path == "/api/health" and method == "GET":
-            need_restart, disk_version = env.version_drift()
-            if need_restart:
-                _RESTART_STATE.update(required=True, disk_version=disk_version)
-            return self.json(200, {
-                "ok": True,
-                "uptime": int(time.time() - START_TS),
-                "version": env.APP_VERSION,
-                # 面板据此提示「已安装新版本，点此重启生效」
-                "code_version": disk_version or env.APP_VERSION,
-                "restart_required": bool(_RESTART_STATE["required"]),
-                # 进程被中断后遗留的未完成备份事务（详见 /api/backups 的 phase）
-                "interrupted_backups": _INTERRUPTED["count"],
-            })
-
-        # POST /api/restart：让服务进程退出，交由飞牛（或用户手动）重新拉起以加载新代码。
-        # 只在确实检测到版本漂移时执行，避免误操作把正在使用的服务踢掉。
-        if path == "/api/restart" and method == "POST":
-            need_restart, disk_version = env.version_drift()
-            if not need_restart:
-                return self.json(409, {
-                    "ok": False,
-                    "error": f"无需重启：当前运行的已是磁盘上的版本 {env.APP_VERSION}",
-                })
-            _log.warn(f"收到重启请求，将以新版本 {disk_version} 重新启动", tag="version")
-
-            def _exit_soon() -> None:
-                time.sleep(0.6)      # 先把 HTTP 响应发出去再退出
-                _log.info("服务发送 SIGTERM 以优雅退出并应用新版本", tag="version")
-                _graceful_shutdown_or_exit(fallback_timeout=5.0)
-
-            threading.Thread(target=_exit_soon, daemon=True, name="fntools-restart").start()
-            return self.json(200, {
-                "ok": True,
-                "message": f"服务正在重启以加载 {disk_version}，约 5 秒后会自动恢复",
-                "target_version": disk_version,
-            })
-
-        # GET /api/env
-        if path == "/api/env" and method == "GET":
-            return self.json(200, env.describe())
-
-        # GET /api/version：版本检测的完整依据（读了哪些路径、读到什么）
-        # 用于排查「升级后版本不更新」：读不到安装清单就不会触发自愈，
-        # 而表面现象与「重启失败」一模一样，必须能看到卡在哪一步。
-        if path == "/api/version" and method == "GET":
-            detail = env.version_check_detail()
-            probe = "；".join(f"{p} → {why}" for p, why in detail["candidates"])
-            return self.json(200, {
-                **detail,
-                "probe": probe,
-            })
-
-        # GET /api/patches
-        if path == "/api/patches" and method == "GET":
-            return self.json(200, {"patches": [patch_view(p) for p in _patch.all_patches()]})
-
-        # POST /api/patches/enable-recommended
-        if path == "/api/patches/enable-recommended" and method == "POST":
-            results = []
-            for p in _patch.all_patches():
-                if getattr(p.meta, "default_enabled", False):
-                    try:
-                        st = _patch.status_of(p)
-                        if st.available and not st.enabled:
-                            res = _patch.enable(p)
-                            results.append({"id": p.meta.id, "name": p.meta.name, "ok": res.ok, "message": res.message})
-                        elif st.enabled:
-                            results.append({"id": p.meta.id, "name": p.meta.name, "ok": True, "message": "已处于启用状态"})
-                    except Exception as exc:
-                        results.append({"id": p.meta.id, "name": p.meta.name, "ok": False, "message": str(exc)})
-            return self.json(200, {"ok": True, "results": results})
-
-        if path.startswith("/api/patches/"):
-            segs = path.split("/")           # ['', 'api', 'patches', '<id>', ...]
-            pid = segs[3] if len(segs) > 3 else ""
-            action = segs[4] if len(segs) > 4 else ""
-            p = _patch.get(pid)
-            if p is None:
-                return self.json(404, {"error": f"补丁不存在：{pid}"})
-
-            if not action and method == "GET":
-                return self.json(200, patch_view(p))
-
-            if action == "enable" and method == "POST":
-                body = self.read_json()
-                return self.json(200, _patch.enable(p, dry_run=_as_bool(body.get("dry_run"))).to_dict())
-            if action == "disable" and method == "POST":
-                body = self.read_json()
-                return self.json(200, _patch.disable(p, dry_run=_as_bool(body.get("dry_run"))).to_dict())
-            if action == "config" and method == "GET":
-                cfg = _store.CONFIG.all()
-                keys = set((p.meta.config_schema or {}).keys())
-                return self.json(200, {k: _mask(v) if k in SECRET_KEYS and isinstance(v, str) else v
-                                       for k, v in cfg.items() if k in keys})
-            if action == "logs" and method == "GET":
-                n = _int_arg(query.get("lines"), 100)
-                return self.json(200, {"lines": _log.tail(env.APP_LOG, n)})
-            return self.json(404, {"error": f"未知操作：{action}"})
-
-        # 补丁自定义接口：POST/GET /api/patch-custom/<id>/<...>
-        if path.startswith("/api/patch-custom/"):
-            segs = path.split("/")
-            pid = segs[3] if len(segs) > 3 else ""
-            sub = "/" + "/".join(segs[4:]) if len(segs) > 4 else "/"
-            p = _patch.get(pid)
-            if p is None:
-                return self.json(404, {"error": f"补丁不存在：{pid}"})
-            body = self.read_json()
-            if method == "GET" and query:
-                body = {**query, **body}
-            res = p.handle_request(method, sub, body)
-            if res is None:
-                return self.json(404, {"error": f"补丁 {pid} 未实现 {sub}"})
-            code, data = res
-            if isinstance(data, str):
-                ctype = "application/javascript; charset=utf-8" if sub.endswith(".js") else "text/plain; charset=utf-8"
-                return self.text(code, data, ctype=ctype)
-            return self.json(code, {"ok": code < 400, "data": data} if code >= 400 else data)
-
-        # GET/POST /api/config
-        if path == "/api/config":
-            if method == "GET":
-                return self.json(200, public_config())
-            if method == "POST":
-                body = self.read_json()
-                updates: dict[str, Any] = {}
-                ignored: list[str] = []
-                invalid: dict[str, str] = {}
-                clear_keys = body.get("clear_keys")
-                for k, v in body.items():
-                    if k == "clear_keys":
-                        continue
-                    if k not in CONFIG_WHITELIST:
-                        ignored.append(str(k)[:64])
-                        continue
-                    # 掩码值不覆盖真实密钥；显式空字符串 "" 允许清空密钥
-                    if k in SECRET_KEYS and isinstance(v, str) and "*" in v:
-                        continue
-                    try:
-                        updates[k] = _store.coerce_config_value(k, v)
-                    except _store.ConfigValueError as exc:
-                        invalid[k] = str(exc)
-                if isinstance(clear_keys, list):
-                    for ck in clear_keys:
-                        if (isinstance(ck, str) and ck in SECRET_KEYS
-                                and ck in CONFIG_WHITELIST and ck not in updates):
-                            updates[ck] = ""
-                if invalid:
-                    return self.json(400, {"ok": False, "invalid": invalid,
-                                           "error": "；".join(invalid.values())})
-                with _store.STATE_LOCK:
-                    cleared = self._clear_credentials_for_new_address(updates)
-                    if updates:
-                        _store.CONFIG.update(updates)
-                if updates:
-                    _log.audit("config.update", detail=",".join(updates.keys()))
-                if cleared:
-                    _log.audit("config.credential_cleared", result="warn",
-                               detail="地址已变更：" + ",".join(cleared))
-                return self.json(200, {"ok": True, "config": public_config(),
-                                       "ignored": ignored, "cleared": cleared})
-            return self.json(405, {"error": "method not allowed"})
-
-        # 备份
-        if path == "/api/backups" and method == "GET":
-            recs = []
-            # 与 DELETE 的 in_use_by 同一规则：未回滚且仍被补丁或逐项图标指派引用的记录不可删除，
-            # 列表里直接标出，前端据此禁用删除按钮而不是点了再报错。
-            owners = _backup.active_backup_owners()
-            for r in _backup.list_records():
-                recs.append({
-                    "backup_id": r.backup_id, "patch_id": r.patch_id,
-                    "created_at": r.created_at, "reason": r.reason,
-                    "items": len(r.items), "applied": r.applied, "reverted": r.reverted,
-                    "phase": r.phase,
-                    "applied_at": r.applied_at, "reverted_at": r.reverted_at,
-                    "in_use_by": None if r.reverted else owners.get(r.backup_id),
-                })
-            return self.json(200, {"backups": recs})
-
-        backup_preview = re.fullmatch(r"/api/backups/([^/]+)/preview", path)
-        if backup_preview:
-            if method != "GET":
-                return self.json(405, {"error": "method not allowed"})
-            result = _backup.preview_rollback(urllib.parse.unquote(backup_preview[1]))
-            if result is None:
-                return self.json(404, {"error": "备份记录不存在"})
-            return self.json(200, result)
-
-        backup_rollback = re.fullmatch(r"/api/backups/([^/]+)/rollback", path)
-        if backup_rollback and method == "POST":
-            bid = urllib.parse.unquote(backup_rollback[1])
-            body = self.read_json()
-            res = _patch.rollback_backup(bid, force=_as_bool(body.get("force")))
-            if res is None:
-                return self.json(404, {"error": "备份记录不存在"})
-            return self.json(200, {"ok": not (res["errors"] or res["skipped"]), **res})
-
-        backup_delete = (
-            re.fullmatch(r"/api/backups/([^/]+)", path) if method == "DELETE"
-            else (re.fullmatch(r"/api/backups/([^/]+)/delete", path) if method == "POST" else None)
-        )
-        if backup_delete:
-            bid = urllib.parse.unquote(backup_delete[1])
-            with _backup.OPERATIONS:
-                owner = _backup.in_use_by(bid)
-                if owner:
-                    return self.json(409, {"ok": False, "error":
-                        f"该备份是补丁 {owner} 当前生效的恢复点，停用补丁或回滚后才能删除"})
-                ok = _backup.delete_record(bid)
-            if not ok:
-                return self.json(404, {"error": "备份记录不存在或删除失败"})
-            return self.json(200, {"ok": True, "message": "备份记录已删除"})
-
-        if path == "/api/backups/prune-reverted" and method == "POST":
-            count = _backup.delete_reverted_records()
-            return self.json(200, {"ok": True, "count": count, "message": f"已清理 {count} 条已回滚备份记录"})
-
-        if path == "/api/rollback-all" and method == "POST":
-            body = self.read_json()
-            return self.json(200, _patch.rollback_everything(force=_as_bool(body.get("force"))))
-
-        # 日志
-        if path == "/api/logs":
-            which = query.get("type") or "app"
-            n = _int_arg(query.get("lines"), 200)
-            target = env.AUDIT_LOG if which == "audit" else env.APP_LOG
-            return self.json(200, {"type": which, "lines": _log.tail(target, n)})
-
-        # Emby 连通性测试
-        if path == "/api/test/emby" and method == "POST":
-            from clients.emby import EmbyClient
-            body = self.read_json()
-            cfg = _store.CONFIG.all()
-            base = str(body.get("emby_url") or cfg.get("emby_url", "")).rstrip("/")
-            configured_base = str(cfg.get("emby_url") or "").rstrip("/")
-            supplied = str(body.get("emby_token") or "")
-            use_saved = not supplied or "*" in supplied
-            if use_saved and base != configured_base:
-                return self.json(400, {"ok": False,
-                                       "message": "测试其他 Emby 地址时必须提供新的 API Key"})
-            token = str(cfg.get("emby_token") or "") if use_saved else supplied
-            ok, msg = EmbyClient(base, token).test()
-            return self.json(200, {"ok": ok, "message": msg})
-
-        # 飞牛影视：用飞牛账号密码自动换取凭据
-        if path == "/api/media/login" and method == "POST":
-            from clients.media import MediaClient
-            body = self.read_json()
-            username = str(body.get("username") or "").strip()
-            password = str(body.get("password") or "")
-            if not username or not password:
-                return self.json(400, {"ok": False, "message": "请填写飞牛账号与密码"})
-            cfg = _store.CONFIG.all()
-            configured = str(cfg.get("media_base") or "http://127.0.0.1:5666")
-            base = str(body.get("media_base") or configured)
-            # 无论是否等于已保存的地址都要求回环/内网：已保存地址本身可能已被改成外部主机。
-            try:
-                base = _store.coerce_config_value("media_base", base) or configured
-            except _store.ConfigValueError:
-                base = ""
-            if not base or not _is_private_base(base):
-                return self.json(400, {"ok": False,
-                                       "message": "影视地址必须是本机或内网 IP，已拒绝发送账号密码"})
-            client = MediaClient(base, "")
-            resp = client.login(username, password)
-            if not resp.ok or not client.token:
-                msg = resp.error or "登录失败"
-                if "Password Incorrect" in msg:
-                    msg = "密码错误，请检查飞牛账号密码"
-                elif "not found" in msg.lower():
-                    msg = "账号不存在"
-                _log.audit("media.login", result="fail", detail=f"user={username} {msg}")
-                return self.json(200, {"ok": False, "message": msg})
-
-            # 验证取到的凭据确实可用
-            verify = MediaClient(base, client.token)
-            tok_ok, tok_msg = verify.check_token()
-            if not tok_ok:
-                _log.audit("media.login", result="fail",
-                           detail=f"user={username} token 校验失败：{tok_msg}")
-                return self.json(200, {"ok": False,
-                                       "message": f"已获取凭据但校验失败：{tok_msg}"})
-
-            # 只保存 token，不保存密码
-            _store.CONFIG.update({"media_base": base, "media_token": client.token})
-            _log.audit("media.login", result="ok",
-                       detail=f"user={username} token 长度={len(client.token)}")
-            return self.json(200, {"ok": True, "message": "已自动获取并保存影视凭据",
-                                   "token_preview": _mask(client.token)})
-
-        # 清除影视凭据
-        if path == "/api/media/logout" and method == "POST":
-            _store.CONFIG.set("media_token", "")
-            _log.audit("media.logout", detail="清除影视凭据")
-            return self.json(200, {"ok": True, "message": "已清除影视凭据"})
-
-        # 飞牛影视连通性测试
-        if path == "/api/test/media" and method == "POST":
-            from clients.media import MediaClient, discover_local_token
-            from clients.fn_cloud import FnCloudClient
-            body = self.read_json()
-            cfg = _store.CONFIG.all()
-            configured_base = str(cfg.get("media_base") or "http://127.0.0.1:5666").rstrip("/")
-            base = str(body.get("media_base") or configured_base).rstrip("/")
-            supplied = str(body.get("media_token") or "")
-            use_saved = not supplied or "*" in supplied
-            if use_saved and base != configured_base:
-                # 已保存的凭据只发往已保存的地址，避免被转发到任意主机。
-                return self.json(400, {"ok": False,
-                                       "message": "测试其他影视地址时必须提供新的凭据"})
-            token = str(cfg.get("media_token") or "") if use_saved else supplied
-            if not token:
-                detected = discover_local_token(base)
-                if detected:
-                    token = detected
-                    if base.rstrip("/").lower() == configured_base.rstrip("/").lower():
-                        _store.commit_discovered_media_token(base, token, expected_old_token="")
-            client = MediaClient(base, token)
-            ver = client.version()
-            if not ver.ok:
-                return self.json(200, {"ok": False, "message": ver.error or "无法连接"})
-            v = (ver.data or {}).get("data", {}).get("version", "")
-            compat = FnCloudClient().check_compatibility()
-            compat_desc = f"影视自检：{compat['message']}"
-            if not token:
-                return self.json(200, {"ok": True, "message": f"服务可达（版本 {v}），但未自动读取到 Token；{compat_desc}"})
-            tok_ok, tok_msg = client.check_token()
-            return self.json(200, {"ok": tok_ok,
-                                   "message": f"版本 {v}；" + ("Token 有效（已自动获取）" if tok_ok
-                                                               else f"Token 无效：{tok_msg}") + f"；{compat_desc}"})
-
-        return self.json(404, {"error": f"未知接口：{path}"})
+        _routes.dispatch_api(self, method, path, query, sys.modules[__name__])
 
     @staticmethod
     def _clear_credentials_for_new_address(updates: dict, *, current_cfg: dict | None = None) -> list[str]:
         return _store.clear_credentials_for_new_address(updates, current_cfg=current_cfg)
 
-    # ---- Webhook ------------------------------------------------------------
     def _hook(self, method: str, path: str) -> None:
-        if method != "POST":
-            return self.json(405, {"error": "只接受 POST"})
-        segs = path.split("/")
-        # /hook/emby/<token>
-        if len(segs) >= 4 and segs[2] == "emby":
-            token = segs[3]
-            expected = _store.CONFIG.get("webhook_token")
-            if not expected or not _safe_equal(token, expected):
-                _log.warn("webhook token 不匹配，已拒绝", tag="hook")
-                return self.json(403, {"error": "token 无效"})
-            payload = self.read_json()
-            p = _patch.get("emby-poster-sync")
-            if p is None:
-                return self.json(404, {"error": "海报同步补丁未加载"})
-            if (not _store.patch_state(p.meta.id).get("enabled") or
-                    _store.CONFIG.get("sync_enabled") is False):
-                return self.json(200, {"ok": False, "message": "海报同步补丁未启用，事件已忽略"})
-            result = p.handle_webhook(payload)
-            return self.json(200, result)
-        return self.json(404, {"error": "未知 webhook 路径"})
+        _routes.handle_webhook(self, method, path, sys.modules[__name__])
 
     # ---- 静态资源 -----------------------------------------------------------
     def _static(self, rel: str) -> None:
@@ -1281,28 +544,26 @@ class Handler(BaseHTTPRequestHandler):
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype += "; charset=utf-8"
-        # 静态资源一律「必须回源校验」：应用升级后浏览器若继续沿用旧页面，
-        # 桌面 iframe 会长时间停留在旧版本，用户看到的现象近似「启动白屏」。
-        # 同时用 ETag 支持条件请求 —— 内容没变时只回 304 空响应，
-        # 既保证每次都能发现新版本，又不会重复传输整个文件。
         file_stat = target.stat()
-        etag = f'"{int(file_stat.st_mtime)}-{file_stat.st_size}"'
+        asset_v = _ui_asset_version() if target.name == "index.html" else ""
+        etag = (f'"{int(file_stat.st_mtime)}-{file_stat.st_size}-{asset_v}"'
+                if asset_v else f'"{int(file_stat.st_mtime)}-{file_stat.st_size}"')
         if self.headers.get("If-None-Match") == etag:
             return self._send(304, b"", ctype, extra={
                 "Cache-Control": "no-cache, must-revalidate",
                 "ETag": etag,
             })
-        self._send(200, target.read_bytes(), ctype, extra={
+        payload = target.read_bytes()
+        if asset_v and b"__ASSET_V__" in payload:
+            payload = payload.replace(b"__ASSET_V__", asset_v.encode("ascii"))
+        self._send(200, payload, ctype, extra={
             "Cache-Control": "no-cache, must-revalidate",
             "ETag": etag,
         })
 
 
 class FnToolsHTTPServer(ThreadingHTTPServer):
-    """限制并发连接数的线程服务器：超出上限的新连接直接关闭，不再新开线程。
-
-    ThreadingHTTPServer 每个连接一个线程且没有上限，慢速连接可以耗尽线程/内存。
-    """
+    """限制并发连接数的线程服务器：超出上限的新连接直接关闭，不再新开线程。"""
 
     daemon_threads = True
     max_connections = 64
@@ -1331,8 +592,6 @@ class FnToolsHTTPServer(ThreadingHTTPServer):
 
 
 def make_server(port: int | None = None, host: str = "0.0.0.0") -> ThreadingHTTPServer:
-    # 注意：端口 0 表示「交给系统分配随机端口」，不能因为 0 是假值就回退到默认端口，
-    # 否则测试会去抢占正在运行的实例端口（曾经踩过）。
     if port is None:
         port = env.PORT
     httpd = FnToolsHTTPServer((host, port), Handler)
@@ -1340,17 +599,11 @@ def make_server(port: int | None = None, host: str = "0.0.0.0") -> ThreadingHTTP
     return httpd
 
 
-#: 启动时发现的未完成备份事务数（/api/health 输出，面板据此提示）
 _INTERRUPTED: dict[str, Any] = {"count": 0, "ids": []}
 
 
 def report_interrupted_transactions() -> list:
-    """启动时检查上次进程中断（崩溃、断电、被 KILL）遗留的未完成备份事务。
-
-    不自动续做：未提交的事务缺少写入后校验，自动还原可能覆盖之后的合法改动。
-    这里只告警并对外可见（日志 / 审计 / /api/health / fntools doctor），
-    由用户在面板「备份」页对相应记录执行回滚（必要时 force）。
-    """
+    """启动时检查上次进程中断遗留的未完成备份事务。"""
     try:
         records = _backup.interrupted_records()
     except Exception as exc:
@@ -1383,28 +636,10 @@ def _graceful_shutdown_or_exit(fallback_timeout: float = 5.0) -> None:
 
 
 def version_watch_loop(interval: int = 10) -> None:
-    """监视「装好了新版本、但服务还在跑旧代码」，并主动自愈。
-
-    场景：飞牛装完新包不一定重启服务，于是进程继续加载旧代码 ——
-    表现为「装完新版本，面板还是旧版本号，必须手动停用再启用」。
-
-    轮询间隔取 10 秒：指纹只读 7 个源码文件（约 200KB），开销可以忽略，
-    而间隔越长，「装完到生效」之间那段用户能看见的空窗就越长
-    （面板会显示「需要重启服务」的提示）。
-
-    判据用**代码内容指纹**而不是版本号：
-    版本号依赖「找到安装清单」，而清单位置不固定（实测 @appcenter/fntools 下没有
-    manifest），读不到就永不触发，现象却和「重启失败」一样，极难排查。
-    指纹直接取自服务自己加载的那些文件，磁盘一变即知。
-
-    自愈动作优先调 `cmd/main restart`（先停后起，会加载新代码）；
-    找不到脚本时才退化为进程退出，交给平台重新拉起。
-    防循环：同一 PID 只尝试一次，且跳过刚启动 20 秒内的进程。
-    """
+    """监视「装好了新版本、但服务还在跑旧代码」，并主动自愈。"""
     global _AUTO_RESTART_PID, _RESTART_ATTEMPT_TS
 
     def _exit_soon() -> None:
-        """退出当前进程：优先 SIGTERM 优雅收尾，超时再强退交给平台重新拉起。"""
         time.sleep(0.5)
         _graceful_shutdown_or_exit(fallback_timeout=5.0)
 
@@ -1413,15 +648,13 @@ def version_watch_loop(interval: int = 10) -> None:
         time.sleep(interval)
         try:
             current = env.code_fingerprint()
-
-            # 代码未变：清理状态
             if not baseline or current == baseline:
                 if _RESTART_STATE["required"]:
                     _RESTART_STATE.update(required=False, disk_version="")
                 _AUTO_RESTART_PID = 0
                 continue
 
-            need_restart, disk_version = env.version_drift()
+            _need_restart, disk_version = env.version_drift()
             disk_version = disk_version or env.code_version() or "(未知版本)"
             if not _RESTART_STATE["required"]:
                 _RESTART_STATE.update(required=True, disk_version=disk_version)
@@ -1430,13 +663,9 @@ def version_watch_loop(interval: int = 10) -> None:
                     f"但本进程仍运行 {env.APP_VERSION}；需要重启以加载新代码",
                     tag="version")
 
-            # 跳过刚启动的进程（避免与平台启动流程抢时序），
-            # 且同一 PID 只走一轮自愈（服务起不来时不至于无限重启）。
             if time.time() - START_TS < 20:
                 continue
             if _AUTO_RESTART_PID == os.getpid():
-                # 已尝试过一轮：若刚发出 restart，给它时间（生效的话本进程会被停掉）；
-                # 迟迟没停掉我们 → 降级为直接退出，交给平台重新拉起。
                 if _RESTART_ATTEMPT_TS and time.time() - _RESTART_ATTEMPT_TS < 45:
                     continue
                 _log.warn("restart 未使服务停止，改为本进程退出以待平台重新拉起", tag="version")
@@ -1454,9 +683,6 @@ def version_watch_loop(interval: int = 10) -> None:
                         ["/bin/bash", str(script), "restart"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         start_new_session=True,
-                        # TRIM_APPDEST 必须是**代码根**（…/fntools，其下含 server/），
-                        # 而不是脚本所在目录：注册目录 /var/apps/<app> 下没有 server/，
-                        # 传错会让 restart 只完成 stop、start 因「程序目录不存在」失败。
                         env={**os.environ,
                              "TRIM_APPDEST": str(env.CODE_ROOT),
                              "TRIM_PKGVAR": str(env.PKG_VAR or env.DATA_ROOT)},
@@ -1474,12 +700,7 @@ def version_watch_loop(interval: int = 10) -> None:
 
 
 def health_loop(interval: int = 300) -> None:
-    """定期校验已启用补丁是否仍然生效。
-
-    必要性：注入型补丁改的是系统/应用的文件，飞牛或影视升级后可能被覆盖，
-    此时状态表里仍写着"已启用"，用户会误以为补丁还在工作。
-    这里发现不一致就标记 degraded 并注销事件。
-    """
+    """定期校验已启用补丁是否仍然生效。"""
     while True:
         time.sleep(interval)
         for p in _patch.all_patches():
@@ -1494,8 +715,7 @@ def health_loop(interval: int = 300) -> None:
                     continue
                 if st.enabled and st.healthy is not False:
                     if state.get("degraded"):
-                        _store.set_patch_state(p.meta.id, degraded=False,
-                                               degraded_reason="")
+                        _store.set_patch_state(p.meta.id, degraded=False, degraded_reason="")
                     continue
                 if not state.get("degraded"):
                     reason = st.message or "补丁似乎已失效（可能被系统或应用升级覆盖）"
@@ -1503,9 +723,8 @@ def health_loop(interval: int = 300) -> None:
                                            degraded_reason=reason,
                                            degraded_at=time.strftime("%Y-%m-%d %H:%M:%S"))
                     _log.warn(f"补丁 {p.meta.id} 已失效：{reason}", tag="health")
-                    _log.audit("patch.degraded", patch=p.meta.id, result="warn",
-                               detail=reason)
-            except Exception as exc:  # 单个补丁异常不影响其他补丁
+                    _log.audit("patch.degraded", patch=p.meta.id, result="warn", detail=reason)
+            except Exception as exc:
                 _log.error(f"健康检查 {p.meta.id} 失败：{exc}")
 
 
@@ -1514,8 +733,6 @@ def serve(port: int | None = None) -> None:
     test_mode = os.environ.get("FNTOOLS_TEST_MODE") == "1"
     if not test_mode:
         report_interrupted_transactions()
-    # 尝试自动从本地静默提取影视凭据（免前端配置）
-    if not test_mode:
         try:
             from clients.media import MediaClient, discover_local_token
             m_base = _store.CONFIG.get("media_base", "http://127.0.0.1:5666")
@@ -1524,18 +741,15 @@ def serve(port: int | None = None) -> None:
             tok_valid = client.check_token()[0] if cur_tok else False
             if not tok_valid:
                 detected = discover_local_token(m_base)
-                if detected:
-                    if _store.commit_discovered_media_token(
-                        m_base, detected, expected_old_token=cur_tok or ""
-                    ):
-                        _log.info("已自动探测并载入本地飞牛影视凭据")
+                if detected and _store.commit_discovered_media_token(
+                    m_base, detected, expected_old_token=cur_tok or ""
+                ):
+                    _log.info("已自动探测并载入本地飞牛影视凭据")
         except Exception as exc:
             _log.warn(f"自动探测飞牛影视凭据异常：{exc}")
 
     loaded = _patch.load_patches()
     _log.info(f"已加载补丁：{', '.join(loaded) or '无'}")
-    # 首次启动自动应用推荐默认补丁（如影视前端 UI 增强）。
-    # 状态/配置文件读失败或数据目录漂移时，绝不当成「首次启动」自动启用默认补丁。
     initialized = True if test_mode else _store.STATE.get("initialized")
     if not test_mode and (_store.STATE.read_error or _store.CONFIG.read_error or _data_root_drifted()):
         _log.error(
@@ -1554,7 +768,6 @@ def serve(port: int | None = None) -> None:
                 except Exception as exc:
                     _log.warn(f"首次启动应用补丁 {p.meta.id} 异常：{exc}")
         _store.STATE.set("initialized", True)
-    # 恢复已启用补丁的常驻任务，并对物理已生效的注入补丁自动对齐状态及平滑升级
     if not test_mode:
         for p in _patch.all_patches():
             try:
@@ -1563,7 +776,6 @@ def serve(port: int | None = None) -> None:
                 if st.enabled and not sp.get("enabled"):
                     _log.info(f"补丁 {p.meta.id} 物理已生效，自动同步状态为已启用")
                     _store.set_patch_state(p.meta.id, enabled=True, message=st.message)
-                # 若补丁已开启（无论是在配置中开启还是物理已注入），但检测到处于 legacy 状态，自动平滑升级为最新注入
                 if (st.enabled or sp.get("enabled")) and st.available and getattr(st, "details", {}).get("version") == "legacy":
                     _log.info(f"检测到补丁 {p.meta.id} 为历史版本注入，自动执行平滑升级重写...")
                     up_res = _patch.enable(p)
@@ -1571,15 +783,12 @@ def serve(port: int | None = None) -> None:
                 p.on_start(_patch.build_ctx(p, with_backup=False))
             except Exception as exc:
                 _log.error(f"补丁 {p.meta.id} 启动同步失败：{exc}")
-        # 补丁健康校验（发现被升级覆盖等情况）
         threading.Thread(target=health_loop, daemon=True, name="fntools-health").start()
-        # 版本漂移监视：装好新版本但本进程仍是旧代码时自愈（详见函数注释）
         threading.Thread(target=version_watch_loop, daemon=True, name="fntools-version").start()
     host = "127.0.0.1" if test_mode else "0.0.0.0"
     httpd = make_server(port, host=host)
     _log.info(f"FnTools 服务已启动：http://{host}:{httpd.server_address[1]}")
 
-    # cmd/main stop 发送 SIGTERM；默认处理会直接终止进程，on_stop 与 finally 都不执行。
     previous_handler = None
     if threading.current_thread() is threading.main_thread():
         def _on_sigterm(signum, frame):  # noqa: ARG001
