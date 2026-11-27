@@ -1,17 +1,11 @@
 #!/bin/bash
 # 应用设置变更后回调：重启服务让新配置生效
 
+# shellcheck source=_common.sh
+. "$(dirname "$0")/_common.sh"
+
 DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
-LOG="${DATA_DIR}/logs/lifecycle.log"
-SAFE_LOG=1
-if [ "${DATA_DIR}" = "/tmp/fntools-dev" ] && [ "$(id -u)" = "0" ]; then
-    if [ -L "${DATA_DIR}" ] || { [ -e "${DATA_DIR}" ] && { [ ! -d "${DATA_DIR}" ] || [ "$(stat -c '%u' "${DATA_DIR}" 2>/dev/null || stat -f '%u' "${DATA_DIR}" 2>/dev/null)" != "0" ]; }; }; then
-        SAFE_LOG=0
-    fi
-fi
-if [ "${SAFE_LOG}" = "1" ] && [ -d "${DATA_DIR}/logs" ] && [ ! -L "${DATA_DIR}/logs" ] && [ ! -L "${LOG}" ]; then
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - 配置已变更，重启服务（TRIM_APP_STATUS=${TRIM_APP_STATUS:-未设置}）" >> "${LOG}" 2>/dev/null
-fi
+fntools_append_lifecycle_log "${DATA_DIR}" "配置已变更，重启服务（TRIM_APP_STATUS=${TRIM_APP_STATUS:-未设置}）"
 
 "$(dirname "$0")/main" stop >/dev/null 2>&1
 "$(dirname "$0")/main" start >/dev/null 2>&1

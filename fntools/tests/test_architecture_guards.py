@@ -191,7 +191,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
                                 "（patches 层不得反向导入 server* 入口层）"
                             )
 
-                # 禁止 core/* 使用 sys.modules.get("patches...") / sys.modules.get("clients...") 反射绕过分层
+                # 禁止 core/* 使用 sys.modules.get(...) / sys.modules[...] / importlib.import_module(...) 反射绕过分层
                 if layer == "core" and isinstance(node, ast.Call):
                     func = node.func
                     if isinstance(func, ast.Attribute) and func.attr == "get":
@@ -205,6 +205,25 @@ class ArchitectureGuardsTest(unittest.TestCase):
                                     violations.append(
                                         f"{rel}:{node.lineno} 禁止通过 sys.modules.get({probed!r}) 反射窥探上层模块"
                                     )
+                    if isinstance(func, ast.Attribute) and func.attr == "import_module" \
+                            and rel != "core/patch.py":
+                        if node.args and isinstance(node.args[0], ast.Constant) \
+                                and isinstance(node.args[0].value, str) \
+                                and node.args[0].value.startswith(("patches", "clients", "server")):
+                            violations.append(
+                                f"{rel}:{node.lineno} 禁止通过 import_module({node.args[0].value!r}) 动态导入上层模块"
+                            )
+                if layer == "core" and isinstance(node, ast.Subscript):
+                    val = node.value
+                    if isinstance(val, ast.Attribute) and val.attr == "modules" \
+                            and isinstance(val.value, ast.Name) and val.value.id == "sys":
+                        sl = node.slice
+                        if isinstance(sl, ast.Constant) and isinstance(sl.value, str) \
+                                and sl.value.startswith(("patches", "clients", "server")):
+                            if not (rel == "core/patch.py" and sl.value == "patches"):
+                                violations.append(
+                                    f"{rel}:{node.lineno} 禁止通过 sys.modules[{sl.value!r}] 反射窥探上层模块"
+                                )
 
         self.assertEqual(violations, [], "\n".join(violations))
 
@@ -262,11 +281,13 @@ class ArchitectureGuardsTest(unittest.TestCase):
                         violations.append(
                             f"{rel}:{node.lineno} 禁止重复定义 {node.name}（请复用 core.fs 权威实现）"
                         )
-                if isinstance(node, ast.Assign):
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    val = node.value
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Name) and val is not None:
                             if tgt.id in ("SECRET_KEYS", "CONFIG_WHITELIST") and rel != "core/store.py":
-                                if isinstance(node.value, (ast.Set, ast.Tuple, ast.List, ast.Dict)):
+                                if isinstance(val, (ast.Set, ast.Tuple, ast.List, ast.Dict)):
                                     violations.append(
                                         f"{rel}:{node.lineno} 禁止重复硬编码 {tgt.id}（请从 core.store 导入单一权威定义）"
                                     )
@@ -274,6 +295,22 @@ class ArchitectureGuardsTest(unittest.TestCase):
                                 violations.append(
                                     f"{rel}:{node.lineno} 禁止在 server.py 重复定义 PREVIEW_API_PATHS（请复用 server_routes.PREVIEW_PATHS）"
                                 )
+                if isinstance(node, ast.ImportFrom):
+                    mod_name = node.module or ""
+                    imported_names = {a.name for a in node.names}
+                    if rel in ("server.py", "server_auth.py", "server_routes.py") \
+                            and mod_name in ("core.store", "store"):
+                        bad = sorted(imported_names & forbidden_store_privates)
+                        if bad:
+                            violations.append(
+                                f"{rel}:{node.lineno} 禁止从 core.store 导入私有符号 {bad}（请使用公开 API）"
+                            )
+                    if rel.startswith("patches/") and mod_name in ("clients.secure_download", "secure_download"):
+                        bad = sorted(imported_names & forbidden_dl_privates)
+                        if bad:
+                            violations.append(
+                                f"{rel}:{node.lineno} 禁止从 clients.secure_download 导入私有符号 {bad}"
+                            )
                 if isinstance(node, ast.Attribute):
                     if node.attr == "__new__" and rel != "core/backup.py":
                         if isinstance(node.value, ast.Name) and node.value.id == "BackupManager" \
@@ -306,16 +343,19 @@ class ArchitectureGuardsTest(unittest.TestCase):
         self.assertEqual(bad, [], f"patches/ 下发现非下划线前缀子目录（请命名为 _<domain>/）: {bad}")
 
     def test_lifecycle_scripts_use_shared_common_and_syntax(self) -> None:
-        """cmd/ 全部生命周期脚本必须复用 _common.sh、消除重复 SERVER_DIR 循环，且通过 bash -n。"""
+        """cmd/ 全部生命周期脚本必须复用 _common.sh、消除重复探测循环，且全部通过 bash -n。"""
         common = CMD_DIR / "_common.sh"
         self.assertTrue(common.is_file(), "缺少共享生命周期脚本 cmd/_common.sh")
-        scripts = ["main", "install_callback", "upgrade_callback", "uninstall_init", "uninstall_callback"]
-        for name in scripts:
-            path = CMD_DIR / name
+        scripts = sorted(
+            p for p in CMD_DIR.iterdir()
+            if p.is_file() and p.name != "_common.sh" and not p.name.startswith(".")
+        )
+        self.assertGreaterEqual(len(scripts), 9, "cmd/ 生命周期脚本数量异常偏少")
+        for path in scripts:
             text = path.read_text(encoding="utf-8")
-            self.assertIn("_common.sh", text, f"cmd/{name} 未引入共享库 cmd/_common.sh")
-            self.assertNotIn("for cand in", text, f"cmd/{name} 仍含重复的 SERVER_DIR 候选探测循环，请改用 fntools_resolve_server_dir")
-        for path in [common, *(CMD_DIR / n for n in scripts)]:
+            self.assertIn("_common.sh", text, f"cmd/{path.name} 未引入共享库 cmd/_common.sh")
+            self.assertNotIn("for cand in", text, f"cmd/{path.name} 仍含重复的 SERVER_DIR 候选探测循环，请改用 fntools_resolve_server_dir")
+        for path in [common, *scripts]:
             proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"bash -n {path.name} 失败:\n{proc.stderr}")
 
@@ -401,14 +441,14 @@ class ArchitectureGuardsTest(unittest.TestCase):
         self.assertEqual(missing, [], f"CODE_WATCH_FILES 漏掉服务端模块: {missing}")
 
     def test_all_python_tests_registered_in_deploy_sh(self) -> None:
-        """tests/ 下每个 test_*.py 都必须登记在 tools/deploy.sh，避免部署门禁漏跑测试。"""
+        """tests/ 下每个 test_*.py 都必须作为可执行 run_test 登记在 tools/deploy.sh，避免部署门禁漏跑测试。"""
         deploy_text = DEPLOY_SH.read_text(encoding="utf-8")
         missing = [
             p.name
             for p in sorted(TESTS_DIR.glob("test_*.py"))
-            if p.name not in deploy_text
+            if not re.search(rf'^\s*run_test\s+.*tests/{re.escape(p.name)}\b', deploy_text, re.M)
         ]
-        self.assertEqual(missing, [], f"以下测试套件未登记在 tools/deploy.sh: {missing}")
+        self.assertEqual(missing, [], f"以下测试套件未以 run_test 登记在 tools/deploy.sh: {missing}")
 
     def test_danmaku_and_media_signing_key_in_sync(self) -> None:
         """飞牛影视签名密钥在 clients/media.py 与 danmaku_overlay.js 之间保持一致（PD-04 防漂移守卫）。"""

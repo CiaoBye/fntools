@@ -562,7 +562,7 @@ function showMetadataDrift(data) {
 }
 
 /* ---------- 统一抽屉焦点与关闭管理 ---------- */
-function setupDrawerModal(overlay, label) {
+function setupDrawerModal(overlay, label, options = {}) {
   overlay.className = 'fn-drawer-scrim';
-  return attachModalBehavior(overlay, { label });
+  return attachModalBehavior(overlay, { label, ...options });
 }

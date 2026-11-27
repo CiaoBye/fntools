@@ -51,11 +51,9 @@ async function showMusicManageModal() {
     </div>
   `;
   let autoSearchTimer = null;
-  const rawCloseModal = setupDrawerModal(overlay, '飞牛音乐歌手封面管理');
-  const closeModal = () => {
-    clearTimeout(autoSearchTimer);
-    rawCloseModal();
-  };
+  const closeModal = setupDrawerModal(overlay, '飞牛音乐歌手封面管理', {
+    onClose: () => { clearTimeout(autoSearchTimer); },
+  });
   overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
   overlay.querySelector('#music-modal-close').onclick = closeModal;
   overlay.querySelector('#music-modal-search').focus();

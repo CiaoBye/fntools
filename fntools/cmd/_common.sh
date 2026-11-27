@@ -19,6 +19,26 @@ fntools_guard_tmp_data_dir() {
     return 0
 }
 
+# 安全追加一行生命周期日志：不主动创建 DATA_DIR（避免属主错配），
+# 若回退到 /tmp/fntools-dev 且以 root 运行则拒绝软链与非 root 属主。
+fntools_append_lifecycle_log() {
+    local data_dir="$1"
+    local message="$2"
+    local log_dir="${data_dir}/logs"
+    local log_file="${log_dir}/lifecycle.log"
+    if [ "${data_dir}" = "/tmp/fntools-dev" ] && [ "$(id -u)" = "0" ]; then
+        [ -L "${data_dir}" ] && return 0
+        if [ -e "${data_dir}" ]; then
+            [ -d "${data_dir}" ] || return 0
+            [ "$(stat -c '%u' "${data_dir}" 2>/dev/null || stat -f '%u' "${data_dir}" 2>/dev/null)" = "0" ] || return 0
+        fi
+    fi
+    if [ -d "${log_dir}" ] && [ ! -L "${log_dir}" ] && [ ! -L "${log_file}" ]; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - ${message}" >> "${log_file}" 2>/dev/null
+    fi
+    return 0
+}
+
 # 按 fnOS 两层安装布局探测真实代码目录 server/。找到则输出路径并返回 0，否则返回 1。
 fntools_resolve_server_dir() {
     local app_name="$1"
