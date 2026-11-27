@@ -1,18 +1,18 @@
 """飞牛影视详情页：隐藏无头像演员（可选同时隐藏无头像幕后人员）。"""
 from __future__ import annotations
 
-import gzip
 import re
 from pathlib import Path
 from typing import Any
 
+from core import js_bundle
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 
 MARKER = "/*FnTools:hide-no-avatar-actors:v2*/"
 BH_ANCHOR = "BH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
 UH_ANCHOR = "UH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
 ACTOR_ANCHORS = ((BH_ANCHOR, "q"), (UH_ANCHOR, "G"))
-MEDIA_ASSETS_DEFAULT = "/usr/local/apps/@appcenter/trim.media/static/assets"
+MEDIA_ASSETS_DEFAULT = js_bundle.MEDIA_ASSETS_DEFAULT
 
 
 def make_filter_code(filter_crew: bool, react: str = "q") -> str:
@@ -105,25 +105,17 @@ class HideNoAvatarActors(Patch):
     )
 
     def _assets_dir(self, ctx: PatchContext) -> Path:
-        return Path(ctx.settings.get("assets_dir") or MEDIA_ASSETS_DEFAULT)
+        return js_bundle.assets_dir(ctx, MEDIA_ASSETS_DEFAULT)
 
     def _read_text(self, path: Path) -> str:
-        raw = path.read_bytes()
-        return (gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw).decode("utf-8")
+        return js_bundle.read_bundle_text(path)
 
     def _candidates(self, ctx: PatchContext) -> list[Path]:
-        directory = self._assets_dir(ctx)
-        if not directory.is_dir():
-            return []
-        candidates = []
-        for p in sorted(directory.glob("*.js")):
-            try:
-                body = self._read_text(p)
-                if any(anchor in body for anchor, _ in ACTOR_ANCHORS) or MARKER in body:
-                    candidates.append(p)
-            except Exception:
-                continue
-        return candidates
+        return js_bundle.find_bundle_candidates(
+            self._assets_dir(ctx),
+            lambda body: any(anchor in body for anchor, _ in ACTOR_ANCHORS) or MARKER in body,
+            reader=self._read_text,
+        )
 
     def check(self, ctx: PatchContext) -> PatchStatus:
         files = self._candidates(ctx)
@@ -166,11 +158,7 @@ class HideNoAvatarActors(Patch):
             return ApplyResult(ok=True, message="已处于目标配置状态，无需重复写入")
 
         if not ctx.dry_run:
-            raw = path.read_bytes()
-            data = changed.encode("utf-8")
-            if raw[:2] == b"\x1f\x8b":
-                data = gzip.compress(data, mtime=0)
-            ctx.write(path, data)
+            js_bundle.write_bundle_text(ctx, path, changed)
 
         mode_str = "同时隐藏无头像幕后人员" if filter_crew else "隐藏无头像演职人员（保留无头像导演）"
         return ApplyResult(
@@ -199,11 +187,7 @@ class HideNoAvatarActors(Patch):
                         f"{files[0].name} 中的注入代码无法精确识别，已拒绝写入以免损坏前端；"
                         "可在应用中心重新安装飞牛影视恢复原版文件"))
                 if not ctx.dry_run:
-                    raw = files[0].read_bytes()
-                    data = cleaned.encode("utf-8")
-                    if raw[:2] == b"\x1f\x8b":
-                        data = gzip.compress(data, mtime=0)
-                    ctx.write(files[0], data)
+                    js_bundle.write_bundle_text(ctx, files[0], cleaned)
                 return ApplyResult(ok=True, message="已清除详情页演职人员过滤逻辑，恢复原版显示")
         return ApplyResult(ok=True, message="无需额外恢复")
 

@@ -1,20 +1,20 @@
 """飞牛影视海报弹窗：支持飞牛中英文、TMDB 与 Fanart 三大来源。"""
 from __future__ import annotations
-import gzip
 import json
-import os
 import re
-import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any
+from clients import image_format
 from clients.media import MEDIA_UPLOAD_MAX_BYTES, MediaClient
 from clients.tmdb import TmdbClient, TmdbError
 from clients.fn_cloud import FnCloudClient, FnCloudError
 from clients.fanart import FanartClient, FanartError
 from core import env as _env
+from core import js_bundle
 from core import store as _store
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from patches._media_sync.helpers import upload_image_bytes
 
 MARKER = "Object.assign({},b,{lan:x})"  # 旧版误改刮削搜索的标记
 LEGACY_MARKER = 'lan:""'
@@ -28,7 +28,7 @@ IMPORT_MARKER = "/*FnTools:poster-import:v2*/"
 PREVIEW_MARKER = "fntools_preview"
 IMAGE_ROUTE = "/api/patch-custom/poster-search-all-langs/images"
 IMPORT_ROUTE = "/api/patch-custom/poster-search-all-langs/import"
-MEDIA_ASSETS_DEFAULT = "/usr/local/apps/@appcenter/trim.media/static/assets"
+MEDIA_ASSETS_DEFAULT = js_bundle.MEDIA_ASSETS_DEFAULT
 
 SEGMENTED_CSS = (
     ".fntools-poster-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;width:100%;flex-wrap:wrap}"
@@ -303,24 +303,17 @@ class PosterSearchAllLanguages(Patch):
     )
 
     def _assets_dir(self, ctx: PatchContext) -> Path:
-        return Path(ctx.settings.get("assets_dir") or MEDIA_ASSETS_DEFAULT)
+        return js_bundle.assets_dir(ctx, MEDIA_ASSETS_DEFAULT)
 
     def _read_text(self, path: Path) -> str:
-        raw = path.read_bytes()
-        return (gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw).decode("utf-8")
+        return js_bundle.read_bundle_text(path)
 
     def _candidates(self, ctx: PatchContext) -> list[Path]:
-        directory = self._assets_dir(ctx)
-        if not directory.is_dir():
-            return []
-        matched: list[Path] = []
-        for p in sorted(directory.glob("*.js")):
-            try:
-                if "modals.searchImage.selectRequired" in self._read_text(p):
-                    matched.append(p)
-            except (OSError, UnicodeDecodeError, gzip.BadGzipFile, EOFError):
-                continue
-        return matched
+        return js_bundle.find_bundle_candidates(
+            self._assets_dir(ctx),
+            lambda body: "modals.searchImage.selectRequired" in body,
+            reader=self._read_text,
+        )
 
     def check(self, ctx: PatchContext) -> PatchStatus:
         files = self._candidates(ctx)
@@ -375,11 +368,7 @@ class PosterSearchAllLanguages(Patch):
         if text == changed:
             return ApplyResult(ok=True, message="已处于目标海报搜索配置状态，无需重复写入")
         if not ctx.dry_run:
-            raw = path.read_bytes()
-            data = changed.encode("utf-8")
-            if raw[:2] == b"\x1f\x8b":
-                data = gzip.compress(data, mtime=0)
-            ctx.write(path, data)
+            js_bundle.write_bundle_text(ctx, path, changed)
         return ApplyResult(ok=True, message="海报弹窗已启用飞牛 / TMDB / Fanart 三源切换" if not ctx.dry_run else "预演完成",
                            actions=[f"{path.name}：精确更新海报搜索组件（支持飞牛 / TMDB / Fanart 三源）"])
 
@@ -401,11 +390,7 @@ class PosterSearchAllLanguages(Patch):
             cleaned, count = restore_poster_search_injections(text)
             if count > 0:
                 if not ctx.dry_run:
-                    raw = path.read_bytes()
-                    data = cleaned.encode("utf-8")
-                    if raw[:2] == b"\x1f\x8b":
-                        data = gzip.compress(data, mtime=0)
-                    ctx.write(path, data)
+                    js_bundle.write_bundle_text(ctx, path, cleaned)
                 return ApplyResult(ok=True, message="已清除海报弹窗多源注入，恢复飞牛自带海报")
         return ApplyResult(ok=True, message="无需额外恢复")
 
@@ -631,26 +616,17 @@ class PosterSearchAllLanguages(Patch):
                     f"图片体积 {len(image) / 1_000_000:.1f} MB 超过飞牛影视 5 MB 上传上限，"
                     "请选择其他尺寸较小的图片"
                 )
-            from clients import image_format
-            mime = image_format.detect_raster_mime(image)
-            if not mime:
+            if not image_format.detect_raster_mime(image):
                 raise ValueError("下载的内容不是有效 JPEG / PNG / WebP 图片，已拒绝导入")
-            suffix = image_format.raster_extension(image)
-            fd, name = tempfile.mkstemp(suffix=suffix, prefix="fntools-poster-")
-            try:
-                with os.fdopen(fd, "wb") as output:
-                    output.write(image)
-                raw_type = str(body.get("photo_type") or "posters").lower()
-                kind_map = {
-                    "posters": "poster", "poster": "poster", "primary": "poster",
-                    "backdrops": "backdrop", "backdrop": "backdrop",
-                    "logos": "logo", "logo": "logo",
-                    "profiles": "poster", "profile": "poster",
-                }
-                kind = kind_map.get(raw_type, "poster")
-                result = media.upload_image(name, image_type=kind)
-            finally:
-                Path(name).unlink(missing_ok=True)
+            raw_type = str(body.get("photo_type") or "posters").lower()
+            kind_map = {
+                "posters": "poster", "poster": "poster", "primary": "poster",
+                "backdrops": "backdrop", "backdrop": "backdrop",
+                "logos": "logo", "logo": "logo",
+                "profiles": "poster", "profile": "poster",
+            }
+            kind = kind_map.get(raw_type, "poster")
+            result = upload_image_bytes(media, image, image_type=kind, prefix="fntools-poster-")
             uploaded = result.data.get("data") if isinstance(result.data, dict) else None
             if not result.ok or not isinstance(uploaded, dict) or not uploaded.get("hash_path") or not uploaded.get("filename"):
                 raise ValueError("上传选中图片至影视失败：" + (result.error or "响应缺少图片标识"))

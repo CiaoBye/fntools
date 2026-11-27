@@ -23,29 +23,22 @@
 from __future__ import annotations
 
 import hashlib
-import tempfile
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
-from clients.emby import EmbyClient, is_oversize_error, shrink_to_limit
-from clients.media import (MEDIA_UPLOAD_MAX_BYTES, MediaClient, MediaApiError, base_from_host,
-                           discover_local_token)
+from clients import image_format
+from clients.emby import EmbyClient, shrink_to_limit
+from clients.media import MEDIA_UPLOAD_MAX_BYTES, MediaApiError, MediaClient
 from core import log as _log
 from core import store as _store
 from core.patch import (ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
                         defer_initial_sync, register)
+from patches._media_sync import helpers as _sync_helpers
 
 MAX_COVER_BYTES = 10 * 1024 * 1024
 COVER_WIDTH = 1920
 MANUAL_LOCK_TIMEOUT = 5
-
-
-def _image_kind(head: bytes) -> str:
-    from clients import image_format
-    mime = image_format.detect_raster_mime(head)
-    return mime.removeprefix("image/") if mime else ""
 
 
 class LibraryCoverSync(Patch):
@@ -78,30 +71,16 @@ class LibraryCoverSync(Patch):
 
     # ---- 内部工具 -----------------------------------------------------------
     def _cfg(self, ctx: PatchContext | None = None) -> dict:
-        cfg = dict(ctx.settings) if ctx else {}
-        cfg.update(_store.CONFIG.all())
-        return cfg
+        return _sync_helpers.merge_config(ctx)
 
     def _emby(self, cfg: dict) -> EmbyClient:
-        return EmbyClient(str(cfg.get("emby_url") or "").strip(),
-                          str(cfg.get("emby_token") or "").strip(), timeout=60)
+        return _sync_helpers.build_emby_client(cfg, timeout=60)
 
     def _media(self, cfg: dict, *, wait_discovery: bool = False,
                persist_token: bool = True) -> MediaClient:
-        base = (cfg.get("media_base") or "").strip()
-        if not base:
-            base = base_from_host(cfg.get("media_host", "") or "127.0.0.1")
-        old_tok = str(cfg.get("media_token") or "").strip()
-        client = MediaClient(base, old_tok)
-        if not client.token or not client.check_token()[0]:
-            # 默认不在此同步执行整轮探测：使用上次探测结果，必要时在后台重新探测（有冷却）。
-            detected = discover_local_token(client.base, wait=wait_discovery)
-            if detected and detected != client.token:
-                if not persist_token or _store.commit_discovered_media_token(
-                    client.base, detected, expected_old_token=old_tok
-                ):
-                    client.token = detected
-        return client
+        return _sync_helpers.build_media_client(
+            cfg, discover=True, wait_discovery=wait_discovery, persist_token=persist_token,
+        )
 
     # ---- 计划（只读）与执行 --------------------------------------------------
     def build_plan(self, cfg: dict, media: MediaClient, emby: EmbyClient) -> dict:
@@ -163,21 +142,16 @@ class LibraryCoverSync(Patch):
     def _push_one(self, media: MediaClient, emby: EmbyClient, item: dict, *, force: bool) -> bool:
         """下载 Emby 封面并写入飞牛；内容与上次一致且非强制时只更新标记。返回是否真的写入。"""
         # 流式下载，超过 10MB 立即中止；触发超限时直接让 Emby 服务端转码重试。
-        data, ctype = emby.download_image(item["emby_id"], "Primary", tag=item["tag"],
-                                          max_width=COVER_WIDTH, max_bytes=MAX_COVER_BYTES)
-        transcoded_early = False
-        if not data and is_oversize_error(ctype):
-            data, ctype = shrink_to_limit(emby, item["emby_id"], "Primary", None, ctype,
-                                          tag=item["tag"], max_width=COVER_WIDTH,
-                                          limit=MEDIA_UPLOAD_MAX_BYTES,
-                                          max_bytes=MAX_COVER_BYTES)
-            transcoded_early = True
+        data, ctype, transcoded_early = _sync_helpers.download_emby_image_raw(
+            emby, item["emby_id"], "Primary",
+            tag=item["tag"], max_width=COVER_WIDTH,
+            max_bytes=MAX_COVER_BYTES, limit=MEDIA_UPLOAD_MAX_BYTES,
+        )
         if not data:
             raise MediaApiError(f"下载 Emby 封面失败：{ctype}")
         if not transcoded_early and len(data) > MAX_COVER_BYTES:
             raise MediaApiError("封面超过 10MB，已跳过")
-        kind = _image_kind(data[:16])
-        if not kind:
+        if not image_format.is_raster_image(data):
             raise MediaApiError("Emby 返回的不是 JPG / PNG / WebP 图片")
         digest = hashlib.sha256(data).hexdigest()
         previous = _store.patch_state(self.meta.id).get("synced", {}).get(item["guid"]) or {}
@@ -191,11 +165,9 @@ class LibraryCoverSync(Patch):
         if len(data) > MEDIA_UPLOAD_MAX_BYTES:
             raise MediaApiError(f"封面 {len(data) / 1_000_000:.1f}MB 超过飞牛影视 5MB 上传上限，"
                                 f"Emby 转码后仍未达标")
-        kind = _image_kind(data[:16])
-        with tempfile.TemporaryDirectory(prefix="fntools-cover-") as tmp:
-            path = Path(tmp) / f"cover.{'jpg' if kind == 'jpeg' else kind}"
-            path.write_bytes(data)
-            uploaded = media.upload_image(path, image_type="poster")
+        uploaded = _sync_helpers.upload_image_bytes(
+            media, data, image_type="poster", prefix="fntools-cover-", default_ext=".jpg",
+        )
         hash_path = str(((uploaded.data or {}).get("data") or {}).get("hash_path") or "") if uploaded.ok else ""
         if not hash_path:
             raise MediaApiError(f"上传失败：{uploaded.error or '未返回 hash_path'}")
