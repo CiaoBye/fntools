@@ -80,7 +80,7 @@ fntools/
 备份列表里的「预演回滚」会先列出各文件的还原、删除、跳过或校验错误。升级后补丁失效时，
 总览会显示原因，支持的网页补丁可先预演再重新应用。
 
-个人 NAS 默认直接进入面板，无需管理令牌。若 NAS 网络中有不受信任的设备，可在 NAS 终端执行 `fntools config --set require_admin_token=true` 启用令牌模式；恢复免令牌模式用 `fntools config --set require_admin_token=false`。令牌模式的登录框会显示令牌文件位置，令牌保存在应用数据目录的 `admin_token` 文件中（权限 600），登录状态保留 24 小时。飞牛音乐、飞牛影视的跨端口管理入口与工具箱面板需使用同一个 NAS 主机名或 IP。免令牌模式只接受通过 IP、本机主机名或飞牛远程访问域名打开面板（防止 DNS 重绑定）；经自定义域名反向代理访问时，执行 `fntools config --set allowed_hosts=<域名>` 放行。
+默认启用管理员令牌鉴权（fail-closed）：首次启动或未显式关闭时，访问 Web 面板与 REST API 均需先输入管理员令牌。令牌自动保存在应用数据目录的 `admin_token` 文件中（权限 `0600`，登录框会显示完整路径，可通过 `cat <数据目录>/admin_token` 查看），登录后会话保留 24 小时；仅在确认处于完全隔离可信内网时，才可在 NAS 终端执行 `fntools config --set require_admin_token=false` 关闭令牌模式（恢复开启用 `fntools config --set require_admin_token=true`）。飞牛音乐、飞牛影视的跨端口管理入口与工具箱面板需使用同一个 NAS 主机名或 IP；免令牌模式下仅允许通过 IP、本机主机名或飞牛远程访问域名访问，经自定义域名反向代理时需执行 `fntools config --set allowed_hosts=<域名>` 放行。
 
 ### 命令行
 ```bash
@@ -343,7 +343,7 @@ class MyPatch(Patch):
 - **并发与图标**：生命周期、文件恢复和图标操作共用跨进程锁；连续换图保留首次原图恢复点。检测到系统升级覆盖时，下一次受管换图以新官方图作为恢复点。
 - **图片直链代理**：安全下载支持 HTTP 转发/CONNECT 代理，代理请求同样固定已校验目标 IP；TLS 仍校验原始域名。此下载入口不支持 HTTPS/SOCKS 代理。
 - **卸载保护**：卸载应用时自动执行 `rollback-all`，还原已跟踪的文件。停用海报同步不会自动恢复远端图片。
-- **凭据**：Emby / 影视 Token 仅存本机 `config.json`（权限 600），面板展示时打码；若启用管理令牌，令牌单独保存在 `admin_token`，不会通过 HTTP 返回。免令牌模式允许能访问 NAS 18080 端口的设备管理本应用。
+- **凭据**：Emby / 影视 Token 仅存本机 `config.json`（权限 600），面板展示时打码；默认启用管理令牌鉴权，令牌单独保存在 `admin_token`（权限 600，绝不通过 HTTP 返回），Emby Webhook `/hook/emby/<token>` 通过独立 `webhook_token` 验签接入。仅当在终端显式设置 `require_admin_token=false` 时才允许可信主机免密访问。
 
 ---
 
@@ -447,7 +447,7 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-当前（v0.9.7）全量自动化测试覆盖：**57 个 Python 测试套件（1,144+ 项测试/断言，含 11 项架构防回归守卫）、30 项 Shell 生命周期检查，以及 2 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
+当前（v0.9.8）全量自动化测试覆盖：**57 个 Python 测试套件（1,150+ 项测试/断言，含 11 项架构防回归守卫）、32 项 Shell 生命周期检查，以及 2 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
 
 ```bash
 # 从 fntools/ 目录一键并行运行全部 57 套 Python 测试

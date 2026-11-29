@@ -68,6 +68,7 @@ def save_json_atomic(path: Path, data: dict, *, keep_backup: bool = False) -> No
             json.dump(data, out, ensure_ascii=False, indent=2)
             out.flush()
             os.fsync(out.fileno())
+            os.fchmod(out.fileno(), 0o600)
         os.replace(tmp, path)
         _fs.fsync_dir(path.parent)
     finally:
@@ -100,8 +101,12 @@ def sync_auth_sentinel_file(config_path: Path, explicit_value: Any) -> None:
     sentinel = config_path.with_name(".auth_required")
     if parsed:
         sentinel.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(sentinel, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        if sentinel.is_symlink():
+            sentinel.unlink()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(sentinel, flags, 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as out:
+            os.fchmod(out.fileno(), 0o600)
             out.write("1\n")
             out.flush()
             os.fsync(out.fileno())
@@ -236,8 +241,8 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "docker_auto_detect_icons": True,
     # 定期自动在线更新图标库索引（HD-Icons / Selfh.st / Dashboard Icons），无需升级应用即可获取新图标
     "icon_index_auto_update": True,
-    # 个人 NAS 默认直接使用面板；需要共享访问控制时可在本机配置中启用。
-    "require_admin_token": False,
+    # 默认启用管理员令牌鉴权（fail-closed）；仅在明确设为 false 时允许可信主机免密访问。
+    "require_admin_token": True,
     # 免令牌模式下额外信任的访问域名（逗号分隔），IP 与本机主机名无需填写。
     "allowed_hosts": "",
     "log_level": "info",

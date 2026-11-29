@@ -579,6 +579,7 @@ class SigtermTests(unittest.TestCase):
         before = signal.getsignal(signal.SIGTERM)
         with patch.dict(os.environ, {"FNTOOLS_TEST_MODE": "0"}), \
              patch.object(server.env, "ensure_dirs"), \
+             patch.object(server, "_ensure_auth_artifacts"), \
              patch.object(server, "report_interrupted_transactions"), \
              patch("clients.media.MediaClient"), \
              patch("clients.media.discover_local_token", return_value=None), \

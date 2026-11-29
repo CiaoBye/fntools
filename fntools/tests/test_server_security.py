@@ -139,6 +139,61 @@ class ApiAuthTests(unittest.TestCase):
             self.assertFalse(film._authorize_api(
                 "POST", "/api/patch-custom/music-artist-enhancer/save-cover"))
 
+    def test_origin_and_bearer_edge_cases_are_rejected(self):
+        """空 Host、含 user@host 的 Host、以及畸形 Bearer 头均不得绕过来源或鉴权校验。"""
+        with patch.object(server._store.CONFIG, "get", return_value="http://127.0.0.1:5666"):
+            no_host = handler(origin="http://:5666")
+            no_host.headers["Host"] = ""
+            self.assertIsNone(no_host._poster_origin())
+            self.assertFalse(no_host._same_origin())
+
+            userinfo_host = handler(origin="http://nas.test:18080")
+            userinfo_host.headers["Host"] = "evil@nas.test:18080"
+            self.assertFalse(userinfo_host._same_origin())
+            self.assertIsNone(userinfo_host._poster_origin())
+
+        self.assertEqual(server._extract_bearer({"Authorization": "Bearer   " + TOKEN + "  "}), TOKEN)
+        self.assertEqual(server._extract_bearer({"Authorization": "bearer " + TOKEN}), TOKEN)
+        self.assertEqual(server._extract_bearer({"Authorization": "Basic abc"}), "")
+
+    def test_admin_token_file_enforces_0600_and_rejects_symlinks_and_cli_creates_artifacts(self):
+        import os
+        import stat
+        import subprocess
+        import tempfile
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="fntools-tok-hardening-") as tmp_dir:
+            tmp = Path(tmp_dir)
+            tok_file = tmp / "admin_token"
+            tok_file.write_text(TOKEN + "\n", encoding="ascii")
+            tok_file.chmod(0o700)
+            loaded = server._auth.read_or_create_admin_token(tok_file, threading.Lock())
+            self.assertEqual(loaded, TOKEN)
+            self.assertEqual(tok_file.stat().st_mode & 0o777, 0o600)
+
+            link_file = tmp / "admin_token_link"
+            link_file.symlink_to(tok_file)
+            with self.assertRaises(OSError):
+                server._auth.read_or_create_admin_token(link_file, threading.Lock())
+
+            cli_dir = tmp / "cli_data"
+            cli_dir.mkdir()
+            run_env = {**os.environ, "TRIM_PKGVAR": str(cli_dir), "PYTHONDONTWRITEBYTECODE": "1"}
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / "app" / "server" / "bin" / "fntools"),
+                 "config", "--set", "require_admin_token=true"],
+                env=run_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn((cli_dir / "admin_token").read_text(encoding="ascii").strip(), res.stdout)
+            for fname in ("admin_token", ".auth_required"):
+                p = cli_dir / fname
+                self.assertTrue(p.is_file(), fname)
+                st = p.lstat()
+                self.assertTrue(stat.S_ISREG(st.st_mode))
+                self.assertEqual(st.st_mode & 0o777, 0o600)
+
     def test_cookie_does_not_allow_unknown_cross_port(self):
         cookie = server.SESSION_COOKIE + "=" + server._session_value(TOKEN)
         h = handler(origin="http://nas.test:9999", cookie=cookie,

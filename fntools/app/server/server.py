@@ -56,6 +56,7 @@ _sync_auth_policy_sentinel = _auth.sync_auth_policy_sentinel
 _data_root_drifted = _auth.data_root_drifted
 _admin_auth_required = _auth.admin_auth_required
 _safe_equal = _auth.safe_equal
+_extract_bearer = _auth.extract_bearer_token
 _session_value = _auth.session_value
 _session_key = _auth.session_key
 _trusted_host = _auth.trusted_host
@@ -66,6 +67,23 @@ _mask = _store.mask_secret
 
 def _admin_token() -> str:
     return _auth.read_or_create_admin_token(ADMIN_TOKEN_FILE, _ADMIN_TOKEN_LOCK)
+
+
+def _ensure_auth_artifacts() -> None:
+    _auth.ensure_auth_artifacts(ADMIN_TOKEN_FILE, _ADMIN_TOKEN_LOCK)
+
+
+def _normalize_request_target(raw: str) -> tuple[str, dict[str, str]]:
+    """规范化请求路径与查询串，避免 //api/... 被 urlparse 误判为 netloc 绕过 /api/ 鉴权。"""
+    no_frag = (raw or "/").split("#", 1)[0]
+    raw_path, _, raw_query = no_frag.partition("?")
+    if raw_path.startswith(("http://", "https://")):
+        raw_path = urllib.parse.urlsplit(raw_path).path
+    if not raw_path.startswith("/"):
+        raw_path = "/" + raw_path
+    clean_path = re.sub(r"/+", "/", raw_path).rstrip("/") or "/"
+    query = dict(urllib.parse.parse_qsl(raw_query)) if raw_query else {}
+    return clean_path, query
 
 
 def _revoked_sessions(*, strict: bool = False) -> dict | None:
@@ -213,9 +231,14 @@ class Handler(BaseHTTPRequestHandler):
     }
     POSTER_IMAGES_PATHS = CORS_ALLOWED_PATHS
     COMPOSE_MAP_PATH = "/api/patch-custom/compose-icons/map"
-    PUBLIC_API_PATHS = {"/api/health", "/api/auth/status", "/api/auth/session",
-                        "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview",
-                        "/api/docker-icon", "/api/patch-custom/compose-icons/script.js"}
+    PUBLIC_GET_API_PATHS = {
+        "/api/health", "/api/auth/status",
+        "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview",
+        "/api/docker-icon", "/api/patch-custom/compose-icons/script.js",
+        "/api/patch-custom/music-artist-enhancer/script.js",
+        "/api/patch-custom/music-artist-enhancer/fnmusic_enhancer.js",
+    }
+    PUBLIC_API_PATHS = PUBLIC_GET_API_PATHS | {"/api/auth/session"}
     PREVIEW_PATHS = {"/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview", "/api/docker-icon"}
     MUSIC_PREFIX = "/api/patch-custom/music-artist-enhancer/"
     MUSIC_CORS_SUBPATHS = {
@@ -281,17 +304,20 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _authorize_api(self, method: str, path: str) -> bool:
-        if path in self.PREVIEW_PATHS:
+        if path in self.PREVIEW_PATHS and method == "GET":
             site = str(self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
             origin = self.headers.get("Origin", "")
+            if origin and not (self._same_origin() or self._cors_origin(path)):
+                self.json(403, {"error": "不允许此来源调用此接口"})
+                return False
             if site == "cross-site" and not (
                     origin and (self._same_origin() or self._cors_origin(path))):
                 self.json(403, {"error": "不允许跨站调用此接口"})
                 return False
             return True
-        if path in self.PUBLIC_API_PATHS or path in {
-                "/api/patch-custom/music-artist-enhancer/script.js",
-                "/api/patch-custom/music-artist-enhancer/fnmusic_enhancer.js"}:
+        if method == "GET" and path in self.PUBLIC_GET_API_PATHS:
+            return True
+        if method == "POST" and path == "/api/auth/session":
             return True
         token_required = _admin_auth_required()
         if not token_required and not _trusted_host(self.headers.get("Host", "")):
@@ -334,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         extra = dict(extra or {})
         self.send_header("Cache-Control", extra.pop("Cache-Control", "no-store"))
-        path = urllib.parse.urlsplit(self.path).path
+        path, _ = _normalize_request_target(self.path)
         if self._is_cors_allowed(path):
             origin = self._cors_origin(path)
             if origin:
@@ -459,9 +485,7 @@ class Handler(BaseHTTPRequestHandler):
                 _DEADLINES.disarm(connection)
 
     def _route(self, method: str) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        query = dict(urllib.parse.parse_qsl(parsed.query))
+        path, query = _normalize_request_target(self.path)
         if not self._prepare_body(path):
             return
         if self._body is None:
@@ -530,8 +554,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 静态资源 -----------------------------------------------------------
     def _static(self, rel: str) -> None:
-        if ".." in rel:
-            return self.text(400, "bad path")
+        if ".." in rel or rel.strip("/") == "config":
+            return self.text(404 if rel.strip("/") == "config" else 400,
+                             "not found" if rel.strip("/") == "config" else "bad path")
         target = (UI_DIR / rel).resolve()
         try:
             target.relative_to(UI_DIR.resolve())
@@ -732,6 +757,7 @@ def serve(port: int | None = None) -> None:
     env.ensure_dirs()
     test_mode = os.environ.get("FNTOOLS_TEST_MODE") == "1"
     if not test_mode:
+        _ensure_auth_artifacts()
         report_interrupted_transactions()
         try:
             from clients.media import MediaClient, discover_local_token

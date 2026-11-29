@@ -246,6 +246,12 @@ def cmd_config(args) -> int:
         _store.CONFIG.update(updates)
         _log.audit("config.update", detail=",".join(updates.keys()))
         print(f"已更新 {len(updates)} 项配置")
+        if updates.get("require_admin_token") is True:
+            import threading as _threading
+            import server_auth as _auth
+            token_path = env.DATA_ROOT / "admin_token"
+            _auth.ensure_auth_artifacts(token_path, _threading.Lock())
+            print(f"管理员令牌已就绪（0600）：{token_path}")
     cfg = _store.CONFIG.all()
     for k in sorted(cfg):
         v = cfg[k]
@@ -363,6 +369,28 @@ def cmd_doctor(args) -> int:
         state = "已启用" if st.enabled else ("不可用" if not st.available else "未启用")
         detail = state + (f" — {st.message}" if st.message else "")
         print(f"  {_c(mark, color)} {p.meta.name}  {_c(detail, 'd')}")
+
+    print()
+    print(_c("── 管理鉴权 ────────────────────────────", "b"))
+    import server_auth as _auth
+    auth_on = _auth.admin_auth_required()
+    token_file = env.DATA_ROOT / "admin_token"
+    sentinel_file = env.DATA_ROOT / ".auth_required"
+    if auth_on:
+        line(True, "管理员令牌鉴权：已启用（fail-closed）")
+        if token_file.is_file() and not token_file.is_symlink():
+            mode = token_file.stat().st_mode & 0o777
+            line(mode == 0o600, f"令牌文件 {token_file}",
+                 f"权限 {oct(mode)}" + ("" if mode == 0o600 else "（应为 0o600）"))
+            if mode != 0o600:
+                problems.append(f"admin_token 权限过于宽松：{oct(mode)}")
+        else:
+            line(None, f"令牌文件 {token_file}", "将在服务启动或首次登录校验时自动以 0600 权限生成")
+        line(sentinel_file.is_file(), f"鉴权哨兵 {sentinel_file}",
+             "已落盘" if sentinel_file.is_file() else "未生成（服务启动或启用令牌时会自动写入）")
+    else:
+        line(False, "管理员令牌鉴权：已显式关闭（不建议用于开放局域网或穿透环境）")
+        hints.append("建议执行 fntools config --set require_admin_token=true 开启管理鉴权")
 
     print()
     print(_c("── 备份 ────────────────────────────────", "b"))

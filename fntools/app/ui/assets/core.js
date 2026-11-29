@@ -74,7 +74,7 @@ function attachModalBehavior(container, {
 }
 
 let adminLoginPromise = null;
-function requestAdminSession() {
+function requestAdminSession(authInfo = null) {
   if (adminLoginPromise) return adminLoginPromise;
   adminLoginPromise = new Promise((resolve, reject) => {
     const mask = document.createElement('div');
@@ -135,6 +135,11 @@ function requestAdminSession() {
       event.preventDefault();
       const token = input.value.trim();
       if (!token) return;
+      if (!/^[\x21-\x7e]+$/.test(token)) {
+        error.textContent = '令牌格式无效，请检查是否误粘入了空格或非 ASCII 字符。';
+        input.focus();
+        return;
+      }
       submit.disabled = true;
       error.textContent = '';
       try {
@@ -157,10 +162,14 @@ function requestAdminSession() {
         submit.disabled = false;
       }
     };
-    fetch('/api/auth/status', { credentials: 'same-origin' })
-      .then(response => response.ok ? response.json() : null)
-      .then(info => { if (info?.token_file && mask.isConnected) tokenFile.textContent = `令牌文件：${info.token_file}`; })
-      .catch(() => {});
+    if (authInfo?.token_file) {
+      tokenFile.textContent = `令牌文件：${authInfo.token_file}`;
+    } else {
+      fetch('/api/auth/status', { credentials: 'same-origin' })
+        .then(response => response.ok ? response.json() : null)
+        .then(info => { if (info?.token_file && mask.isConnected) tokenFile.textContent = `令牌文件：${info.token_file}`; })
+        .catch(() => {});
+    }
   }).finally(() => { adminLoginPromise = null; });
   return adminLoginPromise;
 }
@@ -185,7 +194,7 @@ const api = async (path, opts = {}, retryAuth = true) => {
     const auth = await fetch('/api/auth/status', { credentials: 'same-origin' })
       .then(response => response.ok ? response.json() : null).catch(() => null);
     if (auth?.required) {
-      await requestAdminSession();
+      await requestAdminSession(auth);
       return api(path, opts, false);
     }
   }

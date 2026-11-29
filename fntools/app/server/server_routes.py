@@ -27,14 +27,18 @@ def handle_auth_status(h: Any, query: dict, srv: Any) -> None:
 
 
 def handle_auth_session(h: Any, query: dict, srv: Any) -> None:
-    auth = h.headers.get("Authorization", "")
+    if not h._browser_context_allowed("/api/auth/session"):
+        return h.json(403, {"error": "不允许其他网页调用此接口"})
+    bearer = srv._extract_bearer(h.headers)
     token = srv._admin_token()
-    if not (auth.startswith("Bearer ") and srv._safe_equal(auth[7:].strip(), token)):
+    if not bearer or not srv._safe_equal(bearer, token):
+        _log.audit("auth.login", result="fail", detail="管理员令牌无效")
         return h.json(401, {"error": "管理员令牌无效"})
     cookie = (f"{srv.SESSION_COOKIE}={srv._session_value(token)}; Path=/api/; "
               "HttpOnly; SameSite=Strict; Max-Age=86400")
-    if isinstance(h.connection, ssl.SSLSocket):
+    if isinstance(getattr(h, "connection", None), ssl.SSLSocket):
         cookie += "; Secure"
+    _log.audit("auth.login", detail="管理员令牌登录成功")
     h._send(200, b'{"ok":true}', extra={"Set-Cookie": cookie})
 
 
@@ -51,6 +55,8 @@ def handle_auth_logout(h: Any, query: dict, srv: Any) -> None:
                 _log.warn(f"撤销会话失败：{exc}", tag="auth")
                 revoke_err = str(exc)
     clear_cookie = f"{srv.SESSION_COOKIE}=; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=0"
+    if isinstance(getattr(h, "connection", None), ssl.SSLSocket):
+        clear_cookie += "; Secure"
     if revoke_err:
         return h._send(
             500,
@@ -455,10 +461,10 @@ def handle_webhook(h: Any, method: str, path: str, srv: Any) -> None:
     if method != "POST":
         return h.json(405, {"error": "只接受 POST"})
     segs = path.split("/")
-    if len(segs) >= 4 and segs[2] == "emby":
+    if len(segs) == 4 and segs[1] == "hook" and segs[2] == "emby":
         token = segs[3]
         expected = _store.CONFIG.get("webhook_token")
-        if not expected or not srv._safe_equal(token, expected):
+        if not isinstance(expected, str) or not expected or not srv._safe_equal(token, expected):
             _log.warn("webhook token 不匹配，已拒绝", tag="hook")
             return h.json(403, {"error": "token 无效"})
         payload = h.read_json()

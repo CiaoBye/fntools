@@ -122,14 +122,16 @@ run_main status
 ck "启动后 status 返回 0" test $? -eq 0
 ck "HTTP 服务可响应" bash -c "curl -sf -m 5 http://127.0.0.1:${PORT}/api/health >/dev/null"
 ck "健康检查返回 ok" bash -c "curl -s -m 5 http://127.0.0.1:${PORT}/api/health | grep -q '\"ok\": true'"
-ck "默认免令牌可读取补丁清单" bash -c "curl -sf -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
-ck "默认模式不创建令牌" test ! -e "${WORK}/var/admin_token"
-printf '%s\n' '{"require_admin_token": true}' > "${WORK}/var/config.json"
-ck "开启令牌后拒绝匿名请求" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
+ck "默认模式拒绝匿名读取补丁清单(401)" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
+ck "默认模式自动生成 0600 权限 admin_token" python3 -c "import os, stat; st = os.lstat('${WORK}/var/admin_token'); assert stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0o600"
 TOKEN="$(cat "${WORK}/var/admin_token")"
 ck "持令牌可读取补丁清单" bash -c "curl -sf -m 10 -H 'Authorization: Bearer ${TOKEN}' http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
 printf '%s\n' '{"require_admin_token": false}' > "${WORK}/var/config.json"
-ck "关闭令牌后恢复直接访问" bash -c "curl -sf -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
+ck "显式关闭令牌后恢复直接访问" bash -c "curl -sf -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
+ck "显式关闭令牌后移除 .auth_required" test ! -e "${WORK}/var/.auth_required"
+printf '%s\n' '{"require_admin_token": true}' > "${WORK}/var/config.json"
+ck "重新开启令牌后再次拒绝匿名请求(401)" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
+ck "重新开启令牌后同步 0600 权限 .auth_required" python3 -c "import os, stat; st = os.lstat('${WORK}/var/.auth_required'); assert stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0o600"
 
 # ---- 3. 幂等启动 ------------------------------------------------------------
 section "重复启动（幂等）"

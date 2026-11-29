@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import socket
+import stat
 import threading
 import time
 import urllib.parse
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core import env
+from core import fs as _fs
 from core import log as _log
 from core import store as _store
 
@@ -45,7 +47,7 @@ def data_root_drifted() -> bool:
 
 
 def admin_auth_required() -> bool:
-    raw = _store.CONFIG.get("require_admin_token", False)
+    raw = _store.CONFIG.get("require_admin_token", True)
     if _store.CONFIG.read_error or data_root_drifted():
         return True
     sentinel = auth_policy_sentinel()
@@ -74,24 +76,45 @@ def admin_auth_required() -> bool:
 
 
 def read_or_create_admin_token(token_file: Path, lock: threading.Lock) -> str:
-    """读取或原子创建本地管理员令牌；绝不通过 HTTP 暴露。"""
+    """读取或原子创建本地管理员令牌（强制 0600 且拒绝软链）；绝不通过 HTTP 暴露。"""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     with lock:
         try:
-            token = token_file.read_text(encoding="ascii").strip()
+            fd = os.open(token_file, os.O_RDONLY | nofollow)
         except FileNotFoundError:
             token_file.parent.mkdir(parents=True, exist_ok=True)
             fresh = secrets.token_urlsafe(32)
             try:
-                fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
             except FileExistsError:
-                token = token_file.read_text(encoding="ascii").strip()
+                fd = os.open(token_file, os.O_RDONLY | nofollow)
             else:
                 with os.fdopen(fd, "w", encoding="ascii") as output:
+                    os.fchmod(output.fileno(), 0o600)
                     output.write(fresh + "\n")
-                token = fresh
-        if len(token) < 32:
+                    output.flush()
+                    os.fsync(output.fileno())
+                _fs.fsync_dir(token_file.parent)
+                return fresh
+        with os.fdopen(fd, "r", encoding="ascii") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("管理员令牌文件类型异常，请检查本地 admin_token 文件")
+            if (st.st_mode & 0o777) != 0o600:
+                os.fchmod(handle.fileno(), 0o600)
+            token = handle.read().strip()
+        if len(token) < 32 or not token.isascii() or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) == 0x7f for ch in token):
             raise RuntimeError("管理员令牌无效，请检查本地 admin_token 文件")
         return token
+
+
+def ensure_auth_artifacts(token_file: Path, lock: threading.Lock) -> None:
+    """开启令牌鉴权时在服务启动期即确保 .auth_required 与 0600 权限 admin_token 就绪。"""
+    if not admin_auth_required():
+        return
+    if not auth_policy_sentinel().exists():
+        sync_auth_policy_sentinel(True)
+    read_or_create_admin_token(token_file, lock)
 
 
 def safe_equal(a: str, b: str) -> bool:
@@ -235,11 +258,14 @@ def poster_origin(headers: Any, *, music: bool = False,
     try:
         parsed = urllib.parse.urlsplit(origin)
         media = urllib.parse.urlsplit(_store.CONFIG.get("media_base") or "http://127.0.0.1:5666")
-        request_host = urllib.parse.urlsplit("//" + headers.get("Host", "")).hostname
+        requested = urllib.parse.urlsplit("//" + headers.get("Host", ""))
+        request_host = requested.hostname
         allowed_ports = {media.port or (443 if media.scheme == "https" else 80)}
         if not music:
             allowed_ports.add(film_port_fn())
-        if (parsed.scheme == media.scheme and parsed.hostname in {media.hostname, request_host}
+        if (parsed.scheme == media.scheme and bool(parsed.hostname)
+                and not requested.username and not requested.password
+                and parsed.hostname in {media.hostname, request_host}
                 and (parsed.port or (443 if parsed.scheme == "https" else 80)) in allowed_ports
                 and not parsed.username and not parsed.password and not parsed.path
                 and not parsed.query and not parsed.fragment):
@@ -259,6 +285,7 @@ def cors_origin(headers: Any, path: str, *, compose_map_path: str,
             parsed = urllib.parse.urlsplit(origin)
             requested = urllib.parse.urlsplit("//" + headers.get("Host", ""))
             if (parsed.scheme in {"http", "https"} and parsed.hostname
+                    and not requested.username and not requested.password
                     and parsed.hostname == requested.hostname and not parsed.username
                     and not parsed.password and not parsed.path and not parsed.query
                     and not parsed.fragment):
@@ -276,21 +303,32 @@ def same_origin(headers: Any) -> bool:
     try:
         parsed = urllib.parse.urlsplit(origin)
         requested = urllib.parse.urlsplit("//" + host)
-        return (parsed.scheme in {"http", "https"}
+        return (bool(host)
+                and parsed.scheme in {"http", "https"}
+                and bool(parsed.hostname)
                 and parsed.hostname == requested.hostname
                 and parsed.port == requested.port
                 and not parsed.username and not parsed.password
+                and not requested.username and not requested.password
                 and not parsed.path and not parsed.query and not parsed.fragment)
     except ValueError:
         return False
+
+
+def extract_bearer_token(headers: Any) -> str:
+    auth = str(headers.get("Authorization", "") or "")
+    scheme, sep, rest = auth.strip().partition(" ")
+    if sep and scheme.lower() == "bearer":
+        return rest.strip()
+    return ""
 
 
 def auth_kind(headers: Any, *, admin_token_fn: Callable[[], str],
               valid_session_fn: Callable[[str, str], bool],
               session_cookie: str = SESSION_COOKIE) -> str:
     token = admin_token_fn()
-    auth = headers.get("Authorization", "")
-    if auth.startswith("Bearer ") and safe_equal(auth[7:].strip(), token):
+    bearer = extract_bearer_token(headers)
+    if bearer and safe_equal(bearer, token):
         return "bearer"
     cookie_header = headers.get("Cookie", "")
     for part in cookie_header.split(";"):

@@ -362,9 +362,10 @@ class P0P1BackendTests(unittest.TestCase):
         # /api/docker-icon?source=docker 透传给 docker-icon-manager
         mgr_patch = Mock(icon_bytes=Mock(return_value=b"\x89PNGdata"))
         h2 = _handler(path="/api/docker-icon")
-        with patch.object(server._patch, "get", side_effect=lambda pid: mgr_patch if pid == "docker-icon-manager" else None):
+        with patch.object(server._patch, "get", side_effect=lambda pid: mgr_patch if pid == "docker-icon-manager" else None), \
+             patch.object(h2, "_auth_kind", return_value=""):
             h2._api("GET", "/api/docker-icon", {"source": "docker", "name": "nginx"})
-        mgr_patch.icon_bytes.assert_called_once_with("docker", "nginx")
+        mgr_patch.icon_bytes.assert_called_once_with("docker", "nginx", cache_only=True)
         self.assertEqual(h2._send.call_args.args[0], 200)
 
         # DELETE /api/backups/<encoded> 正确 unquote 且拒绝多余路径

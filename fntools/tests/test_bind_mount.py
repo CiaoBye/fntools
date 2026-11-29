@@ -211,9 +211,10 @@ class BindMountTests(unittest.TestCase):
             h.json = Mock()
             h._send = Mock()
             with patch.object(server._patch, "get",
-                              side_effect=lambda pid: mgr_patch if pid == "docker-icon-manager" else None):
+                              side_effect=lambda pid: mgr_patch if pid == "docker-icon-manager" else None), \
+                 patch.object(h, "_auth_kind", return_value=""):
                 h._api("GET", "/api/docker-icon", {"source": src_kind, "name": "item-1"})
-            mgr_patch.icon_bytes.assert_called_once_with(src_kind, "item-1")
+            mgr_patch.icon_bytes.assert_called_once_with(src_kind, "item-1", cache_only=True)
             self.assertEqual(h._send.call_args.args[0], 200)
             self.assertEqual(h._send.call_args.kwargs["extra"]["Cache-Control"], "no-cache")
 
