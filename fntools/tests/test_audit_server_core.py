@@ -721,6 +721,7 @@ class DeployPackageCheckTests(unittest.TestCase):
         text = deploy_path.read_text(encoding="utf-8")
         self.assertIn("--install", text)
         self.assertIn("appcenter-cli install-local", text)
+        self.assertIn("TRIM_PKGVAR=", text, "远程测试必须注入隔离的 TRIM_PKGVAR，避免污染宿主数据目录")
         res = subprocess.run(["bash", "-n", str(deploy_path)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
 

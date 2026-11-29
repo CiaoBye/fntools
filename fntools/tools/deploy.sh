@@ -102,7 +102,8 @@ step "在 NAS 上运行测试"
 run_test() {
     local name="$1" cmd="$2"
     local out
-    if out=$(ssh "$HOST" "cd '${REMOTE_DIR}' && export PYTHONDONTWRITEBYTECODE=1 && ${cmd} 2>&1"); then
+    # 为每个远端测试套件注入独立临时 TRIM_PKGVAR，防止回落创建或污染 /vol1/@appdata/fntools
+    if out=$(ssh "$HOST" "tdir=\$(mktemp -d /tmp/fntools-test-XXXXXXXX); trap 'rm -rf -- \"\$tdir\"' EXIT; cd '${REMOTE_DIR}' && export PYTHONDONTWRITEBYTECODE=1 TRIM_PKGVAR=\"\$tdir\" && ${cmd} 2>&1"); then
         local n
         n=$(echo "$out" | grep -oE '[0-9]+ 通过' | tail -1 | grep -oE '^[0-9]+' || echo "?")
         if [ "$n" = "?" ]; then
