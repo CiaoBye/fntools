@@ -8,6 +8,7 @@
 #   bash tools/deploy.sh              # 打包并下载到本地
 #   bash tools/deploy.sh --verify     # 额外验证 NAS 上的安装版本与运行状态
 #   bash tools/deploy.sh --install    # 打包后自动在 NAS 上通过 appcenter-cli 原地安装/升级并验证
+#   bash tools/deploy.sh --release    # 打包后通过 gh release 上传 fntools.fpk 到 GitHub Releases（可与 --install 组合）
 #
 # 环境变量：
 #   FNTOOLS_SSH_HOST   SSH 别名（默认 fnos）
@@ -22,12 +23,14 @@ STAGE_DIR=""
 LOCAL_FPK="${ROOT}/../fntools.fpk"
 VERIFY=0
 INSTALL=0
+RELEASE=0
 
 for arg in "$@"; do
     case "$arg" in
         --verify) VERIFY=1 ;;
         --install) INSTALL=1; VERIFY=1 ;;
-        *) echo "未知参数：$arg（支持 --verify / --install）"; exit 2 ;;
+        --release) RELEASE=1 ;;
+        *) echo "未知参数：$arg（支持 --verify / --install / --release）"; exit 2 ;;
     esac
 done
 
@@ -268,6 +271,36 @@ if [ "${VERIFY}" -eq 1 ]; then
     fi
 fi
 
+# ---- 7.5 可选的发布到 GitHub Releases ---------------------------------------
+if [ "${RELEASE}" -eq 1 ]; then
+    step "发布 fntools.fpk 到 GitHub Releases"
+    if ! command -v gh >/dev/null 2>&1; then
+        bad "未安装 GitHub CLI (gh)，无法自动发布 Release"
+        exit 1
+    fi
+    TAG="v${VERSION}"
+    NOTES_FILE="$(mktemp /tmp/fntools-release-notes-XXXXXXXX.md)"
+    python3 - "${ROOT}/../CHANGELOG.md" "${VERSION}" "${NOTES_FILE}" <<'PY'
+import re, sys
+changelog_path, ver, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(changelog_path, encoding="utf-8").read()
+pat = re.compile(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+m = pat.search(text)
+body = m.group(1).strip() if m else f"FnTools {ver} 发布安装包。"
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write(body + "\n")
+PY
+    if gh release view "${TAG}" >/dev/null 2>&1; then
+        gh release upload "${TAG}" "${LOCAL_FPK}" --clobber
+        gh release edit "${TAG}" --title "FnTools ${TAG}" --notes-file "${NOTES_FILE}" >/dev/null
+        ok "已更新现有 Release ${TAG} 并覆盖上传 fntools.fpk"
+    else
+        gh release create "${TAG}" "${LOCAL_FPK}" --title "FnTools ${TAG}" --notes-file "${NOTES_FILE}"
+        ok "已创建 Release ${TAG} 并上传 fntools.fpk"
+    fi
+    rm -f "${NOTES_FILE}"
+fi
+
 # ---- 8. 指引 ---------------------------------------------------------------
 step "下一步"
 if [ "${INSTALL}" -eq 1 ]; then
@@ -285,6 +318,13 @@ else
     2. 选择文件：${LOCAL_FPK}
     3. 安装/升级完成后运行自检：
           ssh ${HOST} 'python3 /usr/local/apps/@appcenter/fntools/server/bin/fntools doctor'
+EOF
+fi
+if [ "${RELEASE}" -eq 0 ]; then
+    cat <<EOF
+
+  如需发布安装包到 GitHub Releases（不进入 Git 历史）：
+        bash tools/deploy.sh --release
 EOF
 fi
 echo

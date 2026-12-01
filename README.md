@@ -59,7 +59,7 @@ fntools/
 
 ## 安装
 
-1. 下载 `fntools.fpk`
+1. 前往 [GitHub Releases](https://github.com/CiaoBye/fntools/releases/latest) 下载最新版 `fntools.fpk`
 2. 飞牛 **应用中心 → 左下角「手动安装」** → 选择该文件
 3. 安装后桌面出现「飞牛工具箱」图标
 
@@ -393,6 +393,9 @@ bash tools/deploy.sh --verify
 
 # 全自动发布：完成测试、打包与下载后，直接通过 NAS 官方 appcenter-cli install-local 原地升级并验证健康
 bash tools/deploy.sh --install
+
+# 将打包好的 fntools.fpk 上传到 GitHub Releases（.fpk 不纳入 Git 源码追踪；可与 --install 组合）
+bash tools/deploy.sh --install --release
 ```
 
 `--install` 会直接从刚通过干净校验的 `fntools.fpk` 解出纯净目录交给 NAS 上的 `appcenter-cli install-local -a yes` 原地安装/升级（不含 `tests`/`tools`/缓存），并自动轮询 `/api/health` 核验运行版本与 `manifest` 一致。也可随时在飞牛应用中心「手动安装」本地生成的 `fntools.fpk`。安装后可用 `fntools doctor` 做环境自检。

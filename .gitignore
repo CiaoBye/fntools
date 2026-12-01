@@ -26,7 +26,5 @@ tmp/
 *.log
 *.tmp
 
-# 注意：fntools.fpk 是发布产物，体积约 370KB。
-# 为了让用户能直接下载安装包，此处**刻意不忽略**；
-# 若将来仓库变大或改用 Release 分发，可取消下一行注释。
-# fntools.fpk
+# fntools.fpk 改为通过 GitHub Releases 分发，不再纳入 Git 源码追踪
+fntools.fpk
