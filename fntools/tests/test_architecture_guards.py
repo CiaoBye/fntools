@@ -191,8 +191,8 @@ class ArchitectureGuardsTest(unittest.TestCase):
                                 "（patches 层不得反向导入 server* 入口层）"
                             )
 
-                # 禁止 core/* 使用 sys.modules.get(...) / sys.modules[...] / importlib.import_module(...) 反射绕过分层
-                if layer == "core" and isinstance(node, ast.Call):
+                # 禁止 core 反射绕过分层，禁止补丁在运行时通过 sys.modules.get 查找其他补丁
+                if layer in ("core", "patches") and isinstance(node, ast.Call):
                     func = node.func
                     if isinstance(func, ast.Attribute) and func.attr == "get":
                         val = func.value
@@ -201,11 +201,12 @@ class ArchitectureGuardsTest(unittest.TestCase):
                             if node.args and isinstance(node.args[0], ast.Constant) \
                                     and isinstance(node.args[0].value, str):
                                 probed = node.args[0].value
-                                if probed.startswith(("patches", "clients", "server")):
+                                forbidden = ("patches", "clients", "server") if layer == "core" else ("patches",)
+                                if probed.startswith(forbidden):
                                     violations.append(
-                                        f"{rel}:{node.lineno} 禁止通过 sys.modules.get({probed!r}) 反射窥探上层模块"
+                                        f"{rel}:{node.lineno} 禁止通过 sys.modules.get({probed!r}) 反射查找模块"
                                     )
-                    if isinstance(func, ast.Attribute) and func.attr == "import_module" \
+                    if layer == "core" and isinstance(func, ast.Attribute) and func.attr == "import_module" \
                             and rel != "core/patch.py":
                         if node.args and isinstance(node.args[0], ast.Constant) \
                                 and isinstance(node.args[0].value, str) \

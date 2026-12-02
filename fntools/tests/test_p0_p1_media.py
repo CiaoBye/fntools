@@ -237,7 +237,7 @@ class VideoAndMusicPatchHardeningTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(dir=_TMP))
         (d / "static").mkdir()
         js = d / "static" / danmaku.SCRIPT_NAME
-        js.write_text("x", encoding="utf-8")
+        js.write_text(danmaku.script_source(), encoding="utf-8")
         dp = danmaku.DanmakuPatch()
         ctx = _patch.PatchContext(settings={"media_web_html": str(d / "missing.html")})
         # Override _files to point to missing html + existing js
@@ -331,8 +331,8 @@ class VideoAndMusicPatchHardeningTests(unittest.TestCase):
     def test_music_align_noop_clears_stale_enabled_state(self):
         align = mf.MusicArtistAlign()
         fake_state = {"enabled": True, "message": align._NOOP_MESSAGE}
-        with patch.object(mf._svc, "_find_music_db", return_value=Path("/tmp/x.db")), \
-                patch.object(mf._svc, "get_album_artist_stats", return_value={"album_artists_count": 2, "guest_artists_count": 0}), \
+        with patch.object(mf._music_service(), "_find_music_db", return_value=Path("/tmp/x.db")), \
+                patch.object(mf._music_service(), "get_album_artist_stats", return_value={"album_artists_count": 2, "guest_artists_count": 0}), \
                 patch.object(mf, "_align_journal", return_value=(False, False)), \
                 patch.object(mf._store, "patch_state", side_effect=lambda _: dict(fake_state)), \
                 patch.object(mf._store, "set_patch_state", side_effect=lambda _, **kw: fake_state.update(kw)):

@@ -1,7 +1,7 @@
 """飞牛音乐专辑艺术家净化（合唱归并）与逐行可逆还原。"""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import logging
 import sqlite3
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from core import backup as _backup
-from patches._music.common import connect_ro
+from patches._music.common import connect_ro, connect_rw
 
 logger = logging.getLogger("FnTools.MusicArtistEnhancer")
 
@@ -18,13 +18,10 @@ def align_journal_status(db_path: Path | None) -> tuple[bool, bool]:
     """返回 (是否有可还原的逐行净化记录, 是否残留旧版全表快照)。"""
     if not db_path:
         return False, False
-    try:
-        with closing(connect_ro(db_path, timeout=5.0)) as conn:
-            names = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-                "('_fntools_align_journal', '_fntools_backup_track_artist')")}
-    except sqlite3.Error:
-        return False, False
+    with closing(connect_ro(db_path, timeout=5.0)) as conn:
+        names = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('_fntools_align_journal', '_fntools_backup_track_artist')")}
     return "_fntools_align_journal" in names, "_fntools_backup_track_artist" in names
 
 
@@ -115,15 +112,24 @@ def require_identity(cur: sqlite3.Cursor, table: str, identity: dict) -> None:
         raise ValueError(f"{table} 记录身份已变化，保留待还原记录")
 
 
+@contextmanager
+def _write_transaction(db_path: Path):
+    with closing(connect_rw(db_path, row_factory=sqlite3.Row)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn.cursor()
+            conn.execute("COMMIT")
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+
+
 def align_album_artists(db_path: Path | None, write_lock: Any) -> dict:
     """只记录并改动本次涉及的行，之后新增的媒体库数据不属于还原范围。"""
     if not db_path:
         raise RuntimeError("未检测到飞牛音乐数据库")
 
-    with _backup.OPERATIONS, write_lock, closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        conn.execute("BEGIN IMMEDIATE")
+    with _backup.OPERATIONS, write_lock, _write_transaction(db_path) as cur:
         cur.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
                        AND name = '_fntools_align_journal' LIMIT 1""")
         if cur.fetchone():
@@ -258,7 +264,6 @@ def align_album_artists(db_path: Path | None, write_lock: Any) -> dict:
         cur.execute("SELECT COUNT(*) FROM _fntools_align_journal")
         if cur.fetchone()[0] == 0:
             cur.execute("DROP TABLE _fntools_align_journal")
-        conn.commit()
         cur.execute("SELECT COUNT(*) FROM artist")
         return {
             "ok": True,
@@ -274,9 +279,7 @@ def revert_album_artists(db_path: Path | None, write_lock: Any) -> dict:
     if not db_path:
         raise RuntimeError("未检测到飞牛音乐数据库")
 
-    with _backup.OPERATIONS, write_lock, closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
+    with _backup.OPERATIONS, write_lock, _write_transaction(db_path) as cur:
         cur.execute("""SELECT name FROM sqlite_master WHERE type='table'
                        AND name IN ('_fntools_align_journal', '_fntools_backup_track_artist')""")
         tables = {r[0] for r in cur.fetchall()}
@@ -288,7 +291,6 @@ def revert_album_artists(db_path: Path | None, write_lock: Any) -> dict:
                 }
             return {"ok": False, "error": "未发现待还原的歌手对齐记录"}
 
-        conn.execute("BEGIN IMMEDIATE")
         cur.execute("SELECT kind, row_key, before_json, after_json FROM _fntools_align_journal")
         entries = [(r["kind"], r["row_key"], json.loads(r["before_json"]),
                     json.loads(r["after_json"])) for r in cur.fetchall()]
@@ -381,7 +383,6 @@ def revert_album_artists(db_path: Path | None, write_lock: Any) -> dict:
         pending = cur.fetchone()[0]
         if pending == 0:
             cur.execute("DROP TABLE _fntools_align_journal")
-        conn.commit()
         cur.execute("SELECT COUNT(*) FROM artist")
         return {
             "ok": pending == 0,

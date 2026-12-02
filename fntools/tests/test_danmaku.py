@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import atexit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -48,11 +50,14 @@ class BaseUrlTests(unittest.TestCase):
 
 
 class StatusTests(unittest.TestCase):
+    def _open(self, **kwargs):
+        return patch.object(danmaku.urllib.request.OpenerDirector, "open", **kwargs)
+
     def _resp(self, payload: bytes):
         class R:
             def __enter__(s): return s
             def __exit__(s, *a): return False
-            def read(s, n=-1): return payload
+            def read(s, n=-1): return payload if n < 0 else payload[:n]
         return R()
 
     def test_not_configured(self):
@@ -60,30 +65,65 @@ class StatusTests(unittest.TestCase):
 
     def test_reachable_https(self):
         body = json.dumps({"success": True, "serverName": "Misaka", "version": "2.8.9"}).encode()
-        with patch.object(danmaku.urllib.request, "urlopen", return_value=self._resp(body)):
+        with self._open(return_value=self._resp(body)):
             res = misaka_status({"danmaku_url": URL})
         self.assertTrue(res["reachable"] and res["https"])
 
     def test_http_is_flagged(self):
         body = json.dumps({"success": True, "version": "1"}).encode()
-        with patch.object(danmaku.urllib.request, "urlopen", return_value=self._resp(body)):
+        with self._open(return_value=self._resp(body)):
             res = misaka_status({"danmaku_url": "http://h:7768/api/v1/t"})
         self.assertTrue(res["reachable"])
         self.assertFalse(res["https"])
         self.assertIn("HTTPS 页面无法使用", res["message"])
 
     def test_rejected_and_garbage(self):
-        with patch.object(danmaku.urllib.request, "urlopen",
-                          return_value=self._resp(b'{"success": false}')):
+        with self._open(return_value=self._resp(b'{"success": false}')):
             self.assertFalse(misaka_status({"danmaku_url": URL})["reachable"])
-        with patch.object(danmaku.urllib.request, "urlopen", return_value=self._resp(b"<html>")):
+        with self._open(return_value=self._resp(b"<html>")):
             self.assertIn("不是有效 JSON", misaka_status({"danmaku_url": URL})["message"])
 
     def test_network_error_does_not_leak_url(self):
-        with patch.object(danmaku.urllib.request, "urlopen", side_effect=OSError("boom tok123")):
+        with self._open(side_effect=OSError("boom tok123")):
             res = misaka_status({"danmaku_url": URL})
         self.assertFalse(res["reachable"])
         self.assertNotIn("tok123", json.dumps(res, ensure_ascii=False))
+
+    def test_oversize_json_is_rejected_even_if_the_allowed_prefix_is_valid(self):
+        prefix = b'{"success":true}'
+        valid_at_limit = prefix.ljust(danmaku.MAX_STATUS_BYTES)
+        with self._open(return_value=self._resp(valid_at_limit)):
+            self.assertTrue(misaka_status({"danmaku_url": URL})["reachable"])
+        with self._open(return_value=self._resp(valid_at_limit + b" ")):
+            res = misaka_status({"danmaku_url": URL})
+        self.assertFalse(res["reachable"])
+        self.assertIn("超过大小限制", res["message"])
+
+    def test_same_origin_redirect_is_not_followed(self):
+        requests = []
+
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "/second")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Redirect) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/api/v1/tok123"
+                res = misaka_status({"danmaku_url": url})
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertFalse(res["reachable"])
+        self.assertEqual(res["message"], "御坂返回 HTTP 302")
+        self.assertEqual(requests, ["/api/v1/tok123/api/v2/version"])
 
 
 class InjectTests(unittest.TestCase):
@@ -95,6 +135,7 @@ class InjectTests(unittest.TestCase):
         self.js = self.dir / "static" / SCRIPT_NAME
         self.cfg = self.dir / "static" / CONFIG_NAME
         self.patch = DanmakuPatch()
+        _store.set_patch_state(self.patch.meta.id, enabled=False, backup_id=None, rollback_pending=False)
 
     def ctx(self, **extra):
         ctx = _patch.build_ctx(self.patch, with_backup=True)
@@ -139,6 +180,15 @@ class InjectTests(unittest.TestCase):
         self.assertEqual(self.html.read_text(encoding="utf-8"), INDEX)
         self.assertFalse(self.js.exists() or self.cfg.exists())
         self.assertTrue(self.patch.residue_free(self.ctx()))
+
+    def test_revert_preserves_untracked_content_not_matching_generated_files(self):
+        self.patch.apply(self.ctx())
+        self.js.write_text("untracked external script", encoding="utf-8")
+        rev = self.patch.revert(self.ctx())
+        self.assertTrue(rev.ok)
+        self.assertEqual(self.html.read_text(encoding="utf-8"), INDEX)
+        self.assertEqual(self.js.read_text(encoding="utf-8"), "untracked external script")
+        self.assertFalse(self.cfg.exists())
 
     def test_apply_requires_configured_url(self):
         res = self.patch.apply(self.ctx(danmaku_url=""))
@@ -192,6 +242,72 @@ class InjectTests(unittest.TestCase):
             self.assertTrue(off.ok, off.message)
         self.assertEqual(self.html.read_text(encoding="utf-8"), INDEX)
         self.assertFalse(self.js.exists() or self.cfg.exists())
+        self.assertTrue(self.patch.residue_free(self.ctx()))
+
+    def test_disable_rolls_back_static_files_and_retains_only_html_drift(self):
+        original_cfg = b"original config owned by another tool"
+        self.cfg.write_bytes(original_cfg)
+        settings = {"media_web_html": str(self.html), "danmaku_url": URL}
+        with patch.object(_store.CONFIG, "all", return_value=settings):
+            on = _patch.enable(self.patch)
+            self.assertTrue(on.ok, on.message)
+            written_cfg = self.cfg.read_bytes()
+            self.cfg.write_bytes(b"external edit since enable")
+            self.html.write_text(self.html.read_text().replace("root", "updated-root"))
+            alias = self.dir / "alias"
+            alias.symlink_to(self.dir, target_is_directory=True)
+            settings["media_web_html"] = str(alias / self.html.name)
+
+            off = _patch.disable(self.patch)
+            self.assertFalse(off.ok)
+            self.assertIn("保留其他补丁改动1", off.message)
+            self.assertTrue(_store.patch_state(self.patch.meta.id)["rollback_pending"])
+            self.assertEqual(self.cfg.read_bytes(), b"external edit since enable")
+            self.assertFalse(self.js.exists())
+            self.assertEqual(self.html.read_text(), INDEX.replace("root", "updated-root"))
+
+            self.cfg.write_bytes(written_cfg)
+            retry = _patch.disable(self.patch)
+            self.assertTrue(retry.ok, retry.message)
+            self.assertFalse(_store.patch_state(self.patch.meta.id)["rollback_pending"])
+        self.assertEqual(self.cfg.read_bytes(), original_cfg)
+        self.assertFalse(self.js.exists())
+        self.assertEqual(self.html.read_text(), INDEX.replace("root", "updated-root"))
+
+    def test_disable_preserves_edits_to_new_static_files(self):
+        settings = {"media_web_html": str(self.html), "danmaku_url": URL}
+        with patch.object(_store.CONFIG, "all", return_value=settings):
+            on = _patch.enable(self.patch)
+            self.assertTrue(on.ok, on.message)
+            self.js.write_bytes(b"external script edit")
+            self.cfg.write_bytes(b"external config edit")
+            off = _patch.disable(self.patch)
+        self.assertFalse(off.ok)
+        self.assertEqual(self.js.read_bytes(), b"external script edit")
+        self.assertEqual(self.cfg.read_bytes(), b"external config edit")
+        self.assertEqual(self.html.read_text(), INDEX)
+        self.assertTrue(_store.patch_state(self.patch.meta.id)["rollback_pending"])
+
+    def test_repeated_disable_keeps_restored_config_through_path_alias(self):
+        original_settings = {"media_web_html": str(self.html), "danmaku_url": URL}
+        later_settings = {**original_settings, "danmaku_url": "https://other.test/api/v1/token"}
+        original_config = config_json(later_settings)
+        self.cfg.write_text(original_config)
+        with patch.object(_store.CONFIG, "all", return_value=original_settings):
+            on = _patch.enable(self.patch)
+        self.assertTrue(on.ok, on.message)
+        with patch.object(_store.CONFIG, "all", return_value=later_settings):
+            off = _patch.disable(self.patch)
+        self.assertTrue(off.ok, off.message)
+        self.assertEqual(self.cfg.read_text(), original_config)
+
+        alias = self.dir / "alias"
+        alias.symlink_to(self.dir, target_is_directory=True)
+        later_settings["media_web_html"] = str(alias / self.html.name)
+        with patch.object(_store.CONFIG, "all", return_value=later_settings):
+            retry = _patch.disable(self.patch)
+        self.assertTrue(retry.ok, retry.message)
+        self.assertEqual(self.cfg.read_text(), original_config)
 
     def test_handle_request_only_exposes_status(self):
         with patch.object(danmaku, "misaka_status", return_value={"reachable": True}):

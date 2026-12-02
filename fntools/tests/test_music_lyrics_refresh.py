@@ -241,18 +241,66 @@ class TestLocalLyricsStore(unittest.TestCase):
         self.assertFalse(self.db.exists())
 
     def test_partial_failure_is_compensated_after_durable_backup(self):
-        original = self.store._write_content
+        connect = self.store._connect
+        write_content = self.store._write_content
+        backup = self.store._backup
+        begins = []
+
+        def track_locks(path, readonly=False):
+            conn = connect(path, readonly=readonly)
+            if not readonly:
+                conn.set_trace_callback(lambda sql: begins.append(path.name) if sql == "BEGIN IMMEDIATE" else None)
+            return conn
+
+        def save_backup(plan):
+            with database(self.db) as contender:
+                contender.execute("PRAGMA busy_timeout=0")
+                contender.execute("BEGIN IMMEDIATE")
+            return backup(plan)
+
         def write(conn, change, before, after):
             self.assertTrue(list((self.root / "backups").glob("*.json")))
+            with database(self.db) as contender:
+                contender.execute("PRAGMA busy_timeout=0")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                    contender.execute("BEGIN IMMEDIATE")
             if change["source"] == 2 and after == "new":
                 raise sqlite3.OperationalError("injected failure")
-            original(conn, change, before, after)
-        with patch.object(self.store, "_write_content", side_effect=write):
-            result = self.store.apply(self.plan())
+            write_content(conn, change, before, after)
+
+        plan = self.plan()
+        plan["changes"].reverse()
+        with (patch.object(self.store, "_connect", side_effect=track_locks),
+              patch.object(self.store, "_backup", side_effect=save_backup),
+              patch.object(self.store, "_write_content", side_effect=write)):
+            result = self.store.apply(plan)
+        self.assertEqual(begins, ["music.db", "lyric-00.db", "lyric-01.db", "lyric-00.db"])
         self.assertEqual(result["updated"], 0)
         self.assertTrue(result["recovered"])
         self.assertTrue(result["backup"])
         self.assertEqual((self.content(0), self.content(1)), (b"old", b"old"))
+
+    def test_failed_restore_reapplies_committed_change_under_main_write_lock(self):
+        result = self.store.apply(self.plan())
+        write_content = self.store._write_content
+
+        def write(conn, change, before, after):
+            if after == "new":
+                with database(self.db) as contender:
+                    contender.execute("PRAGMA busy_timeout=0")
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                        contender.execute("BEGIN IMMEDIATE")
+            if change["source"] == 2 and after == "old":
+                raise sqlite3.OperationalError("injected restore failure")
+            write_content(conn, change, before, after)
+
+        with patch.object(self.store, "_write_content", side_effect=write):
+            restored = self.store.restore(result["backup"])
+        self.assertEqual(restored["updated"], 0)
+        self.assertTrue(restored["recovered"])
+        self.assertTrue(any("歌词回滚失败" in issue for issue in restored["issues"]))
+        self.assertEqual(self.content(0), "[00:01.00]新内嵌".encode())
+        self.assertEqual(self.content(1), "[00:01.00]新外置".encode())
 
     def test_compensation_failure_reports_remaining_update(self):
         original = self.store._write_content
@@ -268,10 +316,21 @@ class TestLocalLyricsStore(unittest.TestCase):
         self.assertEqual(self.content(1), b"old")
 
     def test_backup_failure_prevents_any_write(self):
-        with patch.object(self.store, "_backup", side_effect=OSError("disk full")):
+        with patch("patches.music_lyrics_refresh._fs.fsync_dir", side_effect=OSError("disk full")):
             result = self.store.apply(self.plan())
         self.assertEqual(result["updated"], 0)
+        self.assertIsNone(result["backup"])
+        self.assertTrue(any("歌词备份写入失败" in issue and "disk full" in issue for issue in result["issues"]))
+        self.assertEqual(list((self.root / "backups").iterdir()), [])
         self.assertEqual((self.content(0), self.content(1)), (b"old", b"old"))
+
+    def test_malformed_backup_reports_read_failure(self):
+        backup = self.root / "bad-lyrics-backup.json"
+        backup.write_text("[]", encoding="utf-8")
+        result = self.store.restore(backup)
+        self.assertEqual(result["updated"], 0)
+        self.assertEqual(result["backup"], str(backup))
+        self.assertIn("歌词备份读取失败", result["issues"][0])
 
 
 if __name__ == "__main__":

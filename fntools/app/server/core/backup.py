@@ -48,10 +48,6 @@ def _now() -> str:
     return _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _mode_str(path: Path) -> str:
-    return oct(path.stat().st_mode & 0o7777)
-
-
 def _blob_digest(path: Path) -> str | None:
     try:
         return sha256_file(path)
@@ -137,12 +133,13 @@ class BackupRecord:
         _save(self.path, self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        return d
+        return asdict(self)
 
     @classmethod
     def load(cls, path: Path) -> "BackupRecord":
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("备份记录必须为 JSON 对象")
         raw.setdefault("phase", "committed" if raw.get("applied") else "pending")
         if not raw.get("created_ns"):
             # Freeze legacy fallback when this record is next saved, so a
@@ -324,8 +321,8 @@ class BackupManager:
         return self.record
 
     @operation_locked
-    def rollback(self, *, force: bool = False,
-                 retain_if: Any = None) -> dict[str, Any]:
+    def rollback(self, *, force: bool = False, retain_if: Any = None,
+                 by_id: dict[str, BackupRecord] | None = None) -> dict[str, Any]:
         """按登记逆序还原所有路径。
 
         retain_if(item, path) 返回 True 时，发生漂移的文件保持现状并视为已完成：
@@ -333,7 +330,7 @@ class BackupManager:
         """
         result = {"restored": [], "removed": [], "skipped": [], "errors": [],
                   "retained": []}
-        records, error = self._rollback_chain()
+        records, error = self._rollback_chain(by_id)
         if error:
             result["errors"].append({"path": "", "error": error})
             return result
@@ -348,8 +345,8 @@ class BackupManager:
                 record.save()
         return result
 
-    def _rollback_chain(self) -> tuple[list[BackupRecord], str]:
-        if self.record.path.exists():
+    def _rollback_chain(self, by_id: dict[str, BackupRecord] | None = None) -> tuple[list[BackupRecord], str]:
+        if by_id is None and self.record.path.exists():
             self.record = BackupRecord.load(self.record.path)
         # 停用事务须继续恢复「启用」的原始快照，否则会把已停用的补丁装回来。
         records = [self.record]
@@ -360,7 +357,9 @@ class BackupManager:
                 return records, "停用事务缺少原始恢复点，请重试停用对应补丁"
             if source_id in visited:
                 return records, "停用事务的原始恢复点引用形成循环，请检查备份记录"
-            source = find_record(source_id)
+            if by_id is None:
+                by_id = {rec.backup_id: rec for rec in list_records()}
+            source = by_id.get(source_id)
             if source is None:
                 return records, "停用事务缺少原始恢复点，请重试停用对应补丁"
             records.append(source)
@@ -619,20 +618,13 @@ def scan_records() -> tuple[list[BackupRecord], list[dict[str, str]]]:
     corrupt: list[dict[str, str]] = []
     for f in sorted(env.BACKUP_DIR.glob("*.json")):
         try:
-            out.append(BackupRecord.load(f))
-        except (OSError, ValueError, TypeError) as exc:
+            rec = BackupRecord.load(f)
+            if rec.backup_id != f.stem:
+                raise ValueError("备份 ID 与文件名不符")
+            out.append(rec)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
             corrupt.append({"path": str(f), "backup_id": f.stem, "error": f"备份记录损坏或不可读：{exc}"})
-    # Legacy records lack nanoseconds. Their original timestamp plus mtime is
-    # preferable to random UUID order for records created within the same second.
-    def order(rec):
-        if rec.created_ns:
-            return rec.created_ns
-        try:
-            seconds = _dt.datetime.strptime(rec.created_at, "%Y-%m-%d %H:%M:%S").timestamp()
-            return int(seconds * 1_000_000_000) + rec.path.stat().st_mtime_ns % 1_000_000_000
-        except (ValueError, OSError):
-            return 0
-    return sorted(out, key=order, reverse=True), corrupt
+    return sorted(out, key=lambda rec: rec.created_ns, reverse=True), corrupt
 
 
 def list_records() -> list[BackupRecord]:
@@ -668,14 +660,14 @@ def rollback_record(backup_id: str, *, force: bool = False) -> dict[str, Any] | 
 @operation_locked
 def rollback_all(force: bool = False) -> list[dict[str, Any]]:
     """一键回滚：按时间逆序还原所有尚未回滚的补丁，并显式暴露不可读的坏记录。"""
-    results = []
     records, corrupt = scan_records()
+    by_id = {rec.backup_id: rec for rec in records}
+    reconcile_superseded(by_id=by_id)
+    results = []
     for rec in records:
-        # A cleanup intent may have completed its source earlier in this loop.
-        rec = find_record(rec.backup_id) or rec
         if rec.reverted:
             continue
-        res = BackupManager.for_record(rec).rollback(force=force)
+        res = BackupManager.for_record(rec).rollback(force=force, by_id=by_id)
         res["backup_id"] = rec.backup_id
         res["patch_id"] = rec.patch_id
         results.append(res)
@@ -693,20 +685,29 @@ def rollback_all(force: bool = False) -> list[dict[str, Any]]:
 
 
 @operation_locked
-def retire_superseded(patch_id: str, keep_id: str | None) -> int:
+def retire_superseded(patch_id: str, keep_id: str | None, *,
+                      by_id: dict[str, BackupRecord] | None = None) -> int:
     """把同一补丁中已被 keep_id 取代的未回滚记录标记为已退役。
 
     重新应用补丁时，状态只引用当前恢复点；旧记录的「原文」是中间注入状态
     或已被应用升级换掉的旧资源，保留为未回滚会让一键回滚/卸载误还原旧文件。
     """
-    if not keep_id or find_record(keep_id) is None:
+    if not keep_id:
+        return 0
+    if by_id is None:
+        by_id = {rec.backup_id: rec for rec in list_records()}
+    keep = by_id.get(keep_id)
+    if (not keep or keep.patch_id != patch_id or keep.reverted or not keep.items
+            or not keep.applied or keep.phase != "committed" or not str(keep.reason or "").startswith("apply ")):
         return 0
     count = 0
-    for rec in list_records():
+    for rec in by_id.values():
         # 只处理补丁启用事务产生的记录；封面更换等功能性操作的恢复点各自独立。
-        if (rec.patch_id != patch_id or rec.backup_id == keep_id or
-                rec.reverted or not rec.applied or
-                not str(rec.reason or "").startswith("apply ")):
+        if (rec.patch_id != patch_id or rec.backup_id == keep_id or rec.reverted
+                or not rec.applied or rec.phase != "committed"
+                or not str(rec.reason or "").startswith("apply ")
+                or rec.meta.get("recovery_role") == "revert"
+                or (rec.created_ns >= keep.created_ns and rec.backup_id != keep.meta.get("folded_apply_id"))):
             continue
         rec.reverted = True
         rec.phase = "reverted"
@@ -720,21 +721,36 @@ def retire_superseded(patch_id: str, keep_id: str | None) -> int:
 
 
 @operation_locked
-def gc_blobs() -> int:
+def reconcile_superseded(patch_id: str | None = None, *, by_id: dict[str, BackupRecord] | None = None) -> None:
+    """以已落盘的补丁恢复点为准，完成中断后尚未执行的旧记录退役。"""
+    from . import store as _store_mod
+
+    patches = ({patch_id: _store_mod.patch_state(patch_id)} if patch_id is not None
+               else _store_mod.STATE.get("patches", {}))
+    if _store_mod.STATE.read_error or not isinstance(patches, dict):
+        return
+    for pid, state in patches.items():
+        bid = state.get("backup_id") if isinstance(state, dict) else None
+        if isinstance(bid, str) and bid:
+            if patch_id is not None and by_id is None:
+                retire_superseded(pid, bid)
+                return
+            if by_id is None:
+                by_id = {rec.backup_id: rec for rec in list_records()}
+            retire_superseded(pid, bid, by_id=by_id)
+
+
+@operation_locked
+def gc_blobs(scan: tuple[list[BackupRecord], list[dict[str, str]]] | None = None) -> int:
     """删除不再被任何备份记录引用的内容块。"""
     blob_root = env.BACKUP_DIR / "blobs"
     if not blob_root.is_dir():
         return 0
-    referenced: set[str] = set()
-    for f in env.BACKUP_DIR.glob("*.json"):
-        try:
-            rec = BackupRecord.load(f)
-        except (OSError, ValueError, TypeError) as exc:
-            _log.warn(f"读取备份记录 {f.name} 失败，已中止本次 blob 回收以防误删：{exc}", tag="backup")
-            return 0
-        for item in rec.items:
-            if item.blob and item.kind == "file":
-                referenced.add(item.blob)
+    records, corrupt = scan_records() if scan is None else scan
+    if corrupt:
+        _log.warn(f"已中止本次 blob 回收以防误删：{corrupt[0]['error']}", tag="backup")
+        return 0
+    referenced = {item.blob for rec in records for item in rec.items if item.blob and item.kind == "file"}
     removed = 0
     for blob in blob_root.glob("*/*"):
         rel = str(blob.relative_to(env.BACKUP_DIR))
@@ -755,17 +771,15 @@ def gc_blobs() -> int:
 def prune(keep_days: int = 30) -> int:
     """清理过期备份。"""
     cutoff = time.time() - keep_days * 86400
-    removed = 0
-    for rec in list_records():
-        if not rec.reverted:
-            continue
+    records, corrupt = scan_records()
+    candidates = []
+    for rec in records:
         try:
-            if rec.path.stat().st_mtime < cutoff:
-                if delete_record(rec.backup_id):
-                    removed += 1
+            if rec.reverted and rec.path.stat().st_mtime < cutoff:
+                candidates.append(rec)
         except OSError:
             continue
-    return removed
+    return _delete_records(records, corrupt, candidates)
 
 
 def walk_single_item_ancestors(
@@ -813,7 +827,7 @@ def walk_single_item_ancestors(
     return result
 
 
-def active_backup_owners() -> dict[str, str]:
+def active_backup_owners(all_records: list[BackupRecord] | None = None) -> dict[str, str]:
     """汇总所有当前仍在使用的恢复点 ID -> 所属补丁 ID（列表展示与删除校验共用）。
 
     纳入：
@@ -824,12 +838,11 @@ def active_backup_owners() -> dict[str, str]:
     from . import store as _store_mod
 
     owners: dict[str, str] = {}
-    all_records = list_records()
+    if all_records is None:
+        all_records = list_records()
     by_id = {rec.backup_id: rec for rec in all_records}
 
     def _mark_chain(start_id: str, pid: str) -> None:
-        if not start_id:
-            return
         cur_id: str | None = start_id
         seen_ids: set[str] = set()
         head: BackupRecord | None = None
@@ -872,7 +885,7 @@ def active_backup_owners() -> dict[str, str]:
     for rec in all_records:
         if rec.reverted:
             continue
-        if rec.phase in {"pending", "rollback-pending"} and rec.items:
+        if _is_interrupted(rec, patches, by_id):
             owners.setdefault(rec.backup_id, rec.patch_id)
             src_id = rec.meta.get("source_backup_id") if isinstance(rec.meta, dict) else None
             if isinstance(src_id, str) and src_id:
@@ -897,44 +910,65 @@ def in_use_by(backup_id: str) -> str | None:
         return None
     if _state_read_error():
         return "state-unreadable"
-    owners = active_backup_owners()
-    if rec.reverted:
-        # 已回滚记录若仍作为 superseded_by 链路起点被活跃指派引用，同样保护
-        sup = rec.meta.get("superseded_by") if isinstance(rec.meta, dict) else None
-        if isinstance(sup, str) and sup and backup_id in owners:
-            return owners[backup_id]
-        return None
-    return owners.get(backup_id)
+    return _record_owner(rec, active_backup_owners())
 
 
+def _record_owner(rec: BackupRecord, owners: dict[str, str]) -> str | None:
+    # 已回滚记录只在作为活跃恢复链的起点时受保护。
+    sup = rec.meta.get("superseded_by") if isinstance(rec.meta, dict) else None
+    if not rec.reverted or (isinstance(sup, str) and sup):
+        return owners.get(rec.backup_id)
+    return None
+
+
+def _is_interrupted(rec: BackupRecord, patches: Any, by_id: dict[str, BackupRecord]) -> bool:
+    if rec.reverted or not rec.items:
+        return False
+    if rec.phase in {"pending", "rollback-pending"}:
+        return True
+    state = patches.get(rec.patch_id) if isinstance(patches, dict) else None
+    bid = state.get("backup_id") if isinstance(state, dict) else None
+    current = by_id.get(bid) if isinstance(bid, str) else None
+    return bool((getattr(rec, "meta", None) or {}).get("state_handoff") and (not current or current.patch_id != rec.patch_id
+                or (rec.created_ns > current.created_ns and rec.backup_id != current.meta.get("folded_apply_id"))))
+
+
+@operation_locked
 def interrupted_records() -> list[BackupRecord]:
-    """进程中断（崩溃、断电、被 KILL）后遗留的未完成事务：有登记条目但既未提交也未回滚。"""
-    out = []
-    for rec in list_records():
-        if rec.reverted or not rec.items:
-            continue
-        if rec.phase in {"pending", "rollback-pending"}:
-            out.append(rec)
-    return out
+    """列出待回滚、未提交或已提交但尚未交接到状态文件的事务。"""
+    from . import store as _store_mod
+
+    patches = _store_mod.STATE.get("patches", {})
+    records = {r.backup_id: r for r in list_records()}
+    return [rec for rec in records.values() if _is_interrupted(rec, patches, records)]
 
 
 @operation_locked
 def delete_record(backup_id: str) -> bool:
     """删除指定的备份记录及其相关目录快照。"""
-    rec = find_record(backup_id)
-    if rec is None:
-        return False
+    records, corrupt = scan_records()
+    rec = next((r for r in records if r.backup_id == backup_id), None)
+    return bool(rec and _delete_records(records, corrupt, [rec]))
+
+
+def _delete_records(records: list[BackupRecord], corrupt: list[dict[str, str]],
+                    candidates: list[BackupRecord]) -> int:
+    removed = {rec.backup_id for rec in candidates if _delete_record_files(rec)}
+    if removed:
+        gc_blobs(([rec for rec in records if rec.backup_id not in removed], corrupt))
+    return len(removed)
+
+
+def _delete_record_files(rec: BackupRecord) -> bool:
     try:
         tree_dir = env.BACKUP_DIR / "trees" / rec.backup_id
         if tree_dir.exists():
             shutil.rmtree(tree_dir, ignore_errors=True)
-        if rec.path.exists():
-            rec.path.unlink()
-        _log.audit("backup.delete", patch=rec.patch_id, detail=f"backup_id={backup_id}")
-        gc_blobs()
+        rec.path.unlink()
+        _log.audit("backup.delete", patch=rec.patch_id, detail=f"backup_id={rec.backup_id}")
         return True
     except OSError as exc:
-        _log.error(f"删除备份记录 {backup_id} 失败：{exc}")
+        _log.error(f"删除备份记录 {rec.backup_id} 失败：{exc}")
         return False
 
 
@@ -944,12 +978,10 @@ def delete_reverted_records() -> int:
     if _state_read_error():
         _log.warn("状态文件损坏或不可读，拒绝批量清理已回滚备份记录", tag="backup")
         return 0
-    removed = 0
-    for rec in list_records():
-        if rec.reverted and not in_use_by(rec.backup_id):
-            if delete_record(rec.backup_id):
-                removed += 1
-    return removed
+    records, corrupt = scan_records()
+    owners = active_backup_owners(records)
+    candidates = [rec for rec in records if rec.reverted and not _record_owner(rec, owners)]
+    return _delete_records(records, corrupt, candidates)
 
 
 def _restore_owner(path: Path, item: BackupItem) -> None:
@@ -986,7 +1018,7 @@ def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os
     d.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(d.parent), prefix=".fntools-", suffix=".tmp")
     try:
-        with s.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+        with os.fdopen(fd, "wb") as dst_fh, s.open("rb") as src_fh:
             while chunk := src_fh.read(CHUNK):
                 dst_fh.write(chunk)
             dst_fh.flush()
@@ -997,7 +1029,7 @@ def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os
             src_st = s.stat()
             os.chmod(tmp_name, mode if mode is not None else src_st.st_mode & 0o7777)
         os.replace(tmp_name, d)
-    except OSError:
+    except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:

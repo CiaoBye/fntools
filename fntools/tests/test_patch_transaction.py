@@ -9,8 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app" / "server"))
-from core import backup, env
+from core import backup, env, store
 from core import patch as lifecycle
+
+
+class ProcessInterrupted(BaseException):
+    """Simulates abrupt process loss outside normal exception handling."""
 
 
 class FilePatch(lifecycle.Patch):
@@ -48,12 +52,14 @@ class EnableTransactionTests(unittest.TestCase):
         self.state = {}
         for obj, name, kwargs in [
             (env, "BACKUP_DIR", {"new": self.root / "backups"}),
+            (env, "DATA_ROOT", {"new": self.root}),
             (env, "ensure_dirs", {"return_value": None}),
             (lifecycle, "_log", {}),
             (backup, "_log", {}),
             (lifecycle._store.CONFIG, "all", {"return_value": {}}),
             (lifecycle._store, "patch_state", {"side_effect": lambda _: copy.deepcopy(self.state)}),
             (lifecycle._store, "set_patch_state", {"side_effect": lambda _, **values: self.state.update(values)}),
+            (store.STATE, "get", {"side_effect": lambda _, default=None: {self.worker.meta.id: self.state}}),
         ]:
             active = patch.object(obj, name, **kwargs)
             active.start()
@@ -80,6 +86,103 @@ class EnableTransactionTests(unittest.TestCase):
         self.assertEqual(self.state["backup_id"], second.backup_id)
         self.assertTrue(lifecycle.disable(self.worker).ok)
         self.assertEqual(self.target.read_text(), "new official bundle")
+
+    def replace_bundle(self):
+        old_target = self.target
+        old_target.unlink()
+        self.target = self.root / "bundle-new.js"
+        self.target.write_text("new official bundle")
+        self.worker.target = self.target
+        return old_target
+
+    def interrupt_retirement(self):
+        old_id = lifecycle.enable(self.worker).backup_id
+        old_target = self.replace_bundle()
+        retire = backup.retire_superseded
+
+        def interrupt(patch_id, keep_id):
+            if keep_id != old_id:
+                self.assertEqual(self.state["backup_id"], keep_id)
+                raise ProcessInterrupted()
+            return retire(patch_id, keep_id)
+
+        with patch.object(backup, "retire_superseded", side_effect=interrupt):
+            with self.assertRaises(ProcessInterrupted):
+                lifecycle.enable(self.worker)
+        new_id = self.state["backup_id"]
+        self.assertNotEqual(new_id, old_id)
+        self.assertFalse(backup.find_record(old_id).reverted)
+        self.assertEqual(backup.interrupted_records(), [])
+        return old_target, old_id, new_id
+
+    def test_failed_state_write_preserves_old_and_unpublished_recovery_points(self):
+        old_id = lifecycle.enable(self.worker).backup_id
+        self.replace_bundle()
+        with patch.object(store, "set_patch_state", side_effect=OSError("state disk full")):
+            with self.assertRaisesRegex(OSError, "state disk full"):
+                lifecycle.enable(self.worker)
+
+        self.assertEqual(self.state["backup_id"], old_id)
+        backup.reconcile_superseded()
+        old = backup.find_record(old_id)
+        self.assertFalse(old.reverted)
+        [unpublished] = backup.interrupted_records()
+        self.assertTrue(unpublished.applied)
+        self.assertNotEqual(old_id, unpublished.backup_id)
+        self.assertEqual(backup.in_use_by(unpublished.backup_id), self.worker.meta.id)
+
+        result = lifecycle.rollback_backup(unpublished.backup_id)
+        self.assertEqual(result["restored"], [str(self.target)])
+        self.assertEqual(self.target.read_text(), "new official bundle")
+        self.assertEqual(self.state["backup_id"], old_id)
+        self.assertFalse(backup.find_record(old_id).reverted)
+
+    def test_startup_reconciles_interrupted_handoff_with_legacy_records(self):
+        old_target, old_id, new_id = self.interrupt_retirement()
+        # Simulate a legacy active record written before the state_handoff marker.
+        active = backup.find_record(new_id)
+        active.meta.pop("state_handoff")
+        active.save()
+        backup.reconcile_superseded()
+        self.assertEqual(backup.find_record(old_id).meta["superseded_by"], new_id)
+        self.assertEqual([row["backup_id"] for row in backup.rollback_all()], [new_id])
+        self.assertFalse(old_target.exists())
+        self.assertEqual(self.target.read_text(), "new official bundle")
+
+    def test_disable_reconciles_interrupted_handoff_before_rollback(self):
+        old_target, old_id, new_id = self.interrupt_retirement()
+        self.assertTrue(lifecycle.disable(self.worker).ok)
+        self.assertEqual(backup.find_record(old_id).meta["superseded_by"], new_id)
+        self.assertTrue(backup.find_record(new_id).reverted)
+        self.assertFalse(old_target.exists())
+
+    def test_reenable_reconciles_interrupted_handoff(self):
+        _, old_id, new_id = self.interrupt_retirement()
+        self.assertEqual(lifecycle.enable(self.worker).backup_id, new_id)
+        self.assertEqual(backup.find_record(old_id).meta["superseded_by"], new_id)
+
+    def test_explicit_old_rollback_reconciles_interrupted_handoff_first(self):
+        old_target, old_id, new_id = self.interrupt_retirement()
+        result = lifecycle.rollback_backup(old_id, force=True)
+        self.assertEqual(result["restored"], [])
+        self.assertFalse(old_target.exists())
+        self.assertEqual(self.state["backup_id"], new_id)
+        self.assertEqual(self.target.read_text(), "patched")
+
+    def test_folded_record_write_before_cleanup_leaves_one_effective_recovery_point(self):
+        first = lifecycle.enable(self.worker)
+        self.worker.content = "patched v2"
+        with patch.object(backup, "delete_record", side_effect=ProcessInterrupted()):
+            with self.assertRaises(ProcessInterrupted):
+                lifecycle.enable(self.worker)
+        current = backup.find_record(first.backup_id)
+        folded_id = current.meta["folded_apply_id"]
+        self.assertFalse(backup.find_record(folded_id).reverted)
+
+        backup.reconcile_superseded()
+        self.assertEqual(backup.find_record(folded_id).meta["superseded_by"], first.backup_id)
+        self.assertTrue(lifecycle.disable(self.worker).ok)
+        self.assertEqual(self.target.read_text(), "original")
 
     def test_apply_false_restores_file(self):
         self.worker.apply_result = False

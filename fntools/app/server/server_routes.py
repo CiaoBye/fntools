@@ -160,12 +160,12 @@ def handle_restart(h: Any, query: dict, srv: Any) -> None:
     def _exit_soon() -> None:
         time.sleep(0.6)
         _log.info("服务发送 SIGTERM 以优雅退出并应用新版本", tag="version")
-        srv._graceful_shutdown_or_exit(fallback_timeout=5.0)
+        srv._request_shutdown()
 
     threading.Thread(target=_exit_soon, daemon=True, name="fntools-restart").start()
     h.json(200, {
         "ok": True,
-        "message": f"服务正在重启以加载 {disk_version}，约 5 秒后会自动恢复",
+        "message": f"服务正在重启以加载 {disk_version}，在途请求结束后将自动恢复",
         "target_version": disk_version,
     })
 
@@ -221,7 +221,7 @@ def handle_patch_action(h: Any, method: str, path: str, query: dict, srv: Any) -
         return h.json(200, {k: srv._mask(v) if k in srv.SECRET_KEYS and isinstance(v, str) else v
                             for k, v in cfg.items() if k in keys})
     if action == "logs" and method == "GET":
-        n = srv._int_arg(query.get("lines"), 100)
+        n = srv._int_arg(query.get("lines"), 100, lo=0)
         return h.json(200, {"lines": _log.tail(env.APP_LOG, n)})
     h.json(404, {"error": f"未知操作：{action}"})
 
@@ -276,12 +276,9 @@ def handle_config(h: Any, method: str, query: dict, srv: Any) -> None:
     if invalid:
         return h.json(400, {"ok": False, "invalid": invalid,
                             "error": "；".join(invalid.values())})
-    with _store.STATE_LOCK:
-        cleared = h._clear_credentials_for_new_address(updates)
-        if updates:
-            _store.CONFIG.update(updates)
+    cleared = _store.update_config(updates)
     if updates:
-        _log.audit("config.update", detail=",".join(updates.keys()))
+        _log.audit("config.update", detail=",".join([*updates, *cleared]))
     if cleared:
         _log.audit("config.credential_cleared", result="warn",
                    detail="地址已变更：" + ",".join(cleared))
@@ -358,7 +355,7 @@ def handle_rollback_all(h: Any, query: dict, srv: Any) -> None:
 
 def handle_logs(h: Any, query: dict, srv: Any) -> None:
     which = query.get("type") or "app"
-    n = srv._int_arg(query.get("lines"), 200)
+    n = srv._int_arg(query.get("lines"), 200, lo=0)
     target = env.AUDIT_LOG if which == "audit" else env.APP_LOG
     h.json(200, {"type": which, "lines": _log.tail(target, n)})
 

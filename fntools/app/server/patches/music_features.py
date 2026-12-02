@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import sqlite3
+import threading
 import re
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from typing import Any
 from core import log as _log
 from core import patch as _patch
 from core import store as _store
+from core import workers
 from core import env as _env
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 from patches._music import album_align as _album_align
@@ -36,13 +38,17 @@ METADATA_ID = "music-metadata-sync"
 ALIGN_ID = "music-artist-align"
 AUTO_REFRESH_ID = "music-auto-refresh"
 
-#: 共享实现（只用它的查询 / 写库能力，不作为补丁启停）
-_svc = MusicArtistEnhancer()
-
 #: 自动刷新检测间隔的配置键（秒），通过补丁 config_schema 声明
 AUTO_REFRESH_INTERVAL_KEY = "music_auto_refresh_interval"
 _AUTO_REFRESH_MIN_INTERVAL = 30
 _AUTO_REFRESH_MAX_INTERVAL = 24 * 3600
+
+
+def _music_service() -> MusicArtistEnhancer:
+    service = _patch.get(LOADER_ID)
+    if not isinstance(service, MusicArtistEnhancer):
+        raise RuntimeError("未找到已注册的音乐网页加载器")
+    return service
 
 
 def auto_refresh_interval() -> int:
@@ -117,7 +123,7 @@ class _MusicFeature(Patch):
     uses_web = False
 
     def _unavailable(self, ctx: PatchContext) -> PatchStatus | None:
-        if not _svc._find_music_db(ctx):
+        if not _music_service()._find_music_db(ctx):
             return PatchStatus(available=False, message="未检测到飞牛音乐数据库（请先安装飞牛音乐）")
         return None
 
@@ -134,7 +140,7 @@ class _MusicFeature(Patch):
         return result
 
     def _web_state(self, ctx: PatchContext) -> bool:
-        return bool(_svc._web_injected(ctx)[1])
+        return bool(_music_service()._web_injected(ctx)[1])
 
 
 @register
@@ -156,12 +162,13 @@ class MusicArtistCover(_MusicFeature):
         missing = self._unavailable(ctx)
         if missing:
             return missing
-        if not _svc._find_cover_root(ctx):
+        service = _music_service()
+        if not service._find_cover_root(ctx):
             return PatchStatus(available=False, message="未找到飞牛音乐官方封面目录")
         enabled = _enabled(self.meta.id)
         web_on = _setting_enabled(ctx.settings.get("inject_web_button", True))
         injected = self._web_state(ctx)
-        stats = _svc.get_artist_stats(_svc._find_music_db(ctx))
+        stats = service.get_artist_stats(service._find_music_db(ctx))
         web_missing = enabled and web_on and not injected
         return PatchStatus(
             available=True,
@@ -230,14 +237,22 @@ class MusicAutoRefresh(_MusicFeature):
     )
 
     def __init__(self):
-        # 每轮都要 stat 全库音频与歌词：间隔可配置，运行中改配置下一轮生效
-        self.watcher = MusicFileWatcher(_svc, _env.DATA_ROOT / "music-auto-refresh.json",
-                                        interval=_AUTO_REFRESH_DEFAULT_INTERVAL,
-                                        interval_provider=auto_refresh_interval)
+        self._watcher = None
+        self._watcher_lock = threading.Lock()
+
+    @property
+    def watcher(self) -> MusicFileWatcher:
+        with self._watcher_lock:
+            if self._watcher is None:
+                self._watcher = MusicFileWatcher(
+                    _music_service(), _env.DATA_ROOT / "music-auto-refresh.json",
+                    interval_provider=auto_refresh_interval, patch_id=self.meta.id,
+                )
+            return self._watcher
 
     def _token(self) -> str:
         """仅复用音乐已有的本地管理员会话，不创建、复制或记录凭据。"""
-        db = _svc._find_music_db()
+        db = _music_service()._find_music_db()
         if not db:
             return ""
         try:
@@ -280,21 +295,24 @@ class MusicAutoRefresh(_MusicFeature):
     def apply(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
             return ApplyResult(ok=True, message="预演：建立文件基线，随后自动刷新新的变更")
-        # 再次开启重新建立基线，避免把停用期间的人工编辑当成自动刷新授权。
-        if not _enabled(self.meta.id):
-            self.watcher.reset_baseline()
-        self.watcher.start(self._token)
+        # 由常驻线程按新代次重建基线，避免把停用期间的编辑当成自动刷新授权。
         return ApplyResult(ok=True, message="已开启文件变更自动刷新",
                            warnings=[] if self._token() else ["等待飞牛音乐管理员登录"])
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         if not ctx.dry_run:
+            _store.set_patch_state(self.meta.id, enabled=False)
             self.watcher.stop()
         return ApplyResult(ok=True, message="已停止自动刷新；已刷新的内容保留，歌词备份保留")
 
     def on_start(self, ctx: PatchContext) -> None:
-        if _enabled(self.meta.id):
+        self.reconcile_worker(ctx)
+
+    def reconcile_worker(self, ctx: PatchContext) -> None:
+        if workers.is_host() and _enabled(self.meta.id):
             self.watcher.start(self._token)
+        else:
+            self.watcher.signal_stop()
 
     def on_stop(self, ctx: PatchContext) -> None:
         self.watcher.stop()
@@ -319,9 +337,14 @@ class MusicArtistAlign(_MusicFeature):
         missing = self._unavailable(ctx)
         if missing:
             return missing
-        db_path = _svc._find_music_db(ctx)
-        stats = _svc.get_album_artist_stats(db_path)
-        aligned, legacy = _align_journal(db_path)
+        service = _music_service()
+        db_path = service._find_music_db(ctx)
+        stats = service.get_album_artist_stats(db_path)
+        try:
+            aligned, legacy = _align_journal(db_path)
+        except sqlite3.Error as exc:
+            return PatchStatus(available=True, enabled=_enabled(self.meta.id),
+                               healthy=False, message=f"无法读取歌手净化记录：{exc}")
         if not aligned:
             st = _store.patch_state(self.meta.id)
             if st.get("enabled") and st.get("message") == self._NOOP_MESSAGE:
@@ -342,9 +365,9 @@ class MusicArtistAlign(_MusicFeature):
     def apply(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
             return ApplyResult(ok=True, message="预演：将把合唱曲目归入专辑艺术家")
-        if _align_journal(_svc._find_music_db(ctx))[0]:
+        if _align_journal(_music_service()._find_music_db(ctx))[0]:
             return ApplyResult(ok=True, message="歌手列表已处于净化状态")
-        res: dict[str, Any] = _svc.align_album_artists()
+        res: dict[str, Any] = _music_service().align_album_artists()
         if not res.get("ok"):
             return ApplyResult(ok=False, message=str(res.get("error") or "净化未完成"))
         if not res.get("aligned_tracks_count") and not res.get("removed_artists_count"):
@@ -359,15 +382,16 @@ class MusicArtistAlign(_MusicFeature):
     def revert(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
             return ApplyResult(ok=True, message="预演：将按逐行记录还原歌手关联")
-        if not _align_journal(_svc._find_music_db(ctx))[0]:
-            return ApplyResult(ok=True, message="没有待还原的净化记录")
-        res: dict[str, Any] = _svc.revert_album_artists()
+        try:
+            aligned, _ = _align_journal(_music_service()._find_music_db(ctx))
+            if not aligned:
+                return ApplyResult(ok=True, message="没有待还原的净化记录")
+            res: dict[str, Any] = _music_service().revert_album_artists()
+        except sqlite3.Error as exc:
+            return ApplyResult(ok=False, message=f"歌手净化记录还原失败：{exc}")
         if res.get("ok") is False:
             pending = res.get("pending_count")
             return ApplyResult(ok=False, message=str(
                 res.get("error") or res.get("message") or
                 (f"{pending} 项仍待处理" if pending else "还原未完成，请检查冲突条目")))
         return ApplyResult(ok=True, message="已还原净化前的歌手关联")
-
-
-migrate_from_single_patch()

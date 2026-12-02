@@ -9,10 +9,13 @@ _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_common.sh
 . "${_CMD_DIR}/_common.sh"
 
-fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 0
-mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" 2>/dev/null
-[ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && exit 0
-fntools_bump_install_gen "${DATA_DIR}" "${LOG}"
+fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 1
+mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" || exit 1
+if [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ]; then
+    echo "！安装日志路径不安全，已中止回调" >&2
+    exit 1
+fi
+fntools_bump_install_gen "${DATA_DIR}" "${LOG}" || exit 1
 
 SERVER_DIR="$(fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || printf '%s' "${APP_DEST}/server")"
 MAIN="$(fntools_resolve_main_script "${APP_NAME}" "${APP_DEST}" || true)"
@@ -54,12 +57,14 @@ MAIN="$(fntools_resolve_main_script "${APP_NAME}" "${APP_DEST}" || true)"
     # 覆盖安装（同版本重装）时若旧进程还在跑，不重启就会继续用旧代码。
     if [ -n "${MAIN}" ]; then
         echo "── 重启服务以应用新版本 ──"
-        TRIM_APPDEST="${SERVER_DIR%/server}" bash "${MAIN}" restart 2>&1
+        if ! TRIM_APPDEST="${SERVER_DIR%/server}" TRIM_PKGVAR="${DATA_DIR}" bash "${MAIN}" restart; then
+            echo "！服务重启失败，安装回调未完成"
+            exit 1
+        fi
     else
-        echo "！未找到生命周期脚本 cmd/main，跳过重启"
+        echo "！未找到生命周期脚本 cmd/main，安装回调未完成"
+        exit 1
     fi
 
     echo "===== 初始化完成 ====="
 } >> "${LOG}" 2>&1
-
-exit 0

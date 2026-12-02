@@ -365,17 +365,19 @@ class BatchASecurityBackupAndLifecycleTests(unittest.TestCase):
             "FNTOOLS_UNINSTALL_MANIFEST": str(missing_manifest),
         })
         cmd_dir = Path(__file__).resolve().parents[1] / "cmd"
-        subprocess.run(["bash", str(cmd_dir / "uninstall_init")], env=env, capture_output=True, text=True, check=False)
+        init = subprocess.run(["bash", str(cmd_dir / "uninstall_init")], env=env, capture_output=True, text=True)
+        self.assertNotEqual(init.returncode, 0)
         self.assertFalse(py_called.exists(), "uninstall_init 在 flock 失败后绝不能执行 rollback-all")
         log_text = (pkgvar / "logs" / "uninstall.log").read_text(encoding="utf-8")
-        self.assertIn("flock 失败", log_text)
+        self.assertIn("无法获取生命周期锁", log_text)
 
         # 删除 marker 以测试 uninstall_callback 兜底路径同样在 flock 失败时放弃回滚
         (pkgvar / ".uninstall_rollback_done").unlink(missing_ok=True)
-        subprocess.run(["bash", str(cmd_dir / "uninstall_callback")], env=env, capture_output=True, text=True, check=False)
+        callback = subprocess.run(["bash", str(cmd_dir / "uninstall_callback")], env=env, capture_output=True, text=True)
+        self.assertNotEqual(callback.returncode, 0)
         self.assertFalse(py_called.exists(), "uninstall_callback 在 flock 失败后绝不能执行 rollback-all")
         log_text2 = (pkgvar / "logs" / "uninstall.log").read_text(encoding="utf-8")
-        self.assertIn("兜底无法获取生命周期锁", log_text2)
+        self.assertIn("兜底回滚，已中止", log_text2)
 
     def test_p2_server_auth_corrupt_revoke_table_logout_500_and_anon_icon_cache_only(self):
         tmp = Path(tempfile.mkdtemp(prefix="fntools-v096-srv-"))

@@ -178,7 +178,8 @@ class PosterSafetyTests(unittest.TestCase):
         cfg = {"poll_interval": 300, "first_run_mode": "sync", "image_types": ["Primary"]}
         state = {"enabled": True}
         outcomes = []
-        with patch.object(sync._store.CONFIG, "all", return_value=cfg), \
+        with patch.object(sync.workers, "is_host", return_value=True), \
+             patch.object(sync._store.CONFIG, "all", return_value=cfg), \
              patch.object(sync._store, "patch_state", side_effect=lambda _: dict(state)), \
              patch.object(sync._store, "set_patch_state", side_effect=lambda _, **kw: state.update(kw)), \
              patch.object(self.worker, "_emby", return_value=emby), \
@@ -202,17 +203,20 @@ class PosterSafetyTests(unittest.TestCase):
     def test_stop_timeout_does_not_claim_success_or_start_another_worker(self):
         thread = Mock()
         thread.is_alive.return_value = True
-        with patch.object(self.worker, "_thread", thread), \
-             patch.object(self.worker, "_stop_flag", threading.Event()):
+        with patch.object(sync.workers, "is_host", return_value=True), \
+             patch.object(sync._store, "patch_state", return_value={"enabled": True}), \
+             patch.object(self.worker, "_thread", thread), \
+             patch.object(self.worker, "_stop_flag", threading.Event()), \
+             patch.object(sync.threading, "Thread") as start:
             self.assertFalse(self.worker.revert(PatchContext()).ok)
             self.assertIs(self.worker._thread, thread)
-            with self.assertRaises(RuntimeError):
-                self.worker._start_worker()
+            self.worker.reconcile_worker(PatchContext())
+        start.assert_not_called()
 
-    def test_cancelled_startup_timer_does_not_scan(self):
+    def test_cancelled_worker_does_not_scan(self):
         stop = threading.Event(); stop.set()
         with patch.object(self.worker, "poll_once") as poll:
-            self.worker._initial_scan(stop)
+            self.worker._poll_loop(stop)
         poll.assert_not_called()
 
 

@@ -1,10 +1,13 @@
 """HTTP-level admin authentication regression (loopback only)."""
 
+import hashlib
+import hmac
 import json
 import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -23,9 +26,7 @@ class AuthHttpTests(unittest.TestCase):
         cls.token_patch = patch.object(server, "ADMIN_TOKEN_FILE",
                                        Path(cls.tempdir.name) / "admin_token")
         cls.token_patch.start()
-        cls.auth_patch = patch.object(server._store.CONFIG, "get",
-                                      side_effect=lambda key, default=None:
-                                      "true" if key == "require_admin_token" else default)
+        cls.auth_patch = patch.object(server, "_admin_auth_required", return_value=True)
         cls.auth_patch.start()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.httpd.daemon_threads = True
@@ -103,7 +104,7 @@ class AuthHttpTests(unittest.TestCase):
         self.assertTrue(data["ok"])
 
     def test_explicit_personal_mode_skips_token_and_keeps_origin_gate(self):
-        with patch.object(server._store.CONFIG, "get", return_value=False), \
+        with patch.object(server, "_admin_auth_required", return_value=False), \
              patch.object(server, "_admin_token", side_effect=AssertionError("不应读取令牌")):
             status, _, data = self.request("/api/auth/status")
             self.assertEqual(status, 200)
@@ -281,6 +282,89 @@ class DefaultFailClosedAndWebhookHttpTests(unittest.TestCase):
         self.assertIn("未加载", hook_body["error"])
 
 
+
+
+class AuthPolicyTests(unittest.TestCase):
+    def test_read_policy_does_not_create_or_remove_sentinel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = server._store.Store(root / "config.json")
+            sentinel = root / ".auth_required"
+            with patch.object(server._store, "CONFIG", config), \
+                    patch.object(server.env, "DATA_ROOT_DRIFTED", False), \
+                    patch.object(server.env, "DATA_ROOT", root):
+                self.assertTrue(server._admin_auth_required())
+                self.assertEqual(list(root.iterdir()), [])
+                config.path.write_text('{"require_admin_token":true}')
+                self.assertTrue(server._admin_auth_required())
+                self.assertFalse(sentinel.exists())
+                server._auth.ensure_auth_artifacts(root / "admin_token", threading.Lock())
+                self.assertTrue(sentinel.is_file())
+                config.path.write_text('{"require_admin_token":false}')
+                self.assertFalse(server._admin_auth_required())
+                self.assertTrue(sentinel.is_file())
+
+    def test_stale_false_reader_preserves_sentinel_during_true_write(self):
+        store = server._store
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = store.Store(root / "config.json")
+            sentinel = root / ".auth_required"
+            before_replace = threading.Event()
+            release = threading.Event()
+            errors = []
+            save = store.save_json_atomic
+
+            def paused_save(*args, **kwargs):
+                before_replace.set()
+                if not release.wait(3):
+                    raise RuntimeError("test did not release config write")
+                return save(*args, **kwargs)
+
+            def enable():
+                try:
+                    config.set("require_admin_token", True)
+                except Exception as exc:
+                    errors.append(exc)
+
+            with patch.object(store, "CONFIG", config), \
+                    patch.object(server.env, "DATA_ROOT_DRIFTED", False), \
+                    patch.object(server.env, "DATA_ROOT", root):
+                config.set("require_admin_token", False)
+                with patch.object(store, "save_json_atomic", side_effect=paused_save):
+                    writer = threading.Thread(target=enable)
+                    writer.start()
+                    try:
+                        self.assertTrue(before_replace.wait(2))
+                        self.assertTrue(sentinel.exists())
+                        self.assertFalse(server._admin_auth_required())
+                        self.assertTrue(sentinel.exists())
+                    finally:
+                        release.set()
+                        writer.join(timeout=3)
+                self.assertFalse(writer.is_alive())
+                self.assertEqual(errors, [])
+                self.assertTrue(server._admin_auth_required())
+                config.path.unlink()
+                self.assertTrue(sentinel.exists())
+                self.assertTrue(server._admin_auth_required())
+
+    def test_legacy_session_signature_stays_valid_and_revocable(self):
+        token = "a" * 40
+        issued_at = int(time.time())
+        digest = hmac.new(token.encode(), f"fntools-session-v1:{issued_at}".encode(),
+                          hashlib.sha256).hexdigest()
+        legacy = f"{issued_at}.{digest}"
+        with tempfile.TemporaryDirectory() as tmp:
+            revoked = Path(tmp) / "revoked_sessions.json"
+            self.assertTrue(server._auth.valid_session(token, legacy, revoked))
+            server._auth.revoke_session(legacy, revoked, threading.Lock())
+            self.assertFalse(server._auth.valid_session(token, legacy, revoked))
+            fresh = server._session_value(token, issued_at)
+            self.assertTrue(server._auth.valid_session(token, fresh, revoked))
+            timestamp, nonce, signature = fresh.split(".")
+            other_nonce = "0" * len(nonce) if nonce.strip("0") else "1" * len(nonce)
+            self.assertFalse(server._auth.valid_session(token, f"{timestamp}.{other_nonce}.{signature}", revoked))
 
 
 class SlowClientTests(unittest.TestCase):

@@ -12,6 +12,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+from . import log as _log
+
 CHUNK = 1 << 20
 
 
@@ -100,8 +102,9 @@ def preserve_file_meta(src: Path, dest: str | os.PathLike, *, mode: int | None =
     if hasattr(os, "chown"):
         try:
             os.chown(dest, st.st_uid, st.st_gid)
-        except OSError:
-            pass
+        except OSError as exc:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                _log.warn(f"无法保留文件属主（{src}）：{exc}", tag="fs")
     copy_xattrs(src, dest)
     os.chmod(dest, mode if mode is not None else st.st_mode & 0o7777)
 
@@ -125,7 +128,7 @@ def atomic_write(path: str | os.PathLike, content: str | bytes,
         os.replace(tmp_name, p)
         if fsync_parent:
             fsync_dir(p.parent)
-    except OSError:
+    except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:

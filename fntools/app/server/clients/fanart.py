@@ -95,7 +95,6 @@ class FanartClient:
                 target_id = imdb_id.strip()
             if not target_id:
                 raise FanartError("缺少有效的电影 ID")
-            endpoint = f"{self.API}/movies/{target_id}"
         else:
             target_id = (
                 str(tvdb_id).strip()
@@ -104,7 +103,11 @@ class FanartClient:
             )
             if not target_id:
                 raise FanartError("缺少有效的剧集 ID（TVDB 或 TMDB ID）")
-            endpoint = f"{self.API}/tv/{target_id}"
+
+        if not re.fullmatch(r"(?:tt)?[0-9]+", target_id):
+            raise FanartError("无效的 Fanart 媒体 ID")
+        resource = "movies" if category == "movie" else "tv"
+        endpoint = f"{self.API}/{resource}/{target_id}"
 
         headers = {
             "Accept": "application/json",
@@ -125,6 +128,7 @@ class FanartClient:
         except FanartError:
             raise
         except urllib.error.HTTPError as exc:
+            exc.close()
             if exc.code == 404:
                 # 404 说明 Fanart 暂无该影片的图片，返回空结果
                 return {}
@@ -170,15 +174,19 @@ class FanartClient:
         try:
             try:
                 ctype, data = _do_fetch(url)
-            except urllib.error.HTTPError as err:
+            except urllib.error.HTTPError as exc:
+                exc.close()
                 # 若缩略图不存在（个别新图片无 preview），尝试原图兜底
-                if preview and err.code == 404:
+                if preview and exc.code == 404:
                     fallback_url = self.image_url(path, preview=False)
                     ctype, data = _do_fetch(fallback_url)
                 else:
-                    raise
+                    raise FanartError("下载 Fanart 图片失败") from None
         except FanartError:
             raise
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise FanartError("下载 Fanart 图片失败") from None
         except Exception:
             raise FanartError("下载 Fanart 图片失败") from None
 

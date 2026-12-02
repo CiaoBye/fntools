@@ -13,14 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "server"))
 import server
 
 
-def _personal_mode(key, default=None):
-    return False if key == "require_admin_token" else default
-
-
-def _token_mode(key, default=None):
-    return "true" if key == "require_admin_token" else default
-
-
 class _Running:
     """在随机端口上起一个真实服务实例。"""
 
@@ -71,7 +63,7 @@ class SmugglingTests(unittest.TestCase):
         outer = (b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                  b"Origin: http://evil.test\r\nContent-Type: text/plain\r\n"
                  b"Content-Length: " + str(len(inner)).encode() + b"\r\n\r\n" + inner)
-        with patch.object(server._store.CONFIG, "get", side_effect=_personal_mode):
+        with patch.object(server, "_admin_auth_required", return_value=False):
             raw = self.send(outer)
         statuses = _status_lines(raw)
         self.assertEqual(len(statuses), 1, raw)
@@ -82,7 +74,7 @@ class SmugglingTests(unittest.TestCase):
         inner = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         outer = (b"POST /api/rollback-all HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                  b"Content-Length: " + str(len(inner)).encode() + b"\r\n\r\n" + inner)
-        with patch.object(server._store.CONFIG, "get", side_effect=_token_mode), \
+        with patch.object(server, "_admin_auth_required", return_value=True), \
              patch.object(server, "_admin_token", return_value="t" * 43):
             raw = self.send(outer)
         statuses = _status_lines(raw)
@@ -105,7 +97,7 @@ class SmugglingTests(unittest.TestCase):
         first = (b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                  b"Origin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}")
         second = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-        with patch.object(server._store.CONFIG, "get", side_effect=_personal_mode):
+        with patch.object(server, "_admin_auth_required", return_value=False):
             raw = self.send(first + second)
         statuses = _status_lines(raw)
         self.assertEqual(len(statuses), 2, raw)
@@ -202,6 +194,56 @@ class RequestDeadlineTests(unittest.TestCase):
                     break
             self.assertTrue(closed, "慢速客户端未被整体截止时间断开")
             self.assertLess(time.monotonic() - start, 4.5)
+
+
+class ShutdownDrainTests(unittest.TestCase):
+    REQUEST = (b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+               b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+
+    def hold_request(self, timeout):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class Hold(server.Handler):
+            def _dispatch(self, *_args):
+                entered.set()
+                if release.wait(5):
+                    self.json(200, {"ok": True, "daemon": threading.current_thread().daemon})
+
+        srv = _Running(handler=Hold)
+        srv.httpd.drain_timeout = timeout
+        self.addCleanup(srv.close)
+        self.addCleanup(release.set)
+        conn = socket.create_connection(("127.0.0.1", srv.port), timeout=2)
+        self.addCleanup(conn.close)
+        conn.sendall(self.REQUEST)
+        self.assertTrue(entered.wait(2))
+        srv.httpd.stopping = True
+        return srv, release, conn
+
+    def test_shutdown_rejects_new_writes_and_waits_for_admitted_request(self):
+        srv, release, conn = self.hold_request(3)
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=2) as after:
+            # A request that never supplies a body still receives a complete 503.
+            after.sendall(self.REQUEST.replace(b"Length: 0", b"Length: 10"))
+            self.assertIn(b" 503 ", _status_lines(_read_all(after))[0])
+        self.assertTrue(srv.thread.is_alive())
+        release.set()
+        response = _read_all(conn)
+        self.assertIn(b" 200 ", _status_lines(response)[0])
+        self.assertIn(b'"daemon": false', response)
+        srv.thread.join(timeout=2)
+        self.assertFalse(srv.thread.is_alive())
+
+    def test_drain_deadline_closes_listener_and_allows_write_to_finish(self):
+        srv, release, conn = self.hold_request(0.05)
+        srv.thread.join(timeout=2)
+        self.assertFalse(srv.thread.is_alive())
+        srv.httpd.server_close()
+        release.set()
+        response = _read_all(conn)
+        self.assertIn(b" 200 ", _status_lines(response)[0])
+        self.assertIn(b'"daemon": false', response)
 
 
 if __name__ == "__main__":

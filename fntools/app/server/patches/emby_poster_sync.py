@@ -31,13 +31,14 @@ import urllib.parse
 from collections import Counter
 from typing import Any
 
-from clients.emby import EmbyClient, EmbyFetchError, EmbyItem, parse_webhook
+from clients.emby import EmbyClient, EmbyFetchError, EmbyItem, is_safe_emby_path_segment, parse_webhook
 from clients.media import (MEDIA_UPLOAD_MAX_BYTES, MediaClient,
                            discover_local_token, is_loopback_base)
+from core import env as _env
 from core import log as _log
 from core import store as _store
-from core.patch import (ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
-                        defer_initial_sync, register)
+from core import workers
+from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 from patches._media_sync import diagnostics as _diag
 from patches._media_sync import exceptions as _exc
 from patches._media_sync import helpers as _sync_helpers
@@ -168,21 +169,22 @@ class EmbyPosterSync(Patch):
                                "description": "baseline=只建立基线不主动同步（推荐）；"
                                               "sync=首次即全量对齐"},
         },
-        docs="Emby 侧需安装 Webhooks 插件，地址填 http://<NAS_IP>:18080/hook/emby/<token>",
+        docs="Emby 侧需安装 Webhooks 插件，地址填 http://<NAS_IP>:<FnTools端口>/hook/emby/<token>",
     )
 
     # ---- 内部工具与领域委托 --------------------------------------------------
     def __init__(self):
         self._webhook_lock = threading.RLock()
         self._worker_lock = threading.RLock()
+        self._stopping = False
         self._thread: threading.Thread | None = None
         self._stop_flag: threading.Event | None = None
-        self._startup_timer: threading.Timer | None = None
         self._retry_at: float = 0.0
         self._retry_count: int = 0
         self._webhook_queue: dict[str, dict] = {}
         self._webhook_queue_lock = threading.Lock()
         self._webhook_thread: threading.Thread | None = None
+        self._webhook_stop: workers.Run | None = None
         self._exception_scan_lock = threading.Lock()
         self._exception_cache = None
 
@@ -220,7 +222,7 @@ class EmbyPosterSync(Patch):
 
         media = self._media(cfg)
         old_tok = str(cfg.get("media_token") or "").strip()
-        if not old_tok:
+        if not old_tok and workers.is_host():
             detected = discover_local_token(media.base, wait=False)
             if detected:
                 if _store.commit_discovered_media_token(media.base, detected, expected_old_token=""):
@@ -229,7 +231,7 @@ class EmbyPosterSync(Patch):
 
         if cfg.get("media_token"):
             media_ok, media_msg = media.check_token()
-            if not media_ok:
+            if not media_ok and workers.is_host():
                 prev_tok = str(cfg.get("media_token") or "").strip()
                 detected = discover_local_token(media.base, wait=False)
                 if detected and detected != prev_tok:
@@ -295,142 +297,87 @@ class EmbyPosterSync(Patch):
     # ---- 应用 / 回滚 ---------------------------------------------------------
     def apply(self, ctx: PatchContext) -> ApplyResult:
         cfg = self._cfg(ctx)
-        actions: list[str] = []
-        warnings: list[str] = []
+        if ctx.dry_run:
+            ok, message = self._emby(cfg).test()
+            if not ok:
+                return ApplyResult(ok=False, message=f"Emby 连接失败：{message}")
+            return ApplyResult(ok=True, message="预演：Emby 连接正常，不会真正写回图片")
+        if not str(cfg.get("emby_url") or "").strip() or not str(cfg.get("emby_token") or "").strip():
+            return ApplyResult(ok=False, message="请先在「设置」中填写 Emby 地址与 API Key")
+        if not (_store.CONFIG.get("webhook_token") or cfg.get("webhook_token")):
+            _store.CONFIG.set("webhook_token", secrets.token_urlsafe(24))
+        _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        return ApplyResult(ok=True, message="海报同步已启用",
+                           actions=["定时扫描由常驻服务在后台执行"])
 
-        emby_ok, emby_msg = self._emby(cfg).test()
-        if not emby_ok:
-            return ApplyResult(ok=False, message=f"Emby 连接失败：{emby_msg}")
-        actions.append(f"Emby 连接正常（{emby_msg}）")
-
-        media = self._media(cfg)
-        if not cfg.get("media_token"):
-            detected = discover_local_token(media.base)
-            if detected:
-                if ctx.dry_run or _store.commit_discovered_media_token(media.base, detected, expected_old_token=""):
-                    cfg["media_token"] = detected
-                    media.token = detected
-
-        if cfg.get("media_token"):
-            media_ok, media_msg = media.check_token()
-            if not media_ok:
-                warnings.append(f"飞牛影视凭据暂不可用：{media_msg}")
-            else:
-                actions.append("飞牛影视凭据已就绪")
-        else:
-            warnings.append("尚未自动获取到飞牛影视凭据，将在后台继续尝试")
-
-        if not ctx.dry_run:
-            token = cfg.get("webhook_token") or _store.CONFIG.get("webhook_token")
-            if not token:
-                token = secrets.token_urlsafe(24)
-                _store.CONFIG.set("webhook_token", token)
-
-            try:
-                parsed_media = urllib.parse.urlsplit(_store.effective_media_base(cfg))
-                host = parsed_media.hostname or "127.0.0.1"
-                host_netloc = f"[{host}]" if ":" in host else host
-                hook_url = f"http://{host_netloc}:18080/hook/emby/{token}"
-                emby_client = self._emby(cfg)
-                hook_ok, hook_msg = emby_client.ensure_webhook(hook_url)
-                webhook_state = {"ok": bool(hook_ok), "message": hook_msg, "host": host}
-                if hook_ok:
-                    actions.append(f"Emby Webhook：{hook_msg}")
-                    if (is_loopback_base(f"http://{host_netloc}")
-                            and not is_loopback_base(cfg.get("emby_url") or "")):
-                        webhook_state["warning"] = (
-                            f"Webhook 回调地址使用 {host}，而 Emby 不在本机，Emby 可能无法访问该地址；"
-                            "请在设置中把「飞牛影视地址」改为 Emby 可访问的局域网 IP，否则只能依靠定时轮询")
-                        warnings.append(webhook_state["warning"])
-                _store.set_patch_state(self.meta.id, webhook=webhook_state)
-            except Exception:
-                pass
-
-            _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-
-            if defer_initial_sync():
-                actions.append("首轮扫描推迟到服务启动后在后台进行")
-            elif cfg.get("media_token"):
-                try:
-                    first = self.poll_once()
-                    if first.get("first_run"):
-                        actions.append(f"已建立基线（{first['checked']} 个条目），"
-                                       f"之后的变更会自动同步")
-                    elif first.get("changed"):
-                        actions.append(f"立即复查：{first['changed']} 个条目有变化，"
-                                       f"已同步 {len(first['synced'])} 个")
-                    else:
-                        actions.append(f"立即复查：{first['checked']} 个条目，无变化")
-                except Exception as exc:
-                    warnings.append(f"建立基线失败（不影响后续同步）：{exc}")
-            else:
-                warnings.append("跳过首次扫描：尚未配置影视凭据")
-
-            self._start_worker()
-            actions.append("定时轮询已启动")
-        else:
-            actions.append("（预演模式）不会真正写回图片")
-
-        return ApplyResult(ok=True, message="海报同步已启用", actions=actions,
-                           warnings=warnings)
+    def _setup_webhook(self, stop: threading.Event) -> None:
+        cfg = _store.CONFIG.all()
+        token = cfg.get("webhook_token")
+        if not token or not cfg.get("emby_token"):
+            return
+        host = urllib.parse.urlsplit(_store.effective_media_base(cfg)).hostname or "127.0.0.1"
+        netloc = f"[{host}]" if ":" in host else host
+        if not workers.active(self.meta.id, stop):
+            return
+        ok, message = self._emby(cfg).ensure_webhook(
+            f"http://{netloc}:{_env.PORT}/hook/emby/{token}",
+            can_write=lambda: workers.active(self.meta.id, stop),
+        )
+        if not ok and workers.active(self.meta.id, stop):
+            message = message.replace(str(token), "<redacted>").replace(str(cfg["emby_token"]), "<redacted>")
+            _log.warn(f"注册 Emby Webhook 失败：{message}", tag=self.meta.id)
+        state = {"ok": bool(ok), "message": message, "host": host}
+        if ok and is_loopback_base(f"http://{netloc}") and not is_loopback_base(cfg.get("emby_url") or ""):
+            state["warning"] = (
+                f"Webhook 回调地址使用 {host}，而 Emby 不在本机，Emby 可能无法访问该地址；"
+                "请在设置中把「飞牛影视地址」改为 Emby 可访问的局域网 IP，否则只能依靠定时轮询")
+        workers.save_state(self.meta.id, stop, webhook=state)
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
             return ApplyResult(ok=True, message="（预演）停止海报同步")
-        if not self._stop_worker():
-            return ApplyResult(ok=False, message="正在等待同步请求结束，尚未完成停用，请稍后重试")
-        self._clear_webhook_queue()
-        with self._webhook_lock:
+        with self._worker_lock:
+            self._stopping = True
+        try:
+            self._clear_webhook_queue()
+            if not self._stop_worker():
+                return ApplyResult(ok=False, message="正在等待同步请求结束，尚未完成停用，请稍后重试")
             _store.set_patch_state(self.meta.id, enabled=False)
+        finally:
+            with self._worker_lock:
+                self._stopping = False
         return ApplyResult(ok=True, message="海报同步已停用（已同步的远端图片不会自动恢复；"
                                             "FnTools 加的海报锁定可在补丁接口 /unlock-locked 解除）")
 
-    def verify(self, ctx: PatchContext) -> tuple[bool, str]:
-        token = _store.CONFIG.get("webhook_token")
-        if not token:
-            return False, "webhook token 未生成"
-        if not (self._thread and self._thread.is_alive()):
-            return False, "同步线程未启动"
-        return True, ""
-
     def on_start(self, ctx: PatchContext) -> None:
-        if _store.patch_state(self.meta.id).get("enabled"):
+        self.reconcile_worker(ctx)
+
+    def reconcile_worker(self, ctx: PatchContext) -> None:
+        if workers.is_host() and _store.patch_state(self.meta.id).get("enabled"):
             self._start_worker()
-            timer = threading.Timer(5.0, self._initial_scan, args=(self._stop_flag,))
-            timer.daemon = True
-            self._startup_timer = timer
-            timer.start()
+        else:
+            if self._stop_flag:
+                self._stop_flag.set()
+            self._clear_webhook_queue()
 
     def on_stop(self, ctx: PatchContext) -> None:
-        self._stop_worker()
         self._clear_webhook_queue()
+        self._stop_worker()
         thread = self._webhook_thread
         if thread and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=5)
 
-    def _initial_scan(self, stop: threading.Event | None = None) -> None:
-        try:
-            if stop is not None and stop.is_set():
-                return
-            cfg = _store.CONFIG.all()
-            if not cfg.get("emby_token"):
-                return
-            result = self.poll_once(stop=stop)
-            if result.get("changed"):
-                _log.info(f"启动复查：检查 {result['checked']}，"
-                          f"变化 {result['changed']}，已同步 {len(result['synced'])}",
-                          tag=self.meta.id)
-        except Exception as exc:
-            _log.warn(f"启动复查失败：{exc}", tag=self.meta.id)
-
-    # ---- 工作线程（轮询兜底） ------------------------------------------------
     def _start_worker(self) -> None:
+        if not workers.is_host() or not _store.patch_state(self.meta.id).get("enabled"):
+            return
         with self._worker_lock:
-            if self._thread and self._thread.is_alive():
-                if self._stop_flag and self._stop_flag.is_set():
-                    raise RuntimeError("上次同步线程尚未退出，请稍后重试启用")
+            if self._stopping:
                 return
-            self._stop_flag = threading.Event()
+            if self._thread and self._thread.is_alive():
+                if not workers.active(self.meta.id, self._stop_flag):
+                    self._stop_flag.set()
+                return
+            self._stop_flag = workers.Run(self.meta.id)
             self._thread = threading.Thread(target=self._poll_loop,
                                             args=(self._stop_flag,), daemon=True,
                                             name="fntools-poster-poll")
@@ -439,9 +386,6 @@ class EmbyPosterSync(Patch):
 
     def _stop_worker(self) -> bool:
         with self._worker_lock:
-            if self._startup_timer:
-                self._startup_timer.cancel()
-                self._startup_timer = None
             if self._stop_flag:
                 self._stop_flag.set()
             thread = self._thread
@@ -456,8 +400,18 @@ class EmbyPosterSync(Patch):
         return True
 
     def _poll_loop(self, stop: threading.Event) -> None:
+        if not workers.active(self.meta.id, stop):
+            return
         next_regular = 0.0
-        while not stop.is_set():
+        try:
+            self._setup_webhook(stop)
+        except Exception as exc:
+            _log.warn(f"注册 Emby Webhook 失败：{exc}", tag=self.meta.id)
+        try:
+            self._discover_missing_token(_store.CONFIG.all(), stop)
+        except Exception as exc:
+            _log.warn(f"自动读取影视凭据失败：{exc}", tag=self.meta.id)
+        while workers.active(self.meta.id, stop):
             cfg = _store.CONFIG.all()
             interval = int(cfg.get("poll_interval") or 0)
             if interval <= 0:
@@ -473,27 +427,38 @@ class EmbyPosterSync(Patch):
             with self._worker_lock:
                 self._retry_at = 0.0
             try:
+                self._discover_missing_token(cfg, stop)
                 self.poll_once(stop=stop)
             except Exception as exc:
                 _log.error(f"轮询异常：{exc}", tag=self.meta.id)
+
+    def _discover_missing_token(self, cfg: dict, stop: threading.Event) -> None:
+        if cfg.get("media_token") or not workers.active(self.meta.id, stop):
+            return
+        base = _store.effective_media_base(cfg)
+        token = discover_local_token(base)
+        if token:
+            with _store.STATE_LOCK:
+                if workers.active(self.meta.id, stop):
+                    _store.commit_discovered_media_token(base, token, expected_old_token="")
 
     # ---- 核心业务 -----------------------------------------------------------
     def poll_once(self, *, dry_run: bool = False, ignore_first_run: bool = False,
                   force: bool = False, stop: threading.Event | None = None) -> dict:
         with self._webhook_lock:
-            if stop is not None and stop.is_set():
+            if not workers.active(self.meta.id, stop):
                 return {"ok": False, "checked": 0, "changed": 0, "synced": [],
                         "errors": [], "message": "同步已取消"}
             result = self._poll_once(dry_run=dry_run, ignore_first_run=ignore_first_run,
                                      force=force, stop=stop)
-            if not dry_run and not (stop is not None and stop.is_set()):
+            if not dry_run and workers.active(self.meta.id, stop):
                 errors = result.get("errors") or []
                 if result.get("ok") is False and errors:
                     scan_errors = [row for row in errors if not row.get("id")]
                     if scan_errors:
-                        _store.set_patch_state(self.meta.id, last_scan_errors=scan_errors)
+                        workers.save_state(self.meta.id, stop, last_scan_errors=scan_errors)
                 elif _store.patch_state(self.meta.id).get("last_scan_errors"):
-                    _store.set_patch_state(self.meta.id, last_scan_errors=[])
+                    workers.save_state(self.meta.id, stop, last_scan_errors=[])
                 self._schedule_retry(len(errors))
             return result
 
@@ -611,8 +576,8 @@ class EmbyPosterSync(Patch):
             result["first_run_mode"] = mode
             if mode != "sync":
                 if not dry_run:
-                    _store.set_patch_state(
-                        self.meta.id, emby_tags=new_seen, baseline_initialized=True,
+                    workers.save_state(
+                        self.meta.id, stop, emby_tags=new_seen, baseline_initialized=True,
                         poll_pending=[], poll_pending_kinds={},
                         last_poll=time.strftime("%Y-%m-%d %H:%M:%S"),
                         first_run_at=time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -631,7 +596,7 @@ class EmbyPosterSync(Patch):
             self._poll_seasons(items, cfg=cfg, emby=emby, media=media, previous=st.get("season_tags"),
                                result=result, entries=None, force=force, dry_run=dry_run, stop=stop)
             if not dry_run:
-                _store.set_patch_state(self.meta.id, emby_tags=new_seen,
+                workers.save_state(self.meta.id, stop, emby_tags=new_seen,
                                        baseline_initialized=True, shadow_repaired=True,
                                        poll_pending=[], poll_pending_kinds={}, last_result=result)
             seasons = result.get("seasons_changed") or 0
@@ -647,6 +612,9 @@ class EmbyPosterSync(Patch):
                     "synced": [], "unmatched": [], "errors": [{"error": str(exc)}],
                     "message": "读取飞牛影视媒体库失败，已保留同步基线"}
 
+        conflicts = _matcher.item_target_conflicts(
+            items, media_entries, lambda item, candidates: self._match_media_item(
+                item, media, entries=candidates, log_nonmatches=False))
         committed_seen = {key: value for key, value in seen.items()
                           if key in new_seen and key not in repair}
         changed_ids = {it.id for it in changed}
@@ -673,7 +641,7 @@ class EmbyPosterSync(Patch):
                 committed_seen[it.id] = {**new_seen[it.id], "tags": tags}
 
         for it in changed:
-            if stop is not None and stop.is_set():
+            if not workers.active(self.meta.id, stop):
                 result["ok"] = False
                 result["message"] = "同步已取消，未完成条目保留重试"
                 for x in changed:
@@ -682,6 +650,13 @@ class EmbyPosterSync(Patch):
                 break
             todo = changed_kinds[it.id]
             processed.add(it.id)
+            if it.id in conflicts:
+                guid, reason = conflicts[it.id]
+                mark_pending(it.id, todo)
+                result["errors"].append({"id": it.id, "name": it.name, "type": it.item_type,
+                                         "error": reason, "images": todo, "target_guid": guid,
+                                         "conflict": True})
+                continue
             try:
                 kwargs = {"stop": stop} if stop is not None else {}
                 r = self.sync_item(it, cfg=cfg, emby=emby, media=media,
@@ -719,7 +694,7 @@ class EmbyPosterSync(Patch):
                            result=result, entries=media_entries, force=force, dry_run=dry_run,
                            stop=stop)
         if not dry_run:
-            _store.set_patch_state(self.meta.id, emby_tags=committed_seen,
+            workers.save_state(self.meta.id, stop, emby_tags=committed_seen,
                                    baseline_initialized=True,
                                    shadow_repaired=True, poll_pending=list(dict.fromkeys(pending)),
                                    poll_pending_kinds=pending_kinds,
@@ -736,6 +711,9 @@ class EmbyPosterSync(Patch):
                       media: MediaClient, previous: dict | None, result: dict,
                       entries: list[dict] | None, force: bool, dry_run: bool,
                       stop: threading.Event | None) -> None:
+        if not workers.active(self.meta.id, stop):
+            result.update(ok=False, message="同步已取消，未完成条目保留重试")
+            return
         if "Primary" not in image_types_of(cfg)[0]:
             return
         try:
@@ -773,7 +751,7 @@ class EmbyPosterSync(Patch):
         is_season_first_run = (previous is None) or (season_init is False and not previous)
         if is_season_first_run and not force and (cfg.get("first_run_mode") or "baseline").lower() != "sync":
             if not dry_run:
-                _store.set_patch_state(self.meta.id, season_tags=current,
+                workers.save_state(self.meta.id, stop, season_tags=current,
                                        season_baseline_initialized=True,
                                        season_retry_repaired=True)
             result["season_first_run"] = True
@@ -800,26 +778,45 @@ class EmbyPosterSync(Patch):
         except Exception as exc:
             result["errors"].append({"error": f"读取飞牛影视媒体库失败：{exc}"})
             changed = []
-        fn_seasons: dict[str, dict[int, list[dict]] | None] = {}
+        fn_seasons, lookup_errors = {}, {}
+        if changed:
+            index = self._matching_index(entries or [])
+            season_cache: dict[str, dict[int, list[dict]] | Exception] = {}
+            for series_id in dict.fromkeys(s.series_id for s in seasons):
+                if not workers.active(self.meta.id, stop):
+                    break
+                parent = series[series_id]
+                try:
+                    candidates = self._matching_candidates(parent, entries or [], index)
+                    fn_seasons[series_id] = self._fn_seasons_of(
+                        parent, media, candidates, cache=season_cache) or {}
+                except Exception as exc:
+                    lookup_errors[series_id] = str(exc)
+        season_rows = {s.id: fn_seasons.get(s.series_id, {}).get(s.index_number, []) for s in seasons}
+        conflicts = _matcher.target_conflicts((str(rows[0]["guid"]), s.id) for s in seasons
+                                              if len(rows := season_rows[s.id]) == 1)
         season_failures = {}
         for season in changed:
-            if stop is not None and stop.is_set():
+            if not workers.active(self.meta.id, stop):
                 result["ok"] = False
                 result["message"] = "同步已取消，未完成条目保留重试"
                 break
-            if (season.series_id, season.index_number) in duplicate_source_keys:
-                unmatched += 1
-                continue
             name = current[season.id]["name"]
             try:
-                if season.series_id not in fn_seasons:
-                    fn_seasons[season.series_id] = self._fn_seasons_of(
-                        series[season.series_id], media, entries or [])
-                rows = (fn_seasons[season.series_id] or {}).get(season.index_number, [])
-                if len(rows) != 1:
+                if season.series_id in lookup_errors:
+                    raise RuntimeError(lookup_errors[season.series_id])
+                rows = season_rows[season.id]
+                guid = str(rows[0]["guid"]) if len(rows) == 1 else ""
+                if guid in conflicts:
+                    unmatched += 1
+                    result["errors"].append({"id": season.id, "name": name,
+                                             "error": conflicts[guid], "target_guid": guid})
+                    season_failures[season.id] = season.series_id
+                    continue
+                if not guid or (season.series_id, season.index_number) in duplicate_source_keys:
                     unmatched += 1
                     continue
-                target = {"guid": str(rows[0].get("guid") or ""), "title": name}
+                target = {"guid": guid, "title": name}
                 kwargs = {"stop": stop} if stop is not None else {}
                 status, error = self._sync_season_poster(season, target, name, cfg=cfg, emby=emby,
                                                          media=media, dry_run=dry_run, **kwargs)
@@ -845,7 +842,7 @@ class EmbyPosterSync(Patch):
         if unmatched:
             result["seasons_unmatched"] = unmatched
         if not dry_run:
-            _store.set_patch_state(self.meta.id, season_tags=committed,
+            workers.save_state(self.meta.id, stop, season_tags=committed,
                                    season_baseline_initialized=True,
                                    season_retry_repaired=True)
 
@@ -859,15 +856,28 @@ class EmbyPosterSync(Patch):
         return missed if len(missed) * 2 < len(current) else set()
 
     def _fn_seasons_of(self, series: EmbyItem, media: MediaClient,
-                       entries: list[dict]) -> dict[int, list[dict]] | None:
+                       entries: list[dict], *,
+                       cache: dict[str, dict[int, list[dict]] | Exception]) -> dict[int, list[dict]] | None:
         target, _ = self._match_media_item(series, media, entries=entries)
-        if target is None:
+        guid = str((target or {}).get("guid") or (target or {}).get("item_guid") or "")
+        if not guid:
             return None
+        if guid in cache:
+            cached = cache[guid]
+            if isinstance(cached, Exception):
+                raise cached
+            return cached
+        try:
+            seasons = media.seasons(guid)
+        except Exception as exc:
+            cache[guid] = exc
+            raise
         grouped: dict[int, list[dict]] = {}
-        for row in media.seasons(str(target.get("guid") or target.get("item_guid") or "")):
+        for row in seasons:
             number = row.get("season_number")
             if isinstance(number, int) and not isinstance(number, bool) and row.get("guid"):
                 grouped.setdefault(number, []).append(row)
+        cache[guid] = grouped
         return grouped
 
     def _sync_season_poster(self, season: EmbyItem, target: dict, name: str, *, cfg: dict,
@@ -893,10 +903,11 @@ class EmbyPosterSync(Patch):
             return "error", detail
         if dry_run:
             return "synced", ""
-        if stop is not None and stop.is_set():
+        if not workers.active(self.meta.id, stop):
             return "cancelled", "同步已取消"
+        kwargs = {"stop": stop} if stop is not None else {}
         resp = self._write_image(media, target, "Primary", data, cfg,
-                                 role_limit=SEASON_CREDIT_ROLE_MAX)
+                                 role_limit=SEASON_CREDIT_ROLE_MAX, **kwargs)
         if resp.get("ok"):
             _log.info(f"{name} 的海报已同步", tag=self.meta.id)
             return "synced", ""
@@ -957,8 +968,8 @@ class EmbyPosterSync(Patch):
     # ---- Webhook：入队后立即返回，由后台线程串行处理 -------------------------
     def handle_webhook(self, payload: dict) -> dict:
         try:
-            if (not _store.patch_state(self.meta.id).get("enabled") or
-                    _store.CONFIG.get("sync_enabled") is False):
+            if (not workers.is_host() or not _store.patch_state(self.meta.id).get("enabled")
+                    or _store.CONFIG.get("sync_enabled") is False):
                 return {"ok": False, "message": "海报同步补丁未启用"}
             ev = parse_webhook(payload)
             if ev is None:
@@ -975,18 +986,27 @@ class EmbyPosterSync(Patch):
 
     def _enqueue_webhook(self, item_id: str, payload: dict) -> bool:
         with self._webhook_queue_lock:
+            if self._stopping or not workers.is_host():
+                return False
+            thread = self._webhook_thread
+            if thread and thread.is_alive() and not workers.active(self.meta.id, self._webhook_stop):
+                return False
             if item_id not in self._webhook_queue and len(self._webhook_queue) >= WEBHOOK_QUEUE_LIMIT:
                 return False
             self._webhook_queue[item_id] = payload
-            if self._webhook_thread is None or not self._webhook_thread.is_alive():
+            if thread is None or not thread.is_alive():
+                self._webhook_stop = workers.Run(self.meta.id)
                 self._webhook_thread = threading.Thread(
-                    target=self._drain_webhooks, daemon=True, name="fntools-poster-webhook")
+                    target=self._drain_webhooks, args=(self._webhook_stop,),
+                    daemon=True, name="fntools-poster-webhook")
                 self._webhook_thread.start()
         return True
 
-    def _drain_webhooks(self) -> None:
+    def _drain_webhooks(self, stop: workers.Run) -> None:
         while True:
             with self._webhook_queue_lock:
+                if not workers.active(self.meta.id, stop):
+                    self._webhook_queue.clear()
                 if not self._webhook_queue:
                     if self._webhook_thread is threading.current_thread():
                         self._webhook_thread = None
@@ -994,7 +1014,7 @@ class EmbyPosterSync(Patch):
                 item_id = next(iter(self._webhook_queue))
                 payload = self._webhook_queue.pop(item_id)
             try:
-                result = self._process_webhook(payload)
+                result = self._process_webhook(payload, stop)
             except Exception as exc:
                 result = {"ok": False, "message": str(exc)}
             if not result.get("ok"):
@@ -1003,22 +1023,23 @@ class EmbyPosterSync(Patch):
 
     def _clear_webhook_queue(self) -> None:
         with self._webhook_queue_lock:
+            if self._webhook_stop:
+                self._webhook_stop.set()
             self._webhook_queue.clear()
 
-    def _process_webhook(self, payload: dict) -> dict:
+    def _process_webhook(self, payload: dict, stop: workers.Run) -> dict:
         with self._webhook_lock:
-            if (not _store.patch_state(self.meta.id).get("enabled") or
-                    _store.CONFIG.get("sync_enabled") is False):
+            if not workers.active(self.meta.id, stop) or _store.CONFIG.get("sync_enabled") is False:
                 return {"ok": False, "message": "海报同步补丁未启用"}
             try:
-                return self._handle_webhook_inner(payload)
+                return self._handle_webhook_inner(payload, stop=stop)
             except Exception as exc:
                 _log.error(f"处理 webhook 异常：{exc}", tag=self.meta.id)
                 import traceback
                 _log.error(traceback.format_exc()[-800:], tag=self.meta.id)
                 return {"ok": False, "message": f"处理异常：{exc}"}
 
-    def _handle_webhook_inner(self, payload: dict) -> dict:
+    def _handle_webhook_inner(self, payload: dict, *, stop: threading.Event | None = None) -> dict:
         ev = parse_webhook(payload)
         if ev is None:
             return {"ok": False, "message": "无法解析的事件体"}
@@ -1043,9 +1064,12 @@ class EmbyPosterSync(Patch):
             return {"ok": True, "message": f"{item.name} 不在飞牛影视也有的媒体库中，已忽略"}
 
         kinds, _ = image_types_of(cfg)
-        r = self.sync_item(item, cfg=cfg, emby=emby, media=media)
-        self._commit_item_tags(item, r, kinds)
-        self._record_item_outcome(item, r, kinds)
+        kwargs = {"stop": stop} if stop is not None else {}
+        r = self.sync_item(item, cfg=cfg, emby=emby, media=media, **kwargs)
+        with _store.STATE_LOCK:
+            if workers.active(self.meta.id, stop):
+                self._commit_item_tags(item, r, kinds)
+                self._record_item_outcome(item, r, kinds)
         _log.audit("poster.sync.webhook", patch=self.meta.id,
                    result="ok" if r.get("synced") else "skip",
                    detail=f"{item.name} synced={r.get('synced')}")
@@ -1057,6 +1081,8 @@ class EmbyPosterSync(Patch):
                   dry_run: bool = False, stop: threading.Event | None = None,
                   image_types: list[str] | None = None) -> dict:
         """把单个条目的图片从 Emby 同步到飞牛影视。"""
+        if not workers.active(self.meta.id, stop):
+            return {"synced": [], "errors": ["同步已取消"]}
         if not _is_syncable(item):
             return {"synced": [], "message": ".strm 或飞牛影视不支持的类型，已忽略"}
         configured, unsupported = image_types_of(cfg)
@@ -1083,7 +1109,7 @@ class EmbyPosterSync(Patch):
         max_width = int(cfg.get("max_width") or 2000)
 
         for itype in configured:
-            if stop is not None and stop.is_set():
+            if not workers.active(self.meta.id, stop):
                 errors.append("同步已取消")
                 break
             if not item.has_image(itype):
@@ -1117,12 +1143,13 @@ class EmbyPosterSync(Patch):
                 if dry_run:
                     synced.append(f"{itype}(dry-run)")
                     continue
-                if stop is not None and stop.is_set():
+                if not workers.active(self.meta.id, stop):
                     errors.append("同步已取消，未上传或保存图片")
                     break
 
+                kwargs = {"stop": stop} if stop is not None else {}
                 resp = self._write_image(media, target, itype, data, cfg,
-                                         role_limit=SEASON_CREDIT_ROLE_MAX)
+                                         role_limit=SEASON_CREDIT_ROLE_MAX, **kwargs)
                 if resp.get("ok"):
                     synced.append(itype)
                     _log.info(f"{item.name} 的 {itype} 已同步", tag=self.meta.id)
@@ -1210,13 +1237,15 @@ class EmbyPosterSync(Patch):
         )
 
     def _write_image(self, media: MediaClient, target: dict, itype: str,
-                     data: bytes, cfg: dict, *, role_limit: int = 0) -> dict:
+                     data: bytes, cfg: dict, *, role_limit: int = 0,
+                     stop: threading.Event | None = None) -> dict:
         return _writer.write_image(
             media, target, itype, data,
             role_limit=role_limit,
             build_payload_fn=self._build_save_payload,
             same_image_fn=self._same_image,
             on_locked=self._record_locked_target,
+            can_write=lambda: workers.active(self.meta.id, stop),
         )
 
     def _record_locked_target(self, guid: str, field: str, target: dict) -> None:
@@ -1357,10 +1386,12 @@ class EmbyPosterSync(Patch):
         return None
 
     def _sync_item_request(self, body: dict) -> tuple[int, Any]:
+        item_id = str(body.get("item_id") or "").strip()
+        if item_id and not is_safe_emby_path_segment(item_id):
+            return 400, {"error": "无效的 Emby 条目 ID"}
         cfg = _store.CONFIG.all()
         emby = self._emby(cfg)
         media = self._media(cfg)
-        item_id = str(body.get("item_id") or "").strip()
         tmdb = str(body.get("tmdb") or "").strip()
         dry_run = bool(body.get("dry_run"))
 

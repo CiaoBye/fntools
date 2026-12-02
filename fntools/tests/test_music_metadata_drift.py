@@ -7,8 +7,9 @@
 能发现真实差异、不把「顺序不同」误报成差异、快速模式确实跳过未改动文件。
 """
 
-import os
+import io
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -17,10 +18,14 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "server"))
 
+from clients.http_ipv4 import NoRedirectHandler
+from patches._music import metadata_sync, online_search
 from patches.music_artist_enhancer import MusicArtistEnhancer
 
 
@@ -324,8 +329,13 @@ class TestMetadataRefresh(unittest.TestCase):
                 }}
             return True, None
 
+        def read_year(_path):
+            with sqlite3.connect(str(self.db_path)) as conn:
+                conn.execute("UPDATE track SET cover_guid = 'new-cover' WHERE guid = 'TG-1'")
+            return "2008"
+
         with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
-             patch.object(MusicArtistEnhancer, "_read_audio_year", return_value="2008"), \
+             patch.object(MusicArtistEnhancer, "_read_audio_year", side_effect=read_year), \
              patch.object(MusicArtistEnhancer, "_music_api", side_effect=fake_api):
             result = self.patch.refresh_missing_years(["TG-1"], "tok")
 
@@ -336,8 +346,47 @@ class TestMetadataRefresh(unittest.TestCase):
         self.assertEqual(post["artistGUIDs"], ["AG-摇滚人"])
         self.assertEqual(post["genreGUIDs"], ["GG-摇滚"])
         self.assertEqual(post["coverId"], "cover-id")
+        self.assertEqual(post["coverGUID"], "new-cover")
         self.assertEqual(post["discNo"], 2)
         self.assertEqual(post["trackNo"], 4)
+
+    def test_缺失年份修复拒绝其他曲目的响应(self):
+        for payload in ({"track": {"guid": "TG-2"}}, {"track": ["TG-1"]}, ["TG-1"]):
+            with self.subTest(payload=payload), \
+                 patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+                 patch.object(MusicArtistEnhancer, "_read_audio_year", return_value="2008"), \
+                 patch.object(MusicArtistEnhancer, "_music_api", return_value=(True, payload)) as music_api:
+                result = self.patch.refresh_missing_years(["TG-1"], "tok")
+                self.assertEqual(result["failed_count"], 1)
+                self.assertEqual(result["refreshed"], 0)
+                music_api.assert_called_once_with("/track/metadata?guid=TG-1", "tok")
+
+    def test_刷新超过500个GUID会分批查询且不会重复写入(self):
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("INSERT INTO track (guid, audio_file_id, title) VALUES ('TG-2', 1, '第二首')")
+        queries = []
+        connect_ro = metadata_sync.connect_ro
+
+        def trace_connection(*args, **kwargs):
+            conn = connect_ro(*args, **kwargs)
+            conn.set_trace_callback(queries.append)
+            return conn
+
+        def fake_api(path, _token, body=None):
+            return (True, {"track": {"guid": path.split("=")[-1]}}) if body is None else (True, None)
+
+        guids = ["TG-1", *(f"missing-{i}" for i in range(499)), "TG-2", "TG-1"]
+        with patch.object(MusicArtistEnhancer, "_find_music_db", return_value=self.db_path), \
+             patch.object(MusicArtistEnhancer, "_read_audio_tags", return_value={"title": "新标题"}), \
+             patch.object(MusicArtistEnhancer, "_music_api", side_effect=fake_api), \
+             patch.object(metadata_sync, "connect_ro", side_effect=trace_connection):
+            result = self.patch.refresh_metadata(guids, "tok")
+        self.assertEqual(result["requested"], 502)
+        self.assertEqual(result["refreshed"], 2)
+        track_queries = [query for query in queries if "WHERE t.guid IN" in query]
+        self.assertEqual(len(track_queries), 2)
+        self.assertNotIn("'TG-2'", track_queries[0])
+        self.assertIn("'TG-2'", track_queries[1])
 
     def test_已有年份不被缺失年份修复覆盖(self):
         with sqlite3.connect(str(self.db_path)) as conn:
@@ -382,6 +431,59 @@ class TestMetadataRefresh(unittest.TestCase):
             res = self.patch.refresh_metadata(["不存在的GUID"], "tok")
         self.assertEqual(res["found"], 0)
         self.assertEqual(res["refreshed"], 0)
+
+class TestMusicHttpBoundary(unittest.TestCase):
+    def test_local_music_api_disables_proxies_and_redirects_and_caps_reads(self):
+        response = io.BytesIO(b'{"code":0,"data":42}')
+        response.read = Mock(wraps=response.read)
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = response
+            self.assertEqual(metadata_sync.music_api("/track/metadata", "secret"), (True, 42))
+        proxy, redirect = build_opener.call_args.args
+        self.assertIsInstance(proxy, ProxyHandler)
+        self.assertEqual(proxy.proxies, {})
+        self.assertIsInstance(redirect, NoRedirectHandler)
+        response.read.assert_called_once_with(metadata_sync.MUSIC_API_MAX_RESPONSE_BYTES + 1)
+        self.assertTrue(response.closed)
+
+    def test_music_api_rejects_oversize_response_and_closes_it(self):
+        response = io.BytesIO(b"1234")
+        with patch.object(metadata_sync, "MUSIC_API_MAX_RESPONSE_BYTES", 3), \
+             patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = response
+            ok, error = metadata_sync.music_api("/track/metadata", "secret")
+        self.assertFalse(ok)
+        self.assertIn("大小限制", error)
+        self.assertTrue(response.closed)
+
+    def test_music_and_search_http_errors_are_closed(self):
+        for request, result in (
+            (lambda: metadata_sync.music_api("/track/metadata", "secret"), (False, "HTTP 302")),
+            (lambda: online_search.search_qq_artists("歌手"), []),
+        ):
+            with self.subTest(result=result):
+                response = io.BytesIO()
+                error = HTTPError("http://example.org", 302, "Redirect", {}, response)
+                with patch("urllib.request.build_opener") as build_opener:
+                    build_opener.return_value.open.side_effect = error
+                    self.assertEqual(request(), result)
+                self.assertTrue(response.closed)
+
+    def test_online_search_limits_response_and_disables_redirects_for_all_sources(self):
+        searches = (online_search.search_kugou_artists, online_search.search_netease_artists,
+                    online_search.search_qq_artists)
+        for search in searches:
+            with self.subTest(search=search.__name__):
+                response = io.BytesIO(b"1234")
+                response.read = Mock(wraps=response.read)
+                with patch.object(online_search, "MAX_RESPONSE_BYTES", 3), \
+                     patch("urllib.request.build_opener") as build_opener:
+                    build_opener.return_value.open.return_value = response
+                    self.assertEqual(search("歌手"), [])
+                self.assertIsInstance(build_opener.call_args.args[0], NoRedirectHandler)
+                response.read.assert_called_once_with(4)
+                self.assertTrue(response.closed)
+
 
 class TestMetadataDriftRoute(unittest.TestCase):
     """路由层的参数解析：曾因从 path 取 query 导致「全量检查」永远跑增量。"""

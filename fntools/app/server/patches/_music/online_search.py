@@ -5,13 +5,17 @@ import json
 import logging
 import re
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Callable
 
+from clients.http_ipv4 import NoRedirectHandler, read_json_limited
+
 logger = logging.getLogger("FnTools.MusicArtistEnhancer")
 
 SSL_CONTEXT = ssl.create_default_context()
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -30,6 +34,17 @@ _DERIVED_CN_WORDS = (
 )
 
 
+def _search_json(request: urllib.request.Request) -> dict:
+    opener = urllib.request.build_opener(NoRedirectHandler(), urllib.request.HTTPSHandler(context=SSL_CONTEXT))
+    try:
+        with opener.open(request, timeout=6) as resp:
+            return read_json_limited(resp, MAX_RESPONSE_BYTES, err_cls=ValueError,
+                                     oversize_msg="歌手检索响应超过大小限制")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
+
+
 def search_kugou_artists(keyword: str, limit: int = 8) -> list[dict]:
     """酷狗歌手搜索，同时兼容新旧两种 mobilecdn 返回结构。"""
     results = []
@@ -37,36 +52,35 @@ def search_kugou_artists(keyword: str, limit: int = 8) -> list[dict]:
         url = ("http://mobilecdn.kugou.com/api/v3/search/singer"
                f"?keyword={urllib.parse.quote(keyword)}&page=1&pagesize={limit}")
         req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
-        with urllib.request.urlopen(req, timeout=6, context=SSL_CONTEXT) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            payload = data.get("data") or {}
-            if isinstance(payload, dict):
-                info_list = payload.get("info") or []
-            elif isinstance(payload, list):
-                info_list = payload
-            else:
-                info_list = []
+        data = _search_json(req)
+        payload = data.get("data") or {}
+        if isinstance(payload, dict):
+            info_list = payload.get("info") or []
+        elif isinstance(payload, list):
+            info_list = payload
+        else:
+            info_list = []
 
-            for item in info_list:
-                if not isinstance(item, dict):
-                    continue
-                singer_id = str(item.get("singerid") or item.get("SingerId") or "")
-                name = item.get("singername") or item.get("SingerName") or ""
-                if not singer_id or not name:
-                    continue
-                img = (item.get("imgurl") or "").replace("{size}", "480")
-                if not img:
-                    img = f"https://imge.kugou.com/soft/collection/{singer_id}.jpg"
-                results.append({
-                    "platform": "kugou",
-                    "platform_name": "酷狗音乐",
-                    "artist_id": singer_id,
-                    "name": name,
-                    "avatar_url": img,
-                    "album_count": item.get("albumcount", 0),
-                    "song_count": item.get("songcount", 0),
-                    "desc": f"专辑: {item.get('albumcount', 0)} | 单曲: {item.get('songcount', 0)}",
-                })
+        for item in info_list:
+            if not isinstance(item, dict):
+                continue
+            singer_id = str(item.get("singerid") or item.get("SingerId") or "")
+            name = item.get("singername") or item.get("SingerName") or ""
+            if not singer_id or not name:
+                continue
+            img = (item.get("imgurl") or "").replace("{size}", "480")
+            if not img:
+                img = f"https://imge.kugou.com/soft/collection/{singer_id}.jpg"
+            results.append({
+                "platform": "kugou",
+                "platform_name": "酷狗音乐",
+                "artist_id": singer_id,
+                "name": name,
+                "avatar_url": img,
+                "album_count": item.get("albumcount", 0),
+                "song_count": item.get("songcount", 0),
+                "desc": f"专辑: {item.get('albumcount', 0)} | 单曲: {item.get('songcount', 0)}",
+            })
     except Exception as e:
         logger.debug(f"酷狗音乐搜图失败: {e}")
     if not results:
@@ -90,26 +104,25 @@ def search_netease_artists(keyword: str, limit: int = 8) -> list[dict]:
             "Content-Type": "application/x-www-form-urlencoded",
         })
         req = urllib.request.Request(url, data=data, headers=headers)
-        with urllib.request.urlopen(req, timeout=6, context=SSL_CONTEXT) as resp:
-            res_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            artists = res_data.get("result", {}).get("artists", [])
-            for a in artists:
-                raw_pic = a.get("picUrl") or a.get("img1v1Url", "")
-                if not raw_pic:
-                    continue
-                avatar = raw_pic if "?" in raw_pic else f"{raw_pic}?param=640y640"
-                alias = " / ".join(a.get("alias", []))
-                results.append({
-                    "platform": "netease",
-                    "platform_name": "网易云音乐",
-                    "artist_id": str(a.get("id", "")),
-                    "name": a.get("name", ""),
-                    "alias": alias,
-                    "avatar_url": avatar,
-                    "album_count": a.get("albumSize", 0),
-                    "song_count": a.get("musicSize", 0),
-                    "desc": f"别名: {alias}" if alias else f"专辑: {a.get('albumSize', 0)}",
-                })
+        res_data = _search_json(req)
+        artists = res_data.get("result", {}).get("artists", [])
+        for a in artists:
+            raw_pic = a.get("picUrl") or a.get("img1v1Url", "")
+            if not raw_pic:
+                continue
+            avatar = raw_pic if "?" in raw_pic else f"{raw_pic}?param=640y640"
+            alias = " / ".join(a.get("alias", []))
+            results.append({
+                "platform": "netease",
+                "platform_name": "网易云音乐",
+                "artist_id": str(a.get("id", "")),
+                "name": a.get("name", ""),
+                "alias": alias,
+                "avatar_url": avatar,
+                "album_count": a.get("albumSize", 0),
+                "song_count": a.get("musicSize", 0),
+                "desc": f"别名: {alias}" if alias else f"专辑: {a.get('albumSize', 0)}",
+            })
     except Exception as e:
         logger.debug(f"网易云音乐搜图失败: {e}")
     return results
@@ -138,27 +151,26 @@ def search_qq_artists(keyword: str, limit: int = 8) -> list[dict]:
             "Content-Type": "application/json",
         })
         req = urllib.request.Request(url, data=req_data, headers=headers)
-        with urllib.request.urlopen(req, timeout=6, context=SSL_CONTEXT) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            service_data = data.get("music.search.SearchCgiService", {})
-            singer_list = (
-                service_data.get("data", {}).get("body", {}).get("singer", {}).get("list", [])
-            )
-            for s in singer_list:
-                mid = s.get("singerMID", "")
-                if not mid:
-                    continue
-                avatar = f"https://y.gtimg.cn/music/photo_new/T001R500x500M000{mid}.jpg"
-                results.append({
-                    "platform": "qq",
-                    "platform_name": "QQ音乐",
-                    "artist_id": mid,
-                    "name": s.get("singerName", ""),
-                    "avatar_url": avatar,
-                    "song_count": s.get("songNum", 0),
-                    "album_count": s.get("albumNum", 0),
-                    "desc": f"单曲: {s.get('songNum', 0)} | 专辑: {s.get('albumNum', 0)}",
-                })
+        data = _search_json(req)
+        service_data = data.get("music.search.SearchCgiService", {})
+        singer_list = (
+            service_data.get("data", {}).get("body", {}).get("singer", {}).get("list", [])
+        )
+        for s in singer_list:
+            mid = s.get("singerMID", "")
+            if not mid:
+                continue
+            avatar = f"https://y.gtimg.cn/music/photo_new/T001R500x500M000{mid}.jpg"
+            results.append({
+                "platform": "qq",
+                "platform_name": "QQ音乐",
+                "artist_id": mid,
+                "name": s.get("singerName", ""),
+                "avatar_url": avatar,
+                "song_count": s.get("songNum", 0),
+                "album_count": s.get("albumNum", 0),
+                "desc": f"单曲: {s.get('songNum', 0)} | 专辑: {s.get('albumNum', 0)}",
+            })
     except Exception as e:
         logger.debug(f"QQ音乐搜图失败: {e}")
     return results

@@ -13,9 +13,11 @@ import base64
 import binascii
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from clients import secure_download
-from clients.icon_library import IconLibrary, png_problem
+from clients.http_ipv4 import validate_http_proxy_url
+from clients.icon_library import IconLibrary, IconLibraryError, png_problem
 from core import backup as _backup
 from core import env as _env
 from core import patch as _patch
@@ -52,6 +54,18 @@ def overlay_index_path() -> Path:
     return Path(_env.DATA_ROOT) / "icon-index-overlay.json"
 
 
+def outbound_proxy_url(proxy_url: str | None = None) -> str:
+    raw = _store.CONFIG.get("tmdb_proxy_url") if proxy_url is None else proxy_url
+    try:
+        proxy = validate_http_proxy_url(str(raw or ""))
+        if (proxy.lower().startswith("http://") and urlsplit(proxy).port != 0
+                and not any(c.isspace() or ord(c) < 32 or c in "\x7f@\\" for c in proxy)):
+            return proxy
+    except ValueError:
+        pass
+    return ""
+
+
 def build_library(
     *,
     cache: Path | None = None,
@@ -60,11 +74,10 @@ def build_library(
     index_path: Path | None = None,
     proxy_url: str | None = None,
 ) -> IconLibrary:
-    proxy = str(_store.CONFIG.get("poster_proxy_url") or "") if proxy_url is None else proxy_url
     return IconLibrary(
         cache if cache is not None else cache_dir(),
         index_path if index_path is not None else LIBRARY_INDEX,
-        proxy_url=proxy,
+        proxy_url=outbound_proxy_url(proxy_url),
         local_dir=local if local is not None else local_dir(),
         overlay_index_path=overlay if overlay is not None else overlay_index_path(),
     )
@@ -112,8 +125,7 @@ def resolve_icon_payload(
             raise ValueError("图标 base64 无法解码") from exc
         return data, source or "upload", name or fallback_name
     if body.get("url"):
-        proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
-        data = secure_download.download_image(str(body["url"]), proxy_url=proxy)
+        data = secure_download.download_image(str(body["url"]), proxy_url=outbound_proxy_url())
         return data, source or "url", name or Path(str(body["url"])).name or fallback_name
     if body.get("reuse_source") and body.get("reuse_name"):
         reused = read_existing_icon_bytes(str(body["reuse_source"]), str(body["reuse_name"]))
@@ -124,7 +136,10 @@ def resolve_icon_payload(
             raise ValueError("可复用图标内容已变更，请刷新列表后重试")
         return reused, source or "reuse", name or str(body["reuse_name"]) or fallback_name
     if source and name:
-        return library_fn().ensure_cached(source, name).read_bytes(), source, name
+        data = library_fn().read_cached_bytes(source, name)
+        if data is None:
+            raise IconLibraryError(f"无法读取图标：{source}/{name}")
+        return data, source, name
     raise ValueError("请提供图标库条目、上传内容或图片直链")
 
 

@@ -1,4 +1,4 @@
-"""飞牛音乐子系统公共原语：只读 SQLite 连接、文件签名与外置歌词 sidecar 扫描。"""
+"""飞牛音乐子系统公共原语：SQLite 连接、文件签名与外置歌词 sidecar 扫描。"""
 from __future__ import annotations
 
 import sqlite3
@@ -21,6 +21,20 @@ def connect_ro(db_path: Path | str, *, timeout: float = 10.0,
         Path(db_path).resolve().as_uri() + "?mode=ro",
         uri=True,
         timeout=timeout,
+    )
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    return conn
+
+
+def connect_rw(db_path: Path | str, *, timeout: float = 10.0,
+               row_factory: Any = None) -> sqlite3.Connection:
+    """打开现有数据库，由调用方显式管理写入事务。"""
+    conn = sqlite3.connect(
+        Path(db_path).resolve().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=timeout,
+        isolation_level=None,
     )
     if row_factory is not None:
         conn.row_factory = row_factory

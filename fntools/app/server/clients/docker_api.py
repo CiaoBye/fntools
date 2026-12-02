@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import re
+import select
 import socket
 import tarfile
 import threading
@@ -104,6 +105,46 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
             sock.close()
             raise
         self.sock = sock
+
+
+class _EventSocketReader(io.RawIOBase):
+    """在 HTTP 分块解码层下轮询，空闲时保留缓冲的部分响应。"""
+
+    def __init__(self, stop: threading.Event, poll_timeout: float):
+        super().__init__()
+        self._stop = stop
+        self._poll_timeout_ms = max(1, int(poll_timeout * 1000))
+        self._poller = select.poll()
+        self._source: socket.SocketIO | None = None
+        self.streaming = False
+
+    def response(self, sock: socket.socket, *args, **kwargs) -> http.client.HTTPResponse:
+        self._source = sock.makefile("rb", buffering=0)
+        self._poller.register(self._source, select.POLLIN)
+        return http.client.HTTPResponse(self, *args, **kwargs)
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        return io.BufferedReader(self)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        source = self._source
+        assert source is not None
+        if not self.streaming:
+            return source.readinto(buffer)
+        while not self._stop.is_set():
+            if self._poller.poll(self._poll_timeout_ms) and not self._stop.is_set():
+                return source.readinto(buffer)
+        return 0
+
+    def close(self) -> None:
+        try:
+            if self._source is not None:
+                self._source.close()
+        finally:
+            super().close()
 
 
 @dataclass
@@ -382,23 +423,27 @@ class DockerClient:
         filters = json.dumps({"type": ["container"], "event": ["start"]})
         query = urllib.parse.urlencode({"filters": filters})
         conn = _UnixHTTPConnection(self.socket_path, timeout=read_timeout)
+        reader = _EventSocketReader(stop_event, min(1.0, read_timeout))
+        conn.response_class = reader.response
         try:
+            if stop_event.is_set():
+                return
             conn.request("GET", f"/events?{query}", headers={"Host": "localhost"})
             resp = conn.getresponse()
             if resp.status != 200:
                 raise DockerUnavailable(f"Docker events 返回 {resp.status}")
+            reader.streaming = True
             buf = b""
             while not stop_event.is_set():
-                try:
-                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
-                except (socket.timeout, TimeoutError):
-                    continue
+                chunk = resp.read1(4096)
                 if not chunk:
                     break
                 buf += chunk
                 if len(buf) > 1024 * 1024:
                     buf = buf[-65536:]
                 while b"\n" in buf:
+                    if stop_event.is_set():
+                        return
                     line, buf = buf.split(b"\n", 1)
                     line = line.strip()
                     if not line:
@@ -411,7 +456,7 @@ class DockerClient:
                         yield evt
         except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
             raise DockerUnavailable(f"无法连接 Docker events：{exc}") from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             if not stop_event.is_set():
                 raise DockerUnavailable(f"Docker events 连接断开：{exc}") from exc
         finally:
@@ -419,6 +464,7 @@ class DockerClient:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
+            reader.close()
 
     def list_images(self) -> list[dict[str, Any]]:
         """列出本地镜像（用于「本地镜像」视图与 slug 对照）。"""

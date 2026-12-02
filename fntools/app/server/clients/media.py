@@ -250,12 +250,11 @@ class MediaClient:
         except Exception as exc:  # 网络层错误
             return ApiResponse(ok=False, status=0, data=None, error=str(exc))
 
-        data_out: Any = None
-        if raw:
-            try:
-                data_out = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                data_out = None
+        try:
+            data_out = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            error = "影视 API 未返回有效 JSON" if status == 200 else f"HTTP {status}"
+            return ApiResponse(ok=False, status=status, data=None, raw=raw, error=error)
 
         ok = status == 200 and not (isinstance(data_out, dict) and data_out.get("code") not in (0, None))
         err = ""
@@ -308,7 +307,7 @@ class MediaClient:
     def check_token(self) -> tuple[bool, str]:
         """校验当前 token 是否可用。"""
         resp = self.user_info()
-        if resp.ok:
+        if resp.ok and isinstance(resp.data, dict) and isinstance(resp.data.get("data"), dict):
             return True, ""
         return False, resp.error or "token 无效或已过期"
 

@@ -85,6 +85,7 @@ class TmdbClient:
         except TmdbError:
             raise
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise TmdbError(f'TMDB 请求失败（HTTP {exc.code}）') from None
         except Exception:
             # 网络异常可能带含 api_key 的 URL，不能将原异常暴露给日志/前端。

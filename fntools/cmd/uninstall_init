@@ -23,6 +23,7 @@ WAIT="${FNTOOLS_UNINSTALL_WAIT:-120}"
 DISAPPEAR_WAIT="${FNTOOLS_UNINSTALL_DISAPPEAR_WAIT:-60}"
 MANIFEST="${FNTOOLS_APP_MANIFEST:-/var/apps/${APP_NAME}/manifest}"
 FOREGROUND="${FNTOOLS_UNINSTALL_FOREGROUND:-0}"
+JOB_RC=0
 
 _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_common.sh
@@ -55,10 +56,10 @@ fi
             if [ -z "${RUNNER}" ] || [ ! -d "${RUNNER}" ] || [ -L "${RUNNER}" ]; then
                 echo "！创建回滚临时目录失败，无法自动回滚"
             else
-                cp -a "${SERVER_DIR}" "${RUNNER}/server" && \
+                cp -a "${SERVER_DIR}" "${RUNNER}/server" && cp "${_CMD_DIR}/_common.sh" "${RUNNER}/_common.sh" && \
                     find "${RUNNER}" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null
             fi
-            if [ -z "${RUNNER}" ] || [ ! -f "${RUNNER}/server/bin/fntools" ]; then
+            if [ -z "${RUNNER}" ] || [ ! -f "${RUNNER}/server/bin/fntools" ] || [ ! -f "${RUNNER}/_common.sh" ]; then
                 echo "！复制回滚程序失败，无法自动回滚"
                 [ -n "${RUNNER}" ] && rm -rf "${RUNNER}" 2>/dev/null || true
             else
@@ -76,6 +77,10 @@ fi
                 # shellcheck disable=SC2016
                 JOB='
                     log() { echo "$(date "+%Y-%m-%d %H:%M:%S") $*" >> "$LOG"; }
+                    if ! . "$RUNNER/_common.sh"; then
+                        log "！无法加载生命周期锁函数，已中止回滚"
+                        rm -rf "$RUNNER"; exit 1
+                    fi
                     manifest_stamp() {
                         stat -c "%i:%Y" "$1" 2>/dev/null || stat -f "%i:%m" "$1" 2>/dev/null || echo ""
                     }
@@ -130,23 +135,15 @@ fi
                             log "  确认需要还原：重新安装本应用后执行 fntools rollback-all --force"
                         fi
                     }
-                    if command -v flock >/dev/null 2>&1; then
-                        (
-                            if flock -x 9; then
-                                do_rollback
-                            else
-                                log "！无法获取生命周期锁（flock 失败），已中止回滚以免与安装/升级并发冲突"
-                                exit 1
-                            fi
-                        ) 9>"$LOCK_FILE"
-                    else
-                        do_rollback
+                    if ! fntools_with_lifecycle_lock "$LOCK_FILE" do_rollback 2>>"$LOG"; then
+                        log "！无法在生命周期锁内完成回滚，已中止"
+                        rm -rf "$RUNNER"; exit 1
                     fi
                     rm -rf "$RUNNER"
                 '
                 export LOG WAIT DISAPPEAR_WAIT MANIFEST HAD_MANIFEST MANIFEST_STAMP RUNNER DATA_DIR PY GEN_FILE LOCK_FILE GEN_AT_UNINSTALL
                 if [ "${FOREGROUND}" = "1" ]; then
-                    bash -c "${JOB}"
+                    bash -c "${JOB}" || JOB_RC=$?
                 elif command -v setsid >/dev/null 2>&1; then
                     setsid nohup bash -c "${JOB}" </dev/null >/dev/null 2>&1 &
                 else
@@ -157,4 +154,4 @@ fi
     fi
 } >> "${LOG}" 2>&1
 
-exit 0
+exit "${JOB_RC}"

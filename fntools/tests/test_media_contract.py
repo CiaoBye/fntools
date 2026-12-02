@@ -9,7 +9,7 @@ import unittest
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app/server'))
 if 'TRIM_PKGVAR' not in os.environ:
@@ -51,6 +51,39 @@ class MediaContractTests(unittest.TestCase):
         return self.patch._write_image(self.media, {'guid': 'g1'}, 'Primary',
                                        b'\xff\xd8EMBY-IMAGE', cfg)
 
+    def test_request_rejects_empty_or_non_json_http_200(self):
+        client = MediaClient('http://localhost', 'token')
+        client._open_request = MagicMock()
+        upstream = client._open_request.return_value.__enter__.return_value
+        upstream.status = 200
+        for payload in (b'', b'  ', b'<html>Login</html>', b'{"code":', b'\xff'):
+            with self.subTest(payload=payload):
+                upstream.read.return_value = payload
+                result = client.version()
+                self.assertFalse(result.ok)
+                self.assertEqual(result.status, 200)
+                self.assertIsNone(result.data)
+                self.assertEqual(result.raw, payload)
+                self.assertIn('JSON', result.error)
+
+    def test_request_preserves_valid_json_and_api_errors(self):
+        client = MediaClient('http://localhost', 'token')
+        client._open_request = MagicMock()
+        upstream = client._open_request.return_value.__enter__.return_value
+        upstream.status = 200
+        upstream.read.return_value = b'{"code":0,"data":{"name":"tester"}}'
+        self.assertEqual(client.check_token(), (True, ''))
+        upstream.read.return_value = b'{"code":12,"msg":"invalid token"}'
+        self.assertEqual(client.check_token(), (False, 'invalid token'))
+        for payload in (b'null', b'[]', b'{"code":0}'):
+            with self.subTest(payload=payload):
+                upstream.read.return_value = payload
+                self.assertTrue(client.version().ok)
+                self.assertFalse(client.check_token()[0])
+        upstream.status = 503
+        upstream.read.return_value = b'<html>Maintenance</html>'
+        self.assertEqual(client.version().error, 'HTTP 503')
+
     def test_incomplete_or_failed_media_list_is_not_treated_as_unmatched(self):
         self.media.libraries.return_value = response({'total': 2, 'list': [
             {'guid': 'g1', 'title': '电影'}]})
@@ -79,15 +112,17 @@ class MediaContractTests(unittest.TestCase):
                 self.assertEqual(fields['image_type'].get_content(), expected)
                 self.assertEqual(fields['file'].get_payload(decode=True), path.read_bytes())
 
-    def test_detail_failure_prevents_all_writes(self):
+    def test_detail_failure_prevents_saving(self):
         for detail in [response(None, False), response({}), response(None), response({'unexpected': 'partial'})]:
             with self.subTest(detail=detail):
+                self.media.reset_mock()
                 self.media.get_edit_detail.side_effect = None
                 self.media.get_edit_detail.return_value = detail
                 result = self.write()
                 self.assertFalse(result['ok'])
                 self.assertEqual(result['stage'], 'detail')
-                self.media.upload_image.assert_not_called()
+                self.assertEqual([call[0] for call in self.media.method_calls],
+                                 ['upload_image', 'get_edit_detail'])
                 self.media.save_edit_detail.assert_not_called()
 
     def test_success_response_without_changed_image_is_failure(self):
@@ -119,7 +154,7 @@ class MediaContractTests(unittest.TestCase):
         self.assertEqual(DETAIL, original)
         self.assertNotIn('poster', payload)
         self.assertEqual([call[0] for call in self.media.method_calls],
-                         ['get_edit_detail', 'upload_image', 'save_edit_detail', 'get_edit_detail'])
+                         ['upload_image', 'get_edit_detail', 'save_edit_detail', 'get_edit_detail'])
 
     def test_legacy_cloud_mode_still_uploads_emby_bytes(self):
         captured = []

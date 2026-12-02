@@ -13,7 +13,7 @@ from clients.fanart import FanartClient, FanartError
 from core import env as _env
 from core import js_bundle
 from core import store as _store
-from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
+from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, build_ctx, register
 from patches._media_sync.helpers import upload_image_bytes
 
 MARKER = "Object.assign({},b,{lan:x})"  # 旧版误改刮削搜索的标记
@@ -420,27 +420,41 @@ class PosterSearchAllLanguages(Patch):
         # guid 会拼进 /item/{guid} 路径，只接受影视条目 guid 的字符集，防止路径注入。
         if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", guid):
             raise ValueError("无效的条目 guid")
-        target = None
-        entries = media.library_entries()
-        if entries:
-            target = next((item for item in entries if str(item.get("guid")) == guid), None)
-        if not target:
-            resp = media.item_info(guid)
-            if resp.ok and isinstance(resp.data, dict):
-                inner = resp.data.get("data")
-                target = inner if isinstance(inner, dict) else resp.data
+        resp = media.item_info(guid)
+        target = {}
+        if resp.ok and isinstance(resp.data, dict):
+            inner = resp.data.get("data")
+            target = inner if isinstance(inner, dict) else resp.data
+        source = body.get("source", "tmdb")
+        categories = {"movie", "tv", "collection", "person"}
+        tvdb_fields = ("tvdb_id", "thetvdb_id", "tvdb")
+
+        def identity(item: dict) -> tuple[str, re.Match[str] | None]:
+            category = str(item.get("type") or item.get("category") or "").lower()
+            category = {"series": "tv", "boxset": "collection"}.get(category, category)
+            raw_id = str(item.get("tmdb_id") or item.get("trim_id") or "")
+            return category, re.fullmatch(r"(?:tm|tt)?([0-9]+)", raw_id.strip())
+
+        category, match = identity(target)
+        needs_external_id = (source == "fanart" and category == "tv"
+                             and not any(target.get(field) for field in tvdb_fields)
+                             and not str(target.get("imdb_id") or "").strip().startswith("tt"))
+        if category not in categories or not match or needs_external_id:
+            entry = next((item for item in media.library_entries() if str(item.get("guid")) == guid), {})
+            listed_category, listed_match = identity(entry)
+            if category not in categories and listed_category:
+                category = listed_category
+            match = match or listed_match
+            target = {**entry, **{key: value for key, value in target.items() if value}}
         if not target:
             raise ValueError("在影视中找不到目标条目")
-        category = str(target.get("type") or target.get("category") or body.get("category") or "").lower()
-        category = {"series": "tv", "boxset": "collection"}.get(category, category)
-        if category not in {"movie", "tv", "collection", "person"}:
+        category = category or identity({"category": body.get("category")})[0]
+        if category not in categories:
             raise ValueError("当前支持电影、剧集、合集的海报搜索")
-        raw_id = str(target.get("tmdb_id") or target.get("trim_id") or "")
-        match = re.fullmatch(r"(?:tm|tt)?([0-9]+)", raw_id.strip())
         if not match:
             raise ValueError("条目缺少可确认的 TMDB ID，请先完成刮削")
 
-        if body.get("source") == "native":
+        if source == "native":
             if category not in {"movie", "tv"}:
                 raise ValueError("飞牛中英文海报当前支持电影和剧集")
             cloud = FnCloudClient()
@@ -480,7 +494,7 @@ class PosterSearchAllLanguages(Patch):
                                "fntools_cloud_path": path, "language": language})
             return {"images": images}, media, cloud
 
-        if body.get("source") == "fanart":
+        if source == "fanart":
             if category not in {"movie", "tv"}:
                 raise ValueError("Fanart 海报当前仅支持电影和剧集")
             fanart_token = (cfg.get("fanart_token") or "").strip()
@@ -490,21 +504,8 @@ class PosterSearchAllLanguages(Patch):
             fanart = FanartClient(fanart_token, proxy_url=proxy_url)
 
             imdb_id = str(target.get("imdb_id") or "").strip()
-            tvdb_id = str(target.get("tvdb_id") or target.get("thetvdb_id") or target.get("tvdb") or "").strip()
+            tvdb_id = next((str(target[field]).strip() for field in tvdb_fields if target.get(field)), "")
             tmdb_id = match[1]
-
-            if category == "tv" and not tvdb_id:
-                try:
-                    info_resp = media.item_info(guid)
-                    if info_resp.ok and isinstance(info_resp.data, dict):
-                        inner = info_resp.data.get("data")
-                        detail = inner if isinstance(inner, dict) else info_resp.data
-                        if isinstance(detail, dict):
-                            tvdb_id = str(detail.get("tvdb_id") or detail.get("thetvdb_id") or detail.get("tvdb") or "").strip()
-                            if not imdb_id and detail.get("imdb_id"):
-                                imdb_id = str(detail.get("imdb_id")).strip()
-                except Exception:
-                    pass
 
             if category == "tv" and not tvdb_id and cfg.get("tmdb_token"):
                 try:
@@ -565,7 +566,7 @@ class PosterSearchAllLanguages(Patch):
                     })
             return {"images": images}, media, fanart
 
-        if body.get("source", "tmdb") != "tmdb":
+        if source != "tmdb":
             raise ValueError("不支持的图片来源")
 
         tmdb = TmdbClient(cfg.get("tmdb_token") or "", proxy_url=cfg.get("tmdb_proxy_url") or "")
@@ -588,11 +589,11 @@ class PosterSearchAllLanguages(Patch):
         return {"images": images}, media, tmdb
 
 
-    def _is_enabled(self) -> bool:
+    def _is_enabled(self, ctx: PatchContext) -> bool:
         if _store.patch_state(self.meta.id).get("enabled"):
             return True
         try:
-            return bool(self.check(PatchContext()).enabled)
+            return bool(self.check(ctx).enabled)
         except Exception:
             return False
 
@@ -601,7 +602,7 @@ class PosterSearchAllLanguages(Patch):
             return None
         if method != "POST":
             return 405, {"error": "仅支持 POST"}
-        if not self._is_enabled():
+        if not self._is_enabled(build_ctx(self, with_backup=False)):
             return 409, {"error": "海报搜索补丁未启用"}
         try:
             data, media, client = self._images(body)

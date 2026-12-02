@@ -137,31 +137,38 @@ def cmd_disable(args) -> int:
 def cmd_reapply_all(args) -> int:
     """重新应用所有已启用的补丁（应用升级后自动同步最新补丁代码）。"""
     import os
-    # 本命令跑在升级回调里，会阻塞应用中心的安装进度；首轮同步交给重启后的服务。
+    # 只在本次重新应用期间标记延迟同步，首轮工作由常驻服务接手。
+    previous = os.environ.get("FNTOOLS_DEFER_SYNC")
     os.environ["FNTOOLS_DEFER_SYNC"] = "1"
-    _load()
-    print(_c("── 重新应用所有已启用补丁 ────────────────────────", "b"))
-    count = 0
-    errors = 0
-    for p in _patch.all_patches():
-        st = _patch.status_of(p)
-        sp = _store.patch_state(p.meta.id)
-        should_reapply = bool(st.enabled or sp.get("enabled"))
-        if should_reapply:
-            count += 1
-            print(f"正在重新应用: {p.meta.id} ({p.meta.name})...")
-            res = _patch.enable(p, dry_run=getattr(args, "dry_run", False))
-            tag = _c("成功", "g") if res.ok else _c("失败", "r")
-            print(f"  [{tag}] {res.message}")
-            if not res.ok:
-                errors += 1
-            for a in res.actions:
-                print(f"    · {a}")
-            for w in res.warnings:
-                print(_c(f"    ! {w}", "y"))
-    if count == 0:
-        print("无需要重新应用的补丁。")
-    return 1 if errors else 0
+    try:
+        _load()
+        print(_c("── 重新应用所有已启用补丁 ────────────────────────", "b"))
+        count = 0
+        errors = 0
+        for p in _patch.all_patches():
+            st = _patch.status_of(p)
+            sp = _store.patch_state(p.meta.id)
+            should_reapply = bool(st.enabled or sp.get("enabled"))
+            if should_reapply:
+                count += 1
+                print(f"正在重新应用: {p.meta.id} ({p.meta.name})...")
+                res = _patch.enable(p, dry_run=getattr(args, "dry_run", False))
+                tag = _c("成功", "g") if res.ok else _c("失败", "r")
+                print(f"  [{tag}] {res.message}")
+                if not res.ok:
+                    errors += 1
+                for a in res.actions:
+                    print(f"    · {a}")
+                for w in res.warnings:
+                    print(_c(f"    ! {w}", "y"))
+        if count == 0:
+            print("无需要重新应用的补丁。")
+        return 1 if errors else 0
+    finally:
+        if previous is None:
+            os.environ.pop("FNTOOLS_DEFER_SYNC", None)
+        else:
+            os.environ["FNTOOLS_DEFER_SYNC"] = previous
 
 
 def cmd_logs(args) -> int:
@@ -243,14 +250,17 @@ def cmd_config(args) -> int:
                 return 1
             if k not in _store.CONFIG.defaults and not isinstance(updates[k], (bool, int, list)):
                 print(_c(f"提示：{k} 不是内置配置项，将按字符串保存", "y"))
-        _store.CONFIG.update(updates)
-        _log.audit("config.update", detail=",".join(updates.keys()))
+        cleared = _store.update_config(updates)
+        _log.audit("config.update", detail=",".join([*updates, *cleared]))
+        if cleared:
+            _log.audit("config.credential_cleared", result="warn",
+                       detail="地址已变更：" + ",".join(cleared))
         print(f"已更新 {len(updates)} 项配置")
         if updates.get("require_admin_token") is True:
             import threading as _threading
             import server_auth as _auth
             token_path = env.DATA_ROOT / "admin_token"
-            _auth.ensure_auth_artifacts(token_path, _threading.Lock())
+            _auth.read_or_create_admin_token(token_path, _threading.Lock())
             print(f"管理员令牌已就绪（0600）：{token_path}")
     cfg = _store.CONFIG.all()
     for k in sorted(cfg):
@@ -528,7 +538,8 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "func", None):
         parser.print_help()
         return 0
-    env.ensure_dirs()
+    if args.func is not cmd_serve:
+        env.ensure_dirs()
     return args.func(args)
 
 

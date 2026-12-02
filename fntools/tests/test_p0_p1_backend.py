@@ -223,8 +223,7 @@ class P0P1BackendTests(unittest.TestCase):
     # 4. M3 + M4: PUBLIC_API_PATHS Sec-Fetch-Site 与空 Host 拒绝
     def test_m3_m4_sec_fetch_site_and_empty_host(self):
         self.assertFalse(server._trusted_host(""))
-        with patch.object(server._store.CONFIG, "get",
-                          side_effect=lambda k, d=None: False if k == "require_admin_token" else d):
+        with patch.object(server, "_admin_auth_required", return_value=False):
             no_host = _handler(host="", path="/api/config")
             self.assertFalse(no_host._authorize_api("GET", "/api/config"))
             self.assertEqual(no_host.json.call_args.args[0], 403)
@@ -337,10 +336,10 @@ class P0P1BackendTests(unittest.TestCase):
         self.assertEqual(dst.stat().st_mode & 0o777, 0o640)
 
         with patch.object(server.os, "kill", side_effect=OSError("boom")) as kill_mock, \
-             patch.object(server.os, "_exit") as exit_mock:
-            server._graceful_shutdown_or_exit(fallback_timeout=0.01)
+             patch.object(server._log, "error") as log:
+            server._request_shutdown()
         kill_mock.assert_called_once()
-        exit_mock.assert_called_once_with(0)
+        self.assertIn("boom", log.call_args.args[0])
 
     # 9. Item 10: /api/docker-icon?source=docker、DELETE unquote、安全 bool、畸形 JSON、exec shell=False、CLI 脱敏
     def test_item10_hardening_details(self):

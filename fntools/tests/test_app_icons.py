@@ -32,7 +32,9 @@ from patches import fnos_app_icons as m  # noqa: E402
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
-ORIGINAL_PNG = b"\x89PNG\r\n\x1a\n" + b"official-fnos-icon"
+ORIGINAL_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+)
 APPS = ("trim.docker", "trim.media", "trim.photos", "trim_underscore")
 
 
@@ -196,6 +198,18 @@ class AppIconTest(unittest.TestCase):
 
         self.patch._write_icon("trim.docker", PNG_BYTES, source="hd", name="x")
         self.assertEqual(self.patch.icon_bytes("app", "trim.docker"), PNG_BYTES)
+
+    def test_icon_bytes_rejects_stored_and_live_symlinks(self):
+        self.patch._write_icon("trim.docker", PNG_BYTES, source="hd", name="x")
+        stored = self.patch._stored_path("trim.docker")
+        other = self.root / "other.png"
+        stored.rename(other)
+        stored.symlink_to(other)
+        self.assertEqual(self.patch.icon_bytes("app", "trim.docker"), ORIGINAL_PNG)
+        target = self.patch._target("trim.docker")
+        target.unlink()
+        target.symlink_to(other)
+        self.assertIsNone(self.patch.icon_bytes("app", "trim.docker"))
 
 
 class AppIconMetaTest(unittest.TestCase):

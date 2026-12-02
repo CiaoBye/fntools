@@ -88,8 +88,71 @@ class LibraryScopeFailureTests(_Harness):
         self.assertEqual(code, 503)
         sync_item.assert_not_called()
 
+    def test_sync_item_route_rejects_invalid_item_id_before_querying_emby(self):
+        for identifier in ("../Items", "..", "1/2", "1%2F2", "1?x=2", "1#2"):
+            with self.subTest(identifier=identifier):
+                status, body = self.worker.handle_request(
+                    "POST", "/sync-item", {"item_id": identifier, "tmdb": "1"})
+                self.assertEqual(status, 400)
+                self.assertIn("无效的 Emby 条目 ID", body["error"])
+        self.emby.item.assert_not_called()
+        self.emby.items.assert_not_called()
+
 
 class PerTypeBaselineTests(_Harness):
+    def test_poll_skips_a_changed_item_sharing_an_unchanged_items_target(self):
+        self.items.append(EmbyItem(id="2", name="A", item_type="Movie",
+                                   image_tags={"Primary": "p2"}, provider_ids={"Tmdb": "1"}))
+        self.state["emby_tags"] = {"1": {"tags": {"Primary": "p1"}},
+                                   "2": {"tags": {"Primary": "p2"}}}
+        entries = [{"guid": "g", "title": "A", "trim_id": "tm1", "type": "movie"}]
+        with patch.object(self.worker, "fetch_media_entries", return_value=entries), \
+                patch.object(self.worker, "sync_item") as write:
+            result = self.worker.poll_once()
+            write.assert_not_called()
+        self.assertEqual(self.state["poll_pending"], ["1"])
+        self.assertEqual(self.state["emby_tags"]["1"]["tags"]["Primary"], "p1")
+        error, = result["errors"]
+        self.assertEqual(error["target_guid"], "g")
+        self.assertIn("1、2", error["error"])
+        with patch.object(self.worker, "_scan_exceptions", return_value={
+            "items": {"1": self.items[0]}, "seasons": {}, "libraries": [],
+            "rows": {"1": {"target_guid": "g", "reason": ""}}, "scanned_at": "now",
+        }):
+            _, page = self.worker._list_exceptions({})
+        self.assertIn("映射冲突", page["rows"][0]["detail"])
+        self.assertFalse(page["rows"][0]["retryable"])
+        self.assertEqual(self.worker._retry_exception({"id": "1", "target_guid": "g"})[0], 409)
+        with patch.object(self.worker, "fetch_media_entries", return_value=entries), \
+                patch.object(self.worker, "sync_item") as write:
+            forced = self.worker.poll_once(force=True)
+            write.assert_not_called()
+        self.assertEqual({row["id"] for row in forced["errors"]}, {"1", "2"})
+
+    def test_season_poll_skips_distinct_sources_sharing_a_season_target(self):
+        parents = [EmbyItem(id=key, name="S", item_type="Series", provider_ids={"Tmdb": "2"})
+                   for key in ("p1", "p2")]
+        seasons = [EmbyItem(id=key, name="第 1 季", item_type="Season", series_id=parent.id,
+                            index_number=1, image_tags={"Primary": "new"})
+                   for key, parent in zip(("s1", "s2"), parents)]
+        self.emby.items.side_effect = lambda item_types, **_: seasons if item_types == "Season" else parents
+        self.state["emby_tags"] = {"p1": {}, "p2": {}}
+        self.state["season_tags"] = {"s1": {"tag": "old"}, "s2": {"tag": "new"}}
+        self.media.seasons.return_value = [{"guid": "fn-season", "season_number": 1}]
+        entries = [{"guid": "series", "title": "S", "trim_id": "tm2", "type": "series"}]
+        with patch.object(self.worker, "fetch_media_entries", return_value=entries), \
+                patch.object(self.worker, "_sync_season_poster") as write:
+            result = self.worker.poll_once()
+            write.assert_not_called()
+        error, = result["errors"]
+        self.assertEqual(error["id"], "s1")
+        self.assertIn("fn-season", error["error"])
+        self.assertIn("s1、s2", error["error"])
+        self.assertEqual(self.state["season_tags"]["s1"]["tag"], "old")
+        self.assertEqual(result["seasons_unmatched"], 1)
+        self.assertEqual(result["season_failure_sources"], {"s1": "p1"})
+        self.media.seasons.assert_called_once_with("series")
+
     def test_only_failed_type_is_retried_and_success_never_reuploaded(self):
         self.cfg["image_types"] = ["Primary", "Backdrop", "Logo"]
         self.items[0].image_tags = {"Primary": "p2", "Logo": "l2"}
@@ -210,7 +273,7 @@ class WebhookAndManualCommitTests(_Harness):
                 held.set()
                 release.wait(5)
 
-        def inner(payload):
+        def inner(payload, *, stop):
             processed.set()
             return {"ok": True}
 
@@ -218,7 +281,8 @@ class WebhookAndManualCommitTests(_Harness):
         t.start()
         self.assertTrue(held.wait(2))
         try:
-            with patch.object(self.worker, "_handle_webhook_inner", side_effect=inner):
+            with patch.object(sync.workers, "is_host", return_value=True), \
+                    patch.object(self.worker, "_handle_webhook_inner", side_effect=inner):
                 started = time.monotonic()
                 r = self.worker.handle_webhook({"Event": "item.updated", "Item": {"Id": "1"}})
                 self.assertLess(time.monotonic() - started, 0.5)
@@ -242,6 +306,41 @@ class WebhookAndManualCommitTests(_Harness):
         with patch.object(self.worker, "_stop_worker", return_value=True):
             self.assertTrue(self.worker.revert(PatchContext()).ok)
         self.assertEqual(self.worker._webhook_queue, {})
+
+    def test_reconcile_never_overlaps_workers_across_external_activation(self):
+        entered, release = threading.Event(), threading.Event()
+        runs = []
+        def scan(stop):
+            runs.append(stop.generation)
+            entered.set()
+            release.wait(2)
+        self.state.update(enabled=False, worker_generation=1)
+        ctx = PatchContext()
+        with patch.object(sync.workers, "is_host", return_value=True), \
+                patch.object(self.worker, "_poll_loop", side_effect=scan):
+            try:
+                self.worker.reconcile_worker(ctx)
+                self.assertIsNone(self.worker._thread)
+                self.state["enabled"] = True
+                self.worker.reconcile_worker(ctx)
+                self.assertTrue(entered.wait(1))
+                prior = self.worker._thread
+                self.state["enabled"] = False
+                self.worker.reconcile_worker(ctx)
+                self.assertTrue(self.worker._stop_flag.is_set())
+                self.state.update(enabled=True, worker_generation=2)
+                self.worker.reconcile_worker(ctx)
+                self.assertIs(self.worker._thread, prior)
+                release.set()
+                prior.join(1)
+                self.assertFalse(prior.is_alive())
+                entered.clear()
+                self.worker.reconcile_worker(ctx)
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(runs, [1, 2])
+            finally:
+                release.set()
+                self.worker.on_stop(ctx)
 
 
 class SelftestAndWriteTests(_Harness):
@@ -276,28 +375,66 @@ class SelftestAndWriteTests(_Harness):
         self.assertEqual(sync._image_suffix(JPEG), ".jpg")
         self.assertEqual(sync._image_suffix(b"\x89PNG\r\n\x1a\n"), ".png")
         suffixes = []
-        self.media.get_edit_detail.return_value = ApiResponse(True, 200, {"data": {
-            "item_guid": "g", "title": "A", "posters": "img/old.jpg"}})
+        detail = {"item_guid": "g", "title": "A", "posters": "img/old.jpg", "posters_locked": False}
 
         def upload(path, **kw):
             suffixes.append(Path(path).suffix)
+            detail["title"] = "上传期间用户修改的标题"
             return ApiResponse(True, 200, {"data": {"hash_path": "img/new.webp"}})
 
         self.media.upload_image.side_effect = upload
         self.media.save_edit_detail.return_value = ApiResponse(True, 200, {"code": 0})
-        self.media.get_edit_detail.side_effect = [
-            ApiResponse(True, 200, {"data": {"item_guid": "g", "title": "A", "posters": "img/old.jpg"}}),
-            ApiResponse(True, 200, {"data": {"item_guid": "g", "title": "A", "posters": "img/new.webp",
-                                             "posters_locked": True}})]
+
+        def read_detail(guid):
+            save = self.media.save_edit_detail.call_args
+            return ApiResponse(True, 200, {"data": dict(save.args[0] if save else detail)})
+
+        self.media.get_edit_detail.side_effect = read_detail
         r = self.worker._write_image(self.media, {"guid": "g", "title": "A"}, "Primary", WEBP, self.cfg)
         self.assertTrue(r["ok"], r)
         self.assertEqual(suffixes, [".webp"])
+        self.assertEqual(self.media.save_edit_detail.call_args.args[0]["title"], "上传期间用户修改的标题")
         self.assertEqual(self.state["locked_targets"]["g"]["fields"], ["posters"])
+
+    def test_preexisting_and_unknown_locks_are_never_recorded(self):
+        self.media.upload_image.return_value = ApiResponse(True, 200, {"data": {"hash_path": "new"}})
+        self.media.save_edit_detail.return_value = ApiResponse(True, 200, {})
+        for old_lock in ({"posters_locked": True}, {}):
+            detail = {"item_guid": "g", "title": "A", "posters": "old", **old_lock}
+            self.media.get_edit_detail.side_effect = [
+                ApiResponse(True, 200, {"data": detail}),
+                ApiResponse(True, 200, {"data": {**detail, "posters": "new", "posters_locked": True}}),
+            ]
+            result = self.worker._write_image(self.media, {"guid": "g"}, "Primary", JPEG, self.cfg)
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(self.state.get("locked_targets"))
+
+    def test_lock_record_write_failure_is_reported(self):
+        detail = {"item_guid": "g", "title": "A", "posters": "old", "posters_locked": False}
+        self.media.upload_image.return_value = ApiResponse(True, 200, {"data": {"hash_path": "new"}})
+        self.media.save_edit_detail.return_value = ApiResponse(True, 200, {})
+        self.media.get_edit_detail.side_effect = [
+            ApiResponse(True, 200, {"data": detail}),
+            ApiResponse(True, 200, {"data": {**detail, "posters": "new", "posters_locked": True}}),
+        ]
+        with patch.object(sync._store, "update_patch_mapping", side_effect=OSError("disk full")):
+            result = self.worker._write_image(self.media, {"guid": "g"}, "Primary", JPEG, self.cfg)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "lock_record")
+        self.assertIn("disk full", result["error"])
+        sync._log.warn.assert_called_once()
 
 
 class UnlockTests(_Harness):
-    def test_unlock_only_recorded_items_and_fields(self):
+    def test_legacy_records_cannot_unlock_unproven_locks(self):
         self.state["locked_targets"] = {"g": {"name": "A", "fields": ["posters"]}}
+        self.assertEqual(self.worker.unlock_locked()["items"], [])
+        self.assertFalse(self.worker.unlock_locked(guid="g", dry_run=False)["ok"])
+        self.media.get_edit_detail.assert_not_called()
+        self.media.save_edit_detail.assert_not_called()
+
+    def test_unlock_only_recorded_items_and_fields(self):
+        self.state["locked_targets"] = {"g": {"name": "A", "fields": ["posters"], "verified_transition": True}}
         code, preview = self.worker.handle_request("POST", "/unlock-locked", {})
         self.assertEqual(code, 200)
         self.assertTrue(preview["dry_run"])
@@ -327,32 +464,43 @@ class UnlockTests(_Harness):
 
 class WebhookRegistrationTests(_Harness):
     def test_loopback_callback_with_remote_emby_is_flagged(self):
-        self.cfg.update(media_base="http://127.0.0.1:5666", emby_url="http://192.168.1.5:8096",
+        self.cfg.update(media_base="http://127.0.0.1:5666", emby_url="http://192.168.1.5:8096", emby_token="k",
                         webhook_token="tok", poll_interval=0)
         self.emby.test.return_value = (True, "Emby")
         self.emby.ensure_webhook.return_value = (True, "已自动注册 Webhook 到 Emby")
         self.media.check_token.return_value = (True, "")
-        with patch.object(sync, "defer_initial_sync", return_value=True), \
-                patch.object(self.worker, "_start_worker"), \
-                patch.object(sync._store.CONFIG, "set"):
-            result = self.worker.apply(PatchContext(settings={}))
-        self.assertTrue(result.ok)
-        self.assertTrue(any("Emby 可能无法访问该地址" in w for w in result.warnings))
-        self.emby.ensure_webhook.assert_called_once_with("http://127.0.0.1:18080/hook/emby/tok")
+        self.worker._setup_webhook(threading.Event())
+        self.assertEqual(self.emby.ensure_webhook.call_args.args,
+                         ("http://127.0.0.1:18080/hook/emby/tok",))
         self.assertIn("Emby 可能无法访问该地址", self.state["webhook"]["warning"])
         status = self.worker.check(PatchContext(settings={}))
         self.assertIn("Emby 可能无法访问该地址", status.message)
 
     def test_local_emby_with_loopback_callback_is_fine(self):
-        self.cfg.update(media_base="http://127.0.0.1:5666", emby_url="http://127.0.0.1:8096", webhook_token="tok")
+        self.cfg.update(media_base="http://127.0.0.1:5666", emby_url="http://127.0.0.1:8096",
+                        emby_token="k", webhook_token="tok")
         self.emby.test.return_value = (True, "Emby")
         self.emby.ensure_webhook.return_value = (True, "Emby Webhook 已就绪")
         self.media.check_token.return_value = (True, "")
-        with patch.object(sync, "defer_initial_sync", return_value=True), \
-                patch.object(self.worker, "_start_worker"):
-            result = self.worker.apply(PatchContext(settings={}))
-        self.assertFalse(any("无法访问" in w for w in result.warnings))
+        self.worker._setup_webhook(threading.Event())
         self.assertNotIn("warning", self.state["webhook"])
+
+    def test_old_activation_does_not_save_after_inflight_upload_returns(self):
+        self.state["worker_generation"] = 1
+        self.media.get_edit_detail.return_value = ApiResponse(
+            True, 200, {"data": {"item_guid": "g", "title": "A", "posters": "current"}})
+
+        def upload(*args, **kwargs):
+            self.state["worker_generation"] = 2  # External CLI already disabled and re-enabled the patch.
+            return ApiResponse(True, 200, {"data": {"hash_path": "img/new.jpg"}})
+
+        with patch.object(sync.workers, "is_host", return_value=True), \
+                patch.object(sync._writer, "upload_image_bytes", side_effect=upload):
+            stop = sync.workers.Run(self.worker.meta.id)
+            result = self.worker._write_image(self.media, {"guid": "g"}, "Primary", JPEG, {}, stop=stop)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "cancelled")
+        self.media.save_edit_detail.assert_not_called()
 
     def test_upload_test_route_is_removed(self):
         self.assertIsNone(self.worker.handle_request("POST", "/upload-test", {}))

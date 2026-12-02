@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from clients import http_ipv4, image_format
 
@@ -34,6 +34,14 @@ OVERSIZE_RETRY_QUALITIES = (90, 75, 60)
 _is_loopback_url = http_ipv4.is_loopback_url
 _sanitize_error = http_ipv4.sanitize_error_text
 is_raster_image = image_format.is_raster_image
+
+
+def is_safe_emby_path_segment(value: str | int) -> bool:
+    """仅接受可原样置于 Emby 路径中的单段标识。"""
+    if isinstance(value, bool):
+        return False
+    segment = str(value) if isinstance(value, (str, int)) else ""
+    return segment not in {".", ".."} and bool(re.fullmatch(r"[A-Za-z0-9_.~-]+", segment))
 
 
 def is_oversize_error(msg: str) -> bool:
@@ -219,6 +227,7 @@ class EmbyClient:
                     return False, None, "Emby 响应体超过上限"
                 return True, json.loads(raw.decode("utf-8")), ""
         except urllib.error.HTTPError as exc:
+            exc.close()
             return False, None, f"HTTP {exc.code}"
         except Exception as exc:
             return False, None, _sanitize_error(exc, self.token)
@@ -236,10 +245,14 @@ class EmbyClient:
     def item(self, item_id: str, *, fields: str = "Path,ImageTags,ProviderIds,SeriesId,"
                                                   "SeriesName,ParentId,IndexNumber,"
                                                   "ParentIndexNumber,BackdropImageTags") -> EmbyItem | None:
-        ok, data, _ = self.api(f"/Users/{self.user_id}/Items/{item_id}" if self.user_id
-                               else f"/Items/{item_id}", {"Fields": fields})
+        if not is_safe_emby_path_segment(item_id) or (
+                self.user_id and not is_safe_emby_path_segment(self.user_id)):
+            return None
+        path = f"/Items/{item_id}"
+        params = {"Fields": fields}
+        ok, data, _ = self.api(f"/Users/{self.user_id}{path}" if self.user_id else path, params)
         if not ok or not isinstance(data, dict):
-            ok, data, _ = self.api(f"/Items/{item_id}", {"Fields": fields})
+            ok, data, _ = self.api(path, params)
         if ok and isinstance(data, dict):
             return EmbyItem.from_api(data)
         # 部分 Emby 实例允许列表查询，却对单条 /Items/<id> 返回 404。
@@ -349,6 +362,8 @@ class EmbyClient:
     def image_url(self, item_id: str, image_type: str = "Primary", *,
                   tag: str = "", max_width: int = 2000, quality: int = 90,
                   fmt: str = "") -> str:
+        if not is_safe_emby_path_segment(item_id) or not is_safe_emby_path_segment(image_type):
+            raise ValueError("无效的 Emby 条目 ID 或图片类型")
         q: dict[str, Any] = {"maxWidth": max_width, "quality": quality}
         if tag:
             q["tag"] = tag
@@ -368,10 +383,10 @@ class EmbyClient:
         流式读取并在超过 max_bytes 时立即中止，避免异常响应把整个文件读进内存；
         Content-Type 必须是 image/*（SVG 等是否可用由调用方按魔数再判断）。
         """
-        url = self.image_url(item_id, image_type, tag=tag, max_width=max_width,
-                             quality=quality, fmt=fmt)
-        req = urllib.request.Request(url, headers=self._headers())
         try:
+            url = self.image_url(item_id, image_type, tag=tag, max_width=max_width,
+                                 quality=quality, fmt=fmt)
+            req = urllib.request.Request(url, headers=self._headers())
             with self._open(req) as resp:
                 ctype = resp.headers.get("Content-Type", "") or ""
                 if not ctype.split(";", 1)[0].strip().lower().startswith("image/"):
@@ -418,6 +433,7 @@ class EmbyClient:
                 data_out = json.loads(res_bytes.decode("utf-8")) if res_bytes else {}
                 return True, data_out, ""
         except urllib.error.HTTPError as exc:
+            exc.close()
             return False, None, f"HTTP {exc.code}"
         except Exception as exc:
             return False, None, _sanitize_error(exc, self.token)
@@ -432,7 +448,7 @@ class EmbyClient:
         token = path.split(marker, 1)[1].strip("/")
         return f"{marker}{token}" if token else ""
 
-    def ensure_webhook(self, webhook_url: str) -> tuple[bool, str]:
+    def ensure_webhook(self, webhook_url: str, *, can_write: Callable[[], bool] | None = None) -> tuple[bool, str]:
         """尝试静默在 Emby Webhooks 插件中注册/核对当前回调地址。
 
         同一 webhook token 的旧地址（例如改过 NAS 地址或端口后遗留的）会先移除，
@@ -463,6 +479,8 @@ class EmbyClient:
                         "Events": ["item.updated", "library.new", "item.added"],
                     })
                 if removed or not exists:
+                    if can_write is not None and not can_write():
+                        return False, "Webhook 注册已取消"
                     data["Hooks"] = kept
                     p_ok, _, err = self.api_post("/Plugins/Webhooks/Configuration", data)
                     if not p_ok:

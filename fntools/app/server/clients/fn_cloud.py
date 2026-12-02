@@ -228,6 +228,7 @@ class FnCloudClient:
         except FnCloudError:
             raise
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise FnCloudError(f'飞牛云图片请求失败（HTTP {exc.code}）') from None
         except Exception:
             raise FnCloudError('飞牛云图片连接或响应解析失败') from None
@@ -256,9 +257,9 @@ class FnCloudClient:
         try:
             return self._open(request), request.full_url
         except urllib.error.HTTPError as exc:
-            if exc.code != 302:
-                raise
             try:
+                if exc.code != 302:
+                    raise FnCloudError(f'飞牛云图片下载失败（HTTP {exc.code}）') from None
                 location = self._cdn_location(exc.headers.get('Location', ''))
             finally:
                 exc.close()
@@ -294,6 +295,7 @@ class FnCloudClient:
         except FnCloudError:
             raise
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise FnCloudError(f'飞牛云图片下载失败（HTTP {exc.code}）') from None
         except Exception:
             raise FnCloudError('飞牛云图片下载失败') from None

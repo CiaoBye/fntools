@@ -14,6 +14,7 @@ from typing import Callable
 
 from core import fs as _fs
 from core import log as _log
+from core import workers
 from patches._music import common as _music_common
 
 
@@ -22,6 +23,7 @@ DEFAULT_INTERVAL = 300
 #: 失败重试的退避上限与最大次数：永久失败（文件损坏、名称缺失等）不再无限重试
 MAX_BACKOFF_SECONDS = 6 * 3600
 MAX_ATTEMPTS = 8
+STOP_TIMEOUT = 5.0
 
 
 class MusicFileWatcher:
@@ -30,12 +32,14 @@ class MusicFileWatcher:
                  max_per_poll: int = 10, clock: Callable[[], float] = time.time,
                  interval_provider: Callable[[], float] | None = None,
                  max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
-                 max_attempts: int = MAX_ATTEMPTS):
+                 max_attempts: int = MAX_ATTEMPTS, patch_id: str = ""):
         self.service = service
         self.state_path = Path(state_path)
         self.interval = max(0.01, float(interval))
         # 运行中读取配置的间隔（面板改了无需重启）；未提供时用固定的 interval
         self.interval_provider = interval_provider
+        self.patch_id = patch_id
+        self._generation: int | None = None
         self.stable_seconds = max(0, float(stable_seconds))
         self.backoff_seconds = max(0, float(backoff_seconds))
         self.max_backoff_seconds = max(self.backoff_seconds, float(max_backoff_seconds))
@@ -77,6 +81,7 @@ class MusicFileWatcher:
                 if any(not self._valid_signature(sig) for sig in snapshot["sidecars"].values()):
                     raise ValueError("监听基线内容无效")
             self._baseline = saved["files"]
+            self._generation = saved.get("worker_activation")
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, AttributeError) as exc:
@@ -99,10 +104,11 @@ class MusicFileWatcher:
         with self._status_lock:
             return json.loads(json.dumps(self._status))
 
-    def reset_baseline(self) -> None:
+    def reset_baseline(self, generation: int | None = None) -> None:
         """Explicit re-enabling establishes a new read-only starting point."""
         with self._operation_lock:
             self._baseline.clear()
+            self._generation = generation
             self._pending.clear()
             self._gave_up.clear()
             self._issues.clear()
@@ -127,7 +133,8 @@ class MusicFileWatcher:
                 "sidecars": sidecars.get(audio.stem.casefold(), {})}
 
     def _persist(self) -> None:
-        payload = json.dumps({"version": 1, "database": self._db, "files": self._baseline},
+        payload = json.dumps({"version": 1, "database": self._db, "files": self._baseline,
+                              "worker_activation": self._generation},
                              ensure_ascii=False)
         _fs.atomic_write(self.state_path, payload, mode=0o600, fsync_parent=True)
 
@@ -195,8 +202,10 @@ class MusicFileWatcher:
     def poll_once(self, token: str = "") -> dict:
         """Observe every file; update at most a small batch after stable changes."""
         with self._operation_lock:
-            if self._stop.is_set():
+            if not self._active():
                 return self.status()
+            if isinstance(self._stop, workers.Run) and self._stop.activation != self._generation:
+                self.reset_baseline(self._stop.activation)
             now = self.clock()
             errors: list[dict] = []
             updated = []
@@ -288,10 +297,13 @@ class MusicFileWatcher:
                         if self._snapshot(path) != snapshot:
                             self._pending.pop(guid, None)
                             continue
-                        if self._stop.is_set():
+                        if not self._active():
                             break
                         attempts += 1
-                        result = self.service.refresh_metadata([guid], token)
+                        kwargs = {"can_write": self._active} if self.patch_id else {}
+                        result = self.service.refresh_metadata([guid], token, **kwargs)
+                        if not self._active():
+                            break
                         # Whitelist summaries so a service response never persists tokens.
                         detail = {key: result.get(key) for key in ("failed", "lyric_issues", "missing_names")
                                   if isinstance(result, dict) and result.get(key)}
@@ -329,7 +341,7 @@ class MusicFileWatcher:
                         failure = {"guid": guid, "error": f"自动刷新失败：{type(exc).__name__}"}
                         errors.append(self._failure_entry(guid, pending, failure, now))
                 self._needs_save = self._needs_save or dirty
-                if self._needs_save:
+                if self._needs_save and self._active():
                     self._persist()
                     self._needs_save = False
             except Exception as exc:
@@ -371,11 +383,20 @@ class MusicFileWatcher:
                 self._last_logged_failure = ""
             return self.status()
 
+    def _active(self) -> bool:
+        if self.patch_id:
+            return workers.is_host() and workers.active(self.patch_id, self._stop)
+        return not self._stop.is_set()
+
     def start(self, token_provider: Callable[[], str]) -> None:
         with self._lifecycle_lock:
             if self._thread is not None and self._thread.is_alive():
+                if not self._active():
+                    self._stop.set()
                 return
-            self._stop.clear()
+            if self.patch_id and not workers.is_host():
+                return
+            self._stop = workers.Run(self.patch_id) if self.patch_id else threading.Event()
             self._update_status(running=True)
             self._thread = threading.Thread(target=self._run, args=(token_provider,), daemon=True,
                                             name="fntools-music-files")
@@ -383,7 +404,7 @@ class MusicFileWatcher:
 
     def _run(self, token_provider: Callable[[], str]) -> None:
         try:
-            while not self._stop.is_set():
+            while self._active():
                 try:
                     self.poll_once(token_provider() or "")
                 except Exception as exc:
@@ -392,13 +413,20 @@ class MusicFileWatcher:
         finally:
             self._update_status(running=False)
 
+    def signal_stop(self) -> None:
+        self._stop.set()
+
     def stop(self) -> None:
-        """Wait for the current track, then prevent every subsequent write."""
+        """Signal cancellation, allowing a bounded wait for the in-flight track."""
         with self._lifecycle_lock:
             self._stop.set()
-            with self._operation_lock:
-                pass
-            if self._thread is not None and self._thread is not threading.current_thread():
-                self._thread.join()
-            self._thread = None
-            self._update_status(running=False)
+            thread = self._thread
+        if thread is None:
+            if self._operation_lock.acquire(timeout=STOP_TIMEOUT):
+                self._operation_lock.release()
+            return
+        if thread is not threading.current_thread():
+            thread.join(timeout=STOP_TIMEOUT)
+        with self._lifecycle_lock:
+            if self._thread is thread and not thread.is_alive():
+                self._thread = None

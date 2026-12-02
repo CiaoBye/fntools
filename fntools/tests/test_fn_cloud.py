@@ -64,14 +64,14 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(builder.return_value.open.call_args.kwargs['timeout'], 30)
 
     def test_cloud_errors_are_sanitized(self):
-        errors = [ValueError('secret-material'), urllib.error.HTTPError('https://secret', 403, 'secret', {}, io.BytesIO())]
+        body = io.BytesIO()
+        errors = [ValueError('secret-material'), urllib.error.HTTPError('https://secret', 403, 'secret', {}, body)]
         with patch.object(self.client, '_sign', return_value='secret-auth'):
             for error in errors:
                 with patch.object(self.client, '_open', side_effect=error), self.assertRaises(FnCloudError) as caught:
                     self.client.images('movie', 'tm1', 'en')
                 self.assertNotIn('secret', str(caught.exception))
-                if isinstance(error, urllib.error.HTTPError):
-                    error.close()
+        self.assertTrue(body.closed)
 
     def test_invalid_cloud_response(self):
         with patch.object(self.client, '_sign', return_value='test'):
@@ -132,12 +132,14 @@ class CloudTests(unittest.TestCase):
 
     def test_download_rejects_second_redirect(self):
         url = 'https://media-static.fnnas.com/images_w/50/a.webp'
-        first = urllib.error.HTTPError(FnCloudClient.API,302,'Found',{'Location':url},io.BytesIO())
-        second = urllib.error.HTTPError(url,302,'Found',{'Location':url},io.BytesIO())
+        first_body, second_body = io.BytesIO(), io.BytesIO()
+        first = urllib.error.HTTPError(FnCloudClient.API,302,'Found',{'Location':url},first_body)
+        second = urllib.error.HTTPError(url,302,'Found',{'Location':url},second_body)
         with patch.object(self.client,'_sign',return_value='test'), patch.object(self.client,'_open',side_effect=[first,second]) as opened, self.assertRaises(FnCloudError):
             self.client.download('/a.webp')
         self.assertEqual(opened.call_count,2)
-        second.close()
+        self.assertTrue(first_body.closed)
+        self.assertTrue(second_body.closed)
 
     def test_download_validates_final_cdn_url(self):
         url = 'https://media-static.fnnas.com/images_w/50/a.webp'

@@ -115,6 +115,7 @@ def write_image(
     build_payload_fn: Callable[..., dict[str, Any]] = build_save_payload,
     same_image_fn: Callable[[Any, str], bool] = same_image,
     on_locked: Callable[[str, str, dict], None] | None = None,
+    can_write: Callable[[], bool] | None = None,
 ) -> dict:
     """上传 Emby 实际图片并保存，读回确认后才返回成功。"""
     guid = target.get("guid") or target.get("item_guid") or ""
@@ -124,11 +125,22 @@ def write_image(
     if field not in {"posters", "backdrops", "logos"}:
         return {"ok": False, "stage": "detail",
                 "error": f"当前影视编辑接口不支持 {itype}，请从同步图片类型中移除"}
+    if not data:
+        return {"ok": False, "stage": "upload", "error": "没有可上传的图片"}
     if len(data) > MEDIA_UPLOAD_MAX_BYTES:
         return {"ok": False, "stage": "upload",
                 "error": f"图片 {len(data) / 1_000_000:.1f}MB 超过飞牛影视 5MB 上传上限，"
                          f"Emby 转码后仍未达标"}
     try:
+        if can_write is not None and not can_write():
+            return {"ok": False, "stage": "cancelled", "error": "同步已取消"}
+        uploaded = upload_image_bytes(media, data, item_guid=guid, image_type=itype,
+                                      prefix="fntools-poster-", default_ext=".png")
+        up = uploaded.data.get("data") if isinstance(uploaded.data, dict) else None
+        hash_path = up.get("hash_path") if isinstance(up, dict) else None
+        if not uploaded.ok or not isinstance(hash_path, str) or not hash_path:
+            return {"ok": False, "stage": "upload",
+                    "error": uploaded.error or "上传未返回 hash_path"}
         detail = media.get_edit_detail(guid)
         src = detail.data.get("data") if isinstance(detail.data, dict) else None
         if not detail.ok or not isinstance(src, dict) or not src:
@@ -138,14 +150,11 @@ def write_image(
             return {"ok": False, "stage": "detail", "error": "编辑详情缺少原始表单字段，拒绝写入"}
         if src.get("item_guid") and src["item_guid"] != guid:
             return {"ok": False, "stage": "detail", "error": "编辑详情与目标条目不一致"}
-        uploaded = upload_image_bytes(media, data, item_guid=guid, image_type=itype,
-                                      prefix="fntools-poster-", default_ext=".png")
-        up = uploaded.data.get("data") if isinstance(uploaded.data, dict) else None
-        hash_path = up.get("hash_path") if isinstance(up, dict) else None
-        if not uploaded.ok or not isinstance(hash_path, str) or not hash_path:
-            return {"ok": False, "stage": "upload",
-                    "error": uploaded.error or "上传未返回 hash_path"}
         payload = build_payload_fn(guid, itype, hash_path, src, role_limit=role_limit)
+        lock_field = field + "_locked"
+        added_lock = src.get(lock_field) is False and payload.get(lock_field) is True
+        if can_write is not None and not can_write():
+            return {"ok": False, "stage": "cancelled", "error": "同步已取消"}
         saved = media.save_edit_detail(payload)
         if not saved.ok:
             return {"ok": False, "stage": "save", "error": saved.error or "保存失败"}
@@ -153,11 +162,16 @@ def write_image(
         current = after.data.get("data") if isinstance(after.data, dict) else None
         if not after.ok or not isinstance(current, dict):
             return {"ok": False, "stage": "verify", "error": "保存后无法读取编辑字段"}
+        if current.get("item_guid") and current["item_guid"] != guid:
+            return {"ok": False, "stage": "verify", "error": "保存后编辑详情与目标条目不一致"}
+        if on_locked is not None and added_lock and current.get(lock_field) is True:
+            try:
+                on_locked(guid, field, target)
+            except Exception as exc:
+                return {"ok": False, "stage": "lock_record", "error": f"记录锁定条目失败：{exc}"}
         if not same_image_fn(current.get(field), hash_path):
             return {"ok": False, "stage": "verify",
                     "error": f"保存后 {field} 未指向上传图片"}
-        if on_locked is not None:
-            on_locked(guid, field, target)
         return {"ok": True, "hash_path": hash_path, "field": field, "verified": True}
     except Exception as exc:
         return {"ok": False, "stage": "sync", "error": str(exc)}
@@ -167,23 +181,27 @@ def record_locked_target(patch_id: str, guid: str, field: str, target: dict,
                          *, log: Any = _log) -> None:
     """记下 FnTools 写入并锁定过哪个条目的哪个图片字段（供「解除锁定」使用）。"""
     try:
-        entry = dict((_store.patch_state(patch_id).get("locked_targets") or {}).get(guid) or {})
-        fields = sorted(set(entry.get("fields") or []) | {field})
-        _store.update_patch_mapping(patch_id, "locked_targets", guid, {
-            "name": entry_title(target) if isinstance(target, dict) else "",
-            "fields": fields, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        with _store.STATE_LOCK:
+            entry = (_store.patch_state(patch_id).get("locked_targets") or {}).get(guid) or {}
+            fields = (entry.get("fields") or []) if entry.get("verified_transition") is True else []
+            _store.update_patch_mapping(patch_id, "locked_targets", guid, {
+                "name": entry_title(target), "fields": sorted(set(fields) | {field}),
+                "verified_transition": True, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     except Exception as exc:
         log.warn(f"记录锁定条目失败：{exc}", tag=patch_id)
+        raise
 
 
 def unlock_locked(patch_id: str, media_factory: Callable[[dict], MediaClient], *,
                   guid: str = "", dry_run: bool = True, log: Any = _log) -> dict:
     """经官方 saveEditDetail 把 FnTools 同步时加的 *_locked 置为 false。"""
     st = _store.patch_state(patch_id)
-    records = dict(st.get("locked_targets") or {})
+    # 旧版记录也包含用户原有的锁，无法从中确定归属。
+    records = {g: r for g, r in (st.get("locked_targets") or {}).items()
+               if isinstance(r, dict) and r.get("verified_transition") is True}
     if guid:
         if guid not in records:
-            return {"ok": False, "error": "该条目没有 FnTools 同步记录，未做修改"}
+            return {"ok": False, "error": "该条目缺少可验证的 FnTools 加锁记录"}
         records = {guid: records[guid]}
     plan = [{"guid": g, "name": (r or {}).get("name", ""),
              "fields": [f for f in (r or {}).get("fields") or []
@@ -191,6 +209,8 @@ def unlock_locked(patch_id: str, media_factory: Callable[[dict], MediaClient], *
             for g, r in records.items()]
     if dry_run:
         return {"ok": True, "dry_run": True, "count": len(plan), "items": plan}
+    if not plan:
+        return {"ok": True, "unlocked": [], "errors": []}
     media = media_factory(_store.CONFIG.all())
     unlocked: list[dict] = []
     errors: list[dict] = []

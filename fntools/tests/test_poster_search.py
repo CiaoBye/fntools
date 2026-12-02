@@ -33,6 +33,7 @@ from patches.hide_no_avatar_actors import (
     restore_hide_actors_injection,
 )
 from core.patch import PatchContext
+from clients.media import ApiResponse
 from unittest.mock import Mock, patch
 import tempfile
 
@@ -378,8 +379,10 @@ class PosterSearchRestoreAndUpgradeTests(unittest.TestCase):
                     self.assertTrue(st.enabled)
                     self.assertTrue(st.healthy)
 
-                    # _is_enabled() must return True even though store says False
-                    self.assertTrue(self.patch._is_enabled())
+                    # When store says False, inspect the bundle with the caller's settings.
+                    with patch.object(self.patch, "check", wraps=self.patch.check) as check:
+                        self.assertTrue(self.patch._is_enabled(ctx))
+                    check.assert_called_once_with(ctx)
 
                     # is_poster_search_enabled must return True
                     with patch("server._patch.get", return_value=self.patch):
@@ -392,6 +395,26 @@ class PosterSearchRestoreAndUpgradeTests(unittest.TestCase):
                     res = self.patch.revert(ctx)
                     self.assertTrue(res.ok)
                     self.assertNotIn(V4_IMAGE_MARKER, tmppath.read_text(encoding="utf-8"))
+
+    def test_images_uses_library_only_if_item_details_need_completion(self):
+        body = {"guid": "g", "photo_type": "poster"}
+        for item_data, needs_library in (
+            ({"type": "movie", "tmdb_id": "42"}, False),
+            ({"type": "movie"}, True),
+        ):
+            with self.subTest(needs_library=needs_library):
+                media = Mock()
+                media.item_info.return_value = ApiResponse(True, 200, {"data": item_data})
+                media.library_entries.return_value = [{"guid": "g", "type": "movie", "trim_id": "tm42"}]
+                tmdb = Mock()
+                tmdb.images.return_value = {"posters": []}
+                with patch("patches.poster_search_all_langs.MediaClient", return_value=media), \
+                        patch("patches.poster_search_all_langs.TmdbClient", return_value=tmdb):
+                    data, _, _ = self.patch._images(body)
+                self.assertEqual(data, {"images": []})
+                media.item_info.assert_called_once_with("g")
+                self.assertEqual(media.library_entries.call_count, int(needs_library))
+                tmdb.images.assert_called_once_with("movie", "42")
 
     def test_cmd_reapply_all_executes_on_enabled_patches(self):
         from importlib.machinery import SourceFileLoader

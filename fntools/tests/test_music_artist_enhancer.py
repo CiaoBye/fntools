@@ -2,6 +2,7 @@
 """飞牛音乐歌手封面增强补丁测试套件。"""
 
 import base64
+import io
 import json
 import os
 import shutil
@@ -52,6 +53,20 @@ class TestMusicArtistEnhancer(unittest.TestCase):
         for env_patch in reversed(self._env_patches):
             env_patch.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_integer_routes_reject_boolean_values(self):
+        for method, route, key in (
+            ("GET", "/metadata-drift", "limit"),
+            ("GET", "/missing-years", "after_id"),
+            ("POST", "/scan-import-local", "artist_id"),
+            ("POST", "/save-cover", "artist_id"),
+            ("POST", "/lyrics-import-candidates", "cursor"),
+            ("POST", "/lyrics-import-candidates", "limit"),
+        ):
+            for value in (True, False):
+                with self.subTest(route=route, key=key, value=value):
+                    status, _ = self.patch.handle_request(method, route, {key: value})
+                    self.assertEqual(status, 400)
 
     def test_loader_health_follows_injection(self):
         """网页加载器开启却没挂上（被音乐升级覆盖）时报告异常，挂上后恢复健康。"""
@@ -294,12 +309,8 @@ class TestMusicArtistEnhancer(unittest.TestCase):
             "data": [{"singername": "周杰伦", "singerid": 3520}],
         }).encode("utf-8")
 
-        class FakeResp:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def read(self): return new_payload
-
-        with patch("urllib.request.urlopen", return_value=FakeResp()):
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = io.BytesIO(new_payload)
             from patches.music_artist_enhancer import search_kugou_artists
             results = search_kugou_artists("周杰伦", limit=5)
         self.assertEqual(len(results), 1, "新结构数组必须能解析出结果")
@@ -317,12 +328,8 @@ class TestMusicArtistEnhancer(unittest.TestCase):
                                "albumcount": 3, "songcount": 20}]},
         }).encode("utf-8")
 
-        class FakeResp:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def read(self): return old_payload
-
-        with patch("urllib.request.urlopen", return_value=FakeResp()):
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = io.BytesIO(old_payload)
             from patches.music_artist_enhancer import search_kugou_artists
             results = search_kugou_artists("老结构", limit=5)
         self.assertEqual(len(results), 1)

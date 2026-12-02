@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import env
 from . import fs as _fs
@@ -93,12 +94,16 @@ def parse_auth_toggle(value: Any) -> bool | None:
     return None
 
 
+def auth_sentinel_path(config_path: Path) -> Path:
+    return config_path.with_name(".auth_required")
+
+
 def sync_auth_sentinel_file(config_path: Path, explicit_value: Any) -> None:
     """在 config.json 写入路径可靠同步 .auth_required 哨兵（开启前落盘，仅显式合法关闭时移除）。"""
     parsed = parse_auth_toggle(explicit_value)
     if parsed is None:
         return
-    sentinel = config_path.with_name(".auth_required")
+    sentinel = auth_sentinel_path(config_path)
     if parsed:
         sentinel.parent.mkdir(parents=True, exist_ok=True)
         if sentinel.is_symlink():
@@ -279,10 +284,33 @@ def update_patch_mapping(patch_id: str, field: str, key: str, entry: Any) -> Non
         STATE._save(data)
 
 
+def stored_auth_required() -> bool:
+    """只读当前鉴权策略，配置不可读时要求令牌。"""
+    try:
+        data = _load(CONFIG.path)
+    except StoreReadError:
+        return True
+    if "require_admin_token" in data:
+        return parse_auth_toggle(data["require_admin_token"]) is not False
+    return (auth_sentinel_path(CONFIG.path).exists()
+            or parse_auth_toggle(CONFIG.defaults.get("require_admin_token", True)) is not False)
+
+
+def _normalized_service_base(value: Any) -> str:
+    base = str(value or "").strip()
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        return base
+    if not parts.netloc or "@" in parts.netloc:
+        return base
+    return parts._replace(netloc=parts.netloc.lower(), path=parts.path.rstrip("/")).geturl()
+
+
 def effective_media_base(cfg: dict) -> str:
     """归一化当前配置中实际生效的飞牛影视基地址（仅以 media_base 为准）。"""
     base = str(cfg.get("media_base") or "").strip() or "http://127.0.0.1:5666"
-    return base.rstrip("/").lower()
+    return _normalized_service_base(base)
 
 
 def commit_discovered_media_token(
@@ -293,7 +321,7 @@ def commit_discovered_media_token(
 ) -> bool:
     """原子提交自动发现的影视凭据：仅在有效地址与探测前旧凭据均未变化时落盘。"""
     token = str(detected or "").strip()
-    target_base = str(probed_base or "").strip().rstrip("/").lower()
+    target_base = _normalized_service_base(probed_base)
     expected = str(expected_old_token or "").strip()
     if not token or not target_base:
         return False
@@ -371,18 +399,32 @@ def clear_credentials_for_new_address(
     """地址变了而同一请求没有给新凭据：清空旧凭据（就地写入 updates），返回被清的键。"""
     cfg = current_cfg if current_cfg is not None else CONFIG.all()
 
-    def norm(value: Any) -> str:
-        return str(value or "").strip().rstrip("/").lower()
-
     cleared: list[str] = []
     for addr_key, secret_key in ADDRESS_CREDENTIALS.items():
-        if addr_key not in updates or norm(updates[addr_key]) == norm(cfg.get(addr_key)):
+        if addr_key not in updates:
+            continue
+        if _normalized_service_base(updates[addr_key]) == _normalized_service_base(cfg.get(addr_key)):
             continue
         if secret_key in updates:
             continue
         if cfg.get(secret_key):
             updates[secret_key] = ""
             cleared.append(secret_key)
+    return cleared
+
+
+def update_config(values: dict[str, Any]) -> list[str]:
+    """在 STATE_LOCK 内用当前配置判断凭据是否应清空，并一次写入。"""
+    if not values:
+        return []
+    updates = dict(values)
+    cleared: list[str] = []
+
+    def apply(current: dict, raw: dict) -> None:
+        cleared.extend(clear_credentials_for_new_address(updates, current_cfg=current))
+        raw.update(updates)
+
+    CONFIG.mutate(apply)
     return cleared
 
 
@@ -426,8 +468,6 @@ def coerce_config_value(key: str, value: Any) -> Any:
 
     未知键原样返回（是否接受由调用方决定），非法值抛 ConfigValueError。
     """
-    import urllib.parse
-
     if key in _BOOL_KEYS:
         if isinstance(value, bool):
             return value
@@ -479,7 +519,7 @@ def coerce_config_value(key: str, value: Any) -> Any:
         if not text:
             return ""
         try:
-            parsed = urllib.parse.urlsplit(text)
+            parsed = urlsplit(text)
             parsed.port  # noqa: B018 —— 触发非法端口的 ValueError
         except ValueError as exc:
             raise ConfigValueError(f"{key} 不是有效地址：{exc}") from None

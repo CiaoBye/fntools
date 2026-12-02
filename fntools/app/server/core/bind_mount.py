@@ -170,7 +170,7 @@ def bind_umount(
     dry_run: bool = False,
     owned_roots: tuple[Path, ...] | None = None,
 ) -> tuple[bool, str]:
-    """幂等卸载目标路径上的单文件挂载（mountinfo 不可读时报错，支持归属校验防误卸第三方挂载）。"""
+    """幂等卸载 FnTools 所属的单文件挂载，mountinfo 不可读时报错。"""
     if dry_run:
         return True, "dry-run"
     # 仅在未 mock is_mounted 且存在真实 mountinfo 校验路径时严格读取，避免静默把读取失败当未挂载
@@ -181,6 +181,7 @@ def bind_umount(
         return False, str(exc)
     if not mounted_now:
         return True, "not mounted"
+    roots = owned_roots if owned_roots is not None else _default_owned_roots()
     cands = _target_candidates(target)
     for _ in range(_MAX_UMOUNT_STACK):
         try:
@@ -189,12 +190,14 @@ def bind_umount(
             return False, str(exc)
         if not mounted_now:
             return True, "unmounted"
-        if owned_roots is not None and strict_check:
+        if strict_check:
             try:
                 entries = [e for e in _read_mount_entries(strict=True) if e["mountpoint"] in cands]
             except MountInfoError as exc:
                 return False, str(exc)
-            if entries and not _entry_owned_by(entries[-1], owned_roots):
+            if not entries:
+                return True, "unmounted"
+            if not _entry_owned_by(entries[-1], roots):
                 return False, f"目标 {target} 顶层挂载不属于 FnTools，已拒绝卸载"
         ok, err = _run_mount_cmd(["umount", str(target)])
         if not ok:

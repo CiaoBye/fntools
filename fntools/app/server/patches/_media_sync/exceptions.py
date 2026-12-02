@@ -132,7 +132,7 @@ def exception_failures(sync: Any, snapshot: dict, state: dict, cfg: dict) -> lis
         row = snapshot["rows"].get(series_id if is_season else item_id, {})
         guid = "" if is_season else row.get("target_guid", "")
         recorded_guid = error.get("target_guid", "")
-        can_retry = (not is_season and item is not None and bool(guid)
+        can_retry = (not is_season and not error.get("conflict") and item is not None and bool(guid)
                      and (not recorded_guid or guid == recorded_guid)
                      and bool(state.get("enabled")) and cfg.get("sync_enabled") is not False
                      and bool(sync._retry_kinds(item, error, cfg, state)))
@@ -219,6 +219,8 @@ def retry_exception(
             return 409, {"ok": False, "error": "请先启用海报同步"}
         if not failure or (failure.get("target_guid") or target_guid) != target_guid:
             return 409, {"ok": False, "error": "失败记录或目标已变化，请重新查看异常清单"}
+        if failure.get("conflict"):
+            return 409, {"ok": False, "error": "目标映射冲突，请在解决冲突后重新扫描"}
         emby, media = sync._emby(cfg), sync._media(cfg)
         item = emby.item(item_id)
         if item is None or item.id != item_id or not sync._in_scope([item], emby, media):

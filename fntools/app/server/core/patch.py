@@ -24,7 +24,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from . import backup as _backup
 from . import bind_mount as _bind_mount
@@ -33,15 +33,6 @@ from . import log as _log
 from . import store as _store
 from .exec import ExecResult, Runner
 from .locking import operation_locked
-
-def defer_initial_sync() -> bool:
-    """升级回调（`fntools reapply-all`）里重新启用补丁时，不在回调中同步等待首轮同步。
-
-    回调是短命的 CLI 进程且会阻塞应用中心的安装进度，真正的首轮同步
-    由随后重启的服务在 on_start / 工作线程里完成。
-    """
-    return os.environ.get("FNTOOLS_DEFER_SYNC") == "1"
-
 
 # ---- 元数据 -----------------------------------------------------------------
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -199,6 +190,10 @@ class Patch:
         而不是报告漂移；None 表示无法判断，继续按严格的文件级回滚处理。
         """
         return None
+
+    def rollback_drift_filter(self, ctx: PatchContext) -> Callable[[_backup.BackupItem, Path], bool] | None:
+        """可保留已精确清理的漂移文件；默认沿用补丁级残留检查。"""
+        return (lambda item, path: True) if self.residue_free(ctx) is True else None
 
     def on_start(self, ctx: PatchContext) -> None:
         """服务启动时调用（常驻型补丁在这里注册定时任务/监听器）。"""
@@ -358,8 +353,12 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
     if not ok:
         return ApplyResult(ok=False, message="缺少依赖：" + "、".join(missing))
 
+    if not dry_run:
+        _backup.reconcile_superseded(patch.meta.id)
     previous = _store.patch_state(patch.meta.id)
     ctx = build_ctx(patch, dry_run=dry_run, with_backup=True)
+    if not dry_run:
+        ctx.backup.note("state_handoff", True)
     _log.audit("patch.enable.start", patch=patch.meta.id, detail=f"dry_run={dry_run}")
     try:
         result = patch.apply(ctx) or ApplyResult(ok=True)
@@ -463,6 +462,7 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
                 old.items = merged_items
                 old.phase = "committed"
                 old.rollback_completed = []
+                old.meta["folded_apply_id"] = ctx.backup.record.backup_id
                 old.save()
                 _backup.delete_record(ctx.backup.record.backup_id)
                 result.backup_id = old_id
@@ -494,12 +494,6 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
             result.message += f"；自动回滚失败：{exc}"
             _log.error(result.message, tag=patch.meta.id)
 
-    if result.ok and not dry_run and result.backup_id:
-        try:
-            _backup.retire_superseded(patch.meta.id, result.backup_id)
-        except Exception as exc:
-            _log.warn(f"整理旧备份记录失败：{exc}", tag=patch.meta.id)
-
     if dry_run:
         _finish_dry_run(ctx, result, patch)
     else:
@@ -512,7 +506,17 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
         }
         if result.ok:
             state_updates.update(degraded=False, degraded_reason="", degraded_at="")
+            if callable(getattr(patch, "reconcile_worker", None)):
+                generation = time.time_ns()
+                state_updates["worker_generation"] = generation
+                if not previous.get("enabled"):
+                    state_updates["worker_activation"] = generation
         _store.set_patch_state(patch.meta.id, **state_updates)
+        if result.ok and result.backup_id:
+            try:
+                _backup.retire_superseded(patch.meta.id, result.backup_id)
+            except Exception as exc:
+                _log.warn(f"整理旧备份记录失败：{exc}", tag=patch.meta.id)
 
     _log.audit("patch.enable.done", patch=patch.meta.id,
                result="ok" if result.ok else "fail",
@@ -524,6 +528,8 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
 def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> ApplyResult:
     """停用补丁：常驻型仅停止；注入型执行回滚。"""
     t0 = time.time()
+    if not dry_run:
+        _backup.reconcile_superseded(patch.meta.id)
     st = _store.patch_state(patch.meta.id)
     ctx = build_ctx(patch, dry_run=dry_run, with_backup=True)
     ctx.backup.note("recovery_role", "revert")
@@ -548,7 +554,7 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
     # 若补丁在 apply 中登记过备份，则同时执行文件级回滚
     backup_id = st.get("backup_id")
     rolled_back: dict | None = None
-    rollback_pending = False
+    rollback_pending = not revert_ok
     if backup_id and not dry_run:
         rec = _backup.find_record(backup_id)
         if rec is None:
@@ -565,13 +571,9 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
             retain_if = None
             if result.ok and not dry_run:
                 try:
-                    clean = patch.residue_free(ctx) is True
+                    retain_if = patch.rollback_drift_filter(ctx)
                 except Exception:
-                    clean = False
-                if clean:
-                    # 本补丁已精确移除自身注入；同一文件里剩下的是其他补丁的改动，
-                    # 整文件还原会把它们一起抹掉，因此保留现状。
-                    retain_if = lambda item, path: True  # noqa: E731
+                    pass
             rolled_back = mgr.rollback(force=force, retain_if=retain_if)
             if (ctx.backup.record.items and
                     not (rolled_back["skipped"] or rolled_back["errors"])):
@@ -661,7 +663,7 @@ def _sync_state_after_rollback(rec: _backup.BackupRecord, rolled_ids: set[str]) 
             rollback_pending=False,
         )
         _invoke_on_rollback(pid, rec)
-    if rec_pid not in matched_pids:
+    if rec_pid not in matched_pids and not (getattr(rec, "meta", None) or {}).get("state_handoff"):
         _invoke_on_rollback(rec_pid, rec)
 
 
@@ -671,6 +673,8 @@ def rollback_backup(backup_id: str, *, force: bool = False) -> dict[str, Any] | 
     before = _backup.find_record(backup_id)
     if before is None:
         return None
+    _backup.reconcile_superseded(before.patch_id)
+    before = _backup.find_record(backup_id) or before
     was_reverted = bool(before.reverted)
     res = _backup.rollback_record(backup_id, force=force)
     if res is None:

@@ -211,7 +211,9 @@ def _run_webhook_http_endpoint() -> tuple[int, int]:
     sys.path.insert(0, str(SERVER_DIR))
     import server as _srv
     from core import store as _store
+    from core import workers
 
+    workers.set_host(True)
     httpd = _srv.make_server(0)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -262,6 +264,7 @@ def _run_webhook_http_endpoint() -> tuple[int, int]:
 
     httpd.shutdown()
     _store.set_patch_state("emby-poster-sync", enabled=False)
+    workers.set_host(False)
     return local_pass, local_fail
 
 
@@ -561,6 +564,8 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
     import time as _t
     from core import patch as _patch
     from core import store as _store
+    from core import workers
+    from unittest.mock import patch
 
     _patch.load_patches()
     p = _patch.get("emby-poster-sync")
@@ -570,7 +575,13 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
     ck("初始无工作线程", p._thread is None or not p._thread.is_alive(),
        str(getattr(p, "_thread", None)))
 
-    _store.CONFIG.set("poll_interval", 0)   # 避免真的发起网络轮询
+    _store.CONFIG.set("poll_interval", 0)
+    _store.set_patch_state(p.meta.id, enabled=True)
+    workers.set_host(True)
+    guarded_poll = patch.object(p, "poll_once")
+    guarded_setup = patch.object(p, "_setup_webhook")
+    poll = guarded_poll.start()
+    guarded_setup.start()
 
     ctx = _patch.build_ctx(p, with_backup=False)
     p._start_worker()
@@ -589,6 +600,7 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
              if th.name == "fntools-poster-poll"]
     ck("没有线程泄漏（仅 1 个轮询线程）", len(alive) == 1,
        f"实际 {len(alive)} 个: {[a.name for a in alive]}")
+    ck("轮询间隔为 0 时不自动扫描", not poll.called)
 
     p._stop_worker()
     _t.sleep(0.5)
@@ -611,6 +623,9 @@ def _run_worker_thread_lifecycle() -> tuple[int, int]:
     ck("补丁未启用时 on_start 不启动线程",
        p._thread is None or not p._thread.is_alive(),
        str(getattr(p, "_thread", None)))
+    workers.set_host(False)
+    guarded_setup.stop()
+    guarded_poll.stop()
     return lp, lf
 
 
@@ -1196,10 +1211,14 @@ def main() -> int:
 
     _store.CONFIG.update(cfg)
     _store.set_patch_state(p.meta.id, enabled=True)
+    from core import workers
+    workers.set_host(True)
     hook_result = p.handle_webhook({"Event": "item.updated",
                                     "Item": {"Id": "777", "Name": "测试电影",
                                              "Type": "Movie"}})
     check("handle_webhook 执行成功", hook_result.get("ok") is True, str(hook_result))
+    p.on_stop(_patch.build_ctx(p, with_backup=False))
+    workers.set_host(False)
 
     # ---- 7. 错误路径 ----
     section("错误路径")
@@ -1220,6 +1239,7 @@ def main() -> int:
     lp, lf = _run_webhook_http_endpoint()
     PASS += lp
     FAIL += lf
+    test_webhook_registration_uses_service_port_and_warns_on_failure()
     lp, lf = _run_poll_once()
     PASS += lp
     FAIL += lf
@@ -1262,6 +1282,29 @@ def main() -> int:
 def test_webhook_http_endpoint():
     lp, lf = _run_webhook_http_endpoint()
     assert lf == 0, f"{lf} checks failed in webhook_http_endpoint"
+
+
+def test_webhook_registration_uses_service_port_and_warns_on_failure():
+    from unittest.mock import Mock, patch
+
+    from patches import emby_poster_sync as sync
+
+    poster = sync.EmbyPosterSync()
+    cfg = {"media_base": "http://[fd00::1]:5666", "emby_token": "emby-secret",
+           "webhook_token": "webhook-secret"}
+    emby = Mock()
+    emby.ensure_webhook.return_value = False, "连接失败 webhook-secret"
+    with patch.object(sync._store.CONFIG, "all", return_value=cfg), \
+            patch.object(sync._env, "PORT", 28081), \
+            patch.object(sync.workers, "active", return_value=True), \
+            patch.object(sync.workers, "save_state") as save, \
+            patch.object(poster, "_emby", return_value=emby), \
+            patch.object(sync._log, "warn") as warn:
+        poster._setup_webhook(threading.Event())
+
+    assert emby.ensure_webhook.call_args.args == ("http://[fd00::1]:28081/hook/emby/webhook-secret",)
+    warn.assert_called_once_with("注册 Emby Webhook 失败：连接失败 <redacted>", tag=poster.meta.id)
+    assert save.call_args.kwargs["webhook"]["ok"] is False
 
 
 def test_poll_once():

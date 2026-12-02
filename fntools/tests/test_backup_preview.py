@@ -1,9 +1,11 @@
 """Read-only rollback previews follow the active recovery rules."""
 
 import json
+import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -100,6 +102,31 @@ class BackupPreviewTests(unittest.TestCase):
                          [(str(stable), "unchanged"), (str(changed), "skip")])
         self.assertEqual(changed.read_text(), "patched changed")
         self.assertEqual(manager.record.path.read_bytes(), before)
+
+    def test_non_object_record_is_reported_and_protects_blobs_from_gc(self):
+        valid = backup.BackupManager("valid")
+        self.changed_file(valid, "valid")
+        valid.commit()
+        orphan = env.BACKUP_DIR / "blobs" / "zz" / "orphan"
+        orphan.parent.mkdir()
+        orphan.write_bytes(b"old unreferenced data")
+        old = time.time() - 7200
+        os.utime(orphan, (old, old))
+
+        for value in (None, [], "text", 1, True):
+            with self.subTest(value=value):
+                bad = env.BACKUP_DIR / "bad.json"
+                bad.write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError, "JSON 对象"):
+                    backup.BackupRecord.load(bad)
+                records, errors = backup.scan_records()
+                self.assertEqual([rec.backup_id for rec in records], [valid.record.backup_id])
+                self.assertEqual([err["backup_id"] for err in errors], [bad.stem])
+                self.assertEqual(backup.gc_blobs(), 0)
+                self.assertTrue(orphan.exists())
+        bad.unlink()
+        self.assertEqual(backup.gc_blobs(), 1)
+        self.assertFalse(orphan.exists())
 
     def test_interrupted_disable_uses_original_recovery_point(self):
         applied = backup.BackupManager("linked")

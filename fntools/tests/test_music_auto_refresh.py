@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/server"))
+from patches import music_auto_refresh as auto
 from patches.music_auto_refresh import MusicFileWatcher
 
 
@@ -284,6 +285,73 @@ class MusicFileWatcherTests(unittest.TestCase):
         self.assertIsNot(self.watcher._thread, first)
         self.watcher.stop()
         self.service.refresh_metadata.assert_not_called()
+
+    def test_stop_has_deadline_and_does_not_replace_busy_thread(self):
+        entered, release = threading.Event(), threading.Event()
+        def get_token():
+            entered.set()
+            release.wait(2)
+            return "token-secret"
+        self.watcher.start(get_token)
+        first = self.watcher._thread
+        try:
+            self.assertTrue(entered.wait(1))
+            with patch.object(auto, "STOP_TIMEOUT", 0.02):
+                start = time.monotonic()
+                self.watcher.stop()
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.watcher.start(lambda: "new-token")
+            self.assertIs(self.watcher._thread, first)
+        finally:
+            release.set()
+            first.join(1)
+        self.assertFalse(first.is_alive())
+        self.service.refresh_metadata.assert_not_called()
+
+    def test_worker_rechecks_activation_at_metadata_write(self):
+        state = {"enabled": True, "worker_generation": 1, "worker_activation": 1}
+        self.watcher = self.make_watcher(patch_id="music-auto-refresh")
+        self.addCleanup(self.watcher.stop)
+        writes = []
+        def refresh(guids, token, *, can_write):
+            state["enabled"] = False
+            if can_write():
+                writes.extend(guids)
+            return {"refreshed": 0}
+        self.service.refresh_metadata.side_effect = refresh
+        with patch.object(auto.workers, "is_host", return_value=True), \
+                patch.object(auto.workers.store, "patch_state", side_effect=lambda _: dict(state)):
+            self.watcher._stop = auto.workers.Run("music-auto-refresh")
+            self.poll()
+            self.change()
+            self.poll()
+            self.poll(10)
+            self.service.refresh_metadata.assert_called_once()
+            self.assertEqual(writes, [])
+            self.assertEqual(json.loads(self.state.read_text())["worker_activation"], 1)
+
+    def test_worker_rebases_after_disable_but_retains_baseline_on_reapply(self):
+        state = {"enabled": True, "worker_generation": 1, "worker_activation": 1}
+        self.watcher = self.make_watcher(patch_id="music-auto-refresh")
+        self.addCleanup(self.watcher.stop)
+        with patch.object(auto.workers, "is_host", return_value=True), \
+                patch.object(auto.workers.store, "patch_state", side_effect=lambda _: dict(state)):
+            self.watcher._stop = auto.workers.Run("music-auto-refresh")
+            self.poll()
+            state["enabled"] = False
+            self.change()
+            self.poll()
+            state.update(enabled=True, worker_generation=2, worker_activation=2)
+            self.watcher._stop = auto.workers.Run("music-auto-refresh")
+            self.poll()
+            self.poll(10)
+            self.service.refresh_metadata.assert_not_called()
+            self.lyric.write_text("edited while enabled", encoding="utf-8")
+            state["worker_generation"] = 3
+            self.watcher._stop = auto.workers.Run("music-auto-refresh")
+            self.poll()
+            self.poll(10)
+            self.service.refresh_metadata.assert_called_once()
 
     def test_explicit_reset_baselines_existing_difference_without_writing(self):
         self.poll()

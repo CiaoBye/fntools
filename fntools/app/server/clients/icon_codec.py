@@ -21,11 +21,6 @@ import sys
 import time
 import zlib
 
-try:
-    import resource as _resource
-except ImportError:  # pragma: no cover - non-POSIX
-    _resource = None  # type: ignore[assignment]
-
 from clients import image_format
 from clients.icon_library import is_png, png_problem
 
@@ -358,19 +353,23 @@ def _webp_dimensions(data: bytes) -> tuple[int, int]:
     return 0, 0
 
 
-def _subproc_rlimit() -> None:
-    """为不可信图像解码子进程设置内存与 CPU 软硬上限（仅 POSIX）。"""
-    if _resource is None:
-        return
-    try:
-        _resource.setrlimit(_resource.RLIMIT_CPU, (6, 6))
-    except (OSError, ValueError):
-        pass
-    if hasattr(_resource, "RLIMIT_AS"):
-        try:
-            _resource.setrlimit(_resource.RLIMIT_AS, (SUBPROCESS_MEM_LIMIT_BYTES, SUBPROCESS_MEM_LIMIT_BYTES))
-        except (OSError, ValueError):
-            pass
+_LIMITED_EXEC_SCRIPT = """
+import os, resource, signal, sys
+
+for kind, limit in (
+    (resource.RLIMIT_CPU, 6),
+    (resource.RLIMIT_AS, int(sys.argv[1])),
+    (resource.RLIMIT_FSIZE, int(sys.argv[2])),
+):
+    _, hard = resource.getrlimit(kind)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(kind, (limit, limit))
+for name in ("SIGPIPE", "SIGXCPU", "SIGXFSZ"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.execvp(sys.argv[3], sys.argv[3:])
+"""
 
 
 def _run_bounded_subprocess(
@@ -382,14 +381,15 @@ def _run_bounded_subprocess(
 ) -> bytes | None:
     """在统一截止时间与有限 stdout 字节预算下运行短命解码子进程。"""
     deadline = time.monotonic() + max(0.05, float(timeout))
-    preexec = _subproc_rlimit if sys.platform.startswith("linux") else None
+    if sys.platform.startswith("linux"):
+        argv = [sys.executable, "-I", "-S", "-c", _LIMITED_EXEC_SCRIPT,
+                str(SUBPROCESS_MEM_LIMIT_BYTES), str(MAX_ICON_BYTES), *argv]
     try:
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            preexec_fn=preexec,
         )
     except OSError:
         return None

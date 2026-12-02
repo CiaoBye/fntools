@@ -15,8 +15,11 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 _SERVER = Path(__file__).resolve().parent.parent / "app" / "server"
 if str(_SERVER) not in sys.path:
@@ -26,15 +29,145 @@ _TMP = Path(tempfile.mkdtemp(prefix="fntools-docker-icons-"))
 os.environ["TRIM_PKGVAR"] = str(_TMP / "var")
 atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 
-from clients.docker_api import image_slug, safe_icon_stem  # noqa: E402
+from clients.docker_api import ContainerInfo, DockerUnavailable, image_slug, safe_icon_stem  # noqa: E402
 from clients.icon_library import IconLibrary, is_png, safe_icon_name  # noqa: E402
 from core import patch as _patch  # noqa: E402
+from core import locking, store  # noqa: E402
 from patches import docker_icon_manager as m  # noqa: E402
+from patches._icons import auto_detect, common  # noqa: E402
 
 #: 1x1 透明 PNG
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
+
+
+class OutboundProxyTest(unittest.TestCase):
+    def test_library_and_direct_download_only_use_valid_forward_proxy(self):
+        mgr = m.DockerIconManager()
+        config = {"poster_proxy_url": "https://panel.test"}
+        ctx = SimpleNamespace(settings=dict(config))
+        with patch.object(store.CONFIG, "get", side_effect=config.get), \
+                patch.object(common.secure_download, "download_image", return_value=PNG_BYTES) as download:
+            for value, expected in (
+                ("", ""), ("https://proxy.test:3128", ""), ("http://proxy.test:0", ""),
+                ("http://proxy.test:3128/path", ""), ("http://u:p@proxy.test:3128", ""),
+                ("http://pro xy.test:3128", ""), ("http://proxy.test:3128", "http://proxy.test:3128"),
+            ):
+                with self.subTest(proxy=value):
+                    config["tmdb_proxy_url"] = value
+                    self.assertEqual(common.build_library().proxy_url, expected)
+                    self.assertEqual(mgr._library(ctx).proxy_url, expected)
+                    url = "https://icons.test/icon.png"
+                    self.assertEqual(common.resolve_icon_payload({"url": url}, library_fn=mgr._library)[0],
+                                     PNG_BYTES)
+                    download.assert_called_with(url, proxy_url=expected)
+
+    def test_manual_and_automatic_probes_share_outbound_proxy_policy(self):
+        mgr = m.DockerIconManager()
+        container = SimpleNamespace(id="probe-test", name="sample", state="running",
+                                    image="sample:latest", slug="sample", labels={}, ports={})
+        docker = object()
+        config = {"poster_proxy_url": "https://panel.test"}
+        with patch.object(store.CONFIG, "get", side_effect=config.get), \
+                patch.object(mgr, "_docker", return_value=docker), \
+                patch.object(mgr, "_containers", return_value=[container]), \
+                patch.object(mgr, "_icons_dir", return_value=_TMP), \
+                patch.object(m.DockerIconManager, "_probe_cooldown", {}), \
+                patch.object(m._probe, "probe_container_icons", return_value=[]) as probe:
+            for proxy in ("", "http://proxy.test:3128"):
+                config["tmdb_proxy_url"] = proxy
+                mgr._api_probe({"container": "sample"})
+                probe.assert_called_with(container, docker, proxy_url=proxy, png_only=False, max_candidates=6)
+                auto_detect.auto_detect_container(
+                    mgr, m.DockerIconManager, container, slug_counts={}, image_counts={}, docker=docker,
+                    assignments={}, container_assignments={}, skipped_slugs={}, skipped_containers={},
+                    force=True,
+                )
+                probe.assert_called_with(container, docker, proxy_url=proxy, png_only=True, max_candidates=3)
+
+
+class AutoWatcherTest(unittest.TestCase):
+    def test_backoff_grows_across_failure_and_eof_then_resets_on_event(self):
+        mgr = m.DockerIconManager()
+        docker = MagicMock()
+        docker.iter_container_start_events.side_effect = [
+            DockerUnavailable("no daemon"), iter(()), iter([{"id": "started"}]), iter(()),
+        ]
+        stop = threading.Event()
+        with patch.object(mgr, "_enabled", return_value=True), \
+                patch.object(mgr, "_auto_detect_enabled", return_value=True), \
+                patch.object(mgr, "_docker", return_value=docker), \
+                patch.object(mgr, "auto_detect_once", return_value={}) as detect, \
+                patch.object(auto_detect, "maybe_auto_refresh_index"), \
+                patch.object(stop, "wait", side_effect=[False] * 5 + [True]) as wait:
+            mgr._auto_watch_loop(stop, getattr(type(mgr), "_auto_gen", 0))
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 5, 10, 3, 5, 10])
+        self.assertIn({"started"}, [call.kwargs.get("container_ids") for call in detect.call_args_list])
+
+    def test_scan_rechecks_activation_after_listing_containers(self):
+        mgr = m.DockerIconManager()
+        containers = [ContainerInfo(id=name, name=name, image="nginx") for name in ("a", "b")]
+        cls = type(mgr)
+        for edge in ("stop", "disabled", "generation"):
+            with self.subTest(edge=edge), patch.object(cls, "_auto_gen", 1, create=True), \
+                    patch.object(mgr, "_enabled", return_value=True) as enabled, \
+                    patch.object(mgr, "_docker"), \
+                    patch.object(mgr, "_assignments", return_value={"nginx": {"source": "auto-web"}}), \
+                    patch.object(mgr, "_migrate_exclusive_auto_to_container") as migrate, \
+                    patch.object(mgr, "_auto_detect_container") as detect:
+                stop = threading.Event()
+
+                def list_containers(**kwargs):
+                    if edge == "stop":
+                        stop.set()
+                    if edge == "disabled":
+                        enabled.return_value = False
+                    if edge == "generation":
+                        cls._auto_gen += 1
+                    return containers
+
+                with patch.object(mgr, "_containers", side_effect=list_containers):
+                    self.assertEqual(mgr.auto_detect_once(stop=stop, watcher_gen=1)["checked"], 0)
+                migrate.assert_not_called()
+                detect.assert_not_called()
+
+    def test_probe_cooldown_forgets_oldest_entries_at_capacity(self):
+        mgr = m.DockerIconManager()
+        cls = type(mgr)
+        kwargs = dict(slug_counts={}, image_counts={}, docker=MagicMock(),
+                      assignments={}, container_assignments={}, skipped_slugs={}, skipped_containers={})
+        with patch.object(cls, "_probe_cooldown", {}), \
+                patch.object(auto_detect, "AUTO_PROBE_COOLDOWN_LIMIT", 2), \
+                patch.object(m._probe, "probe_container_icons", return_value=[]) as probe:
+            for name in ("a", "b", "c", "c"):
+                c = ContainerInfo(id=name, name=name, image="nginx", state="running")
+                auto_detect.auto_detect_container(mgr, cls, c, **kwargs)
+            self.assertEqual(set(cls._probe_cooldown), {("b", "nginx"), ("c", "nginx")})
+            self.assertEqual(probe.call_count, 3)
+
+    def test_migration_checks_generation_after_read_before_writing(self):
+        mgr = m.DockerIconManager()
+        cls = type(mgr)
+        containers = [ContainerInfo(id=name, name=name, image="nginx") for name in ("a", "b")]
+        entry = {"source": "auto-web", "container": "a", "sha256": m._sha256(PNG_BYTES)}
+
+        def read_icon(*args, **kwargs):
+            cls._auto_gen += 1
+            return PNG_BYTES
+
+        with patch.object(cls, "_auto_gen", 1, create=True), \
+                patch.object(mgr, "_enabled", return_value=True), \
+                patch.object(mgr, "_assignments", return_value={"nginx": entry}), \
+                patch.object(mgr, "_container_assignments", return_value={}), \
+                patch.object(auto_detect, "read_regular_nofollow", side_effect=read_icon), \
+                patch.object(mgr, "_write_container_icon") as write, \
+                patch.object(mgr, "_restore_slugs") as restore:
+            self.assertFalse(mgr._migrate_exclusive_auto_to_container(
+                "nginx", entry, containers, watcher_gen=1,
+            ))
+        write.assert_not_called()
+        restore.assert_not_called()
 
 
 class SlugRuleTest(unittest.TestCase):
@@ -139,6 +272,27 @@ class IconWriteTest(unittest.TestCase):
     def tearDown(self):
         m.FNOS_ICONS_DIR = self._orig_icons_dir
         m._env.DATA_ROOT = self._orig_data_root
+
+    def test_fallback_restore_holds_operation_lock_for_single_and_bulk(self):
+        for request in ({"slug": "fallback"}, {"all": True}):
+            with self.subTest(request=request), \
+                    patch.object(locking, "OPERATIONS", MagicMock()) as lock, \
+                    patch.object(self.patch, "_assignments", return_value={}), \
+                    patch.object(self.patch, "_fallback_assignments", return_value={"fallback": {}}), \
+                    patch.object(self.patch, "_fallback_stored_path", return_value=MagicMock()), \
+                    patch.object(self.patch, "_fallback_static_path", return_value=MagicMock()), \
+                    patch.object(self.patch, "_save_fallback_assignment") as save, \
+                    patch.object(self.patch, "_mark_auto_skipped_slug"), \
+                    patch.object(self.patch, "_sync_web_mount"):
+                def save_while_locked(*args):
+                    lock.__enter__.assert_called_once()
+                    lock.__exit__.assert_not_called()
+
+                save.side_effect = save_while_locked
+                status, result = self.patch._api_restore(request)
+                self.assertEqual((status, result["restored"]), (200, 1))
+                save.assert_called_once_with("fallback", None)
+                lock.__exit__.assert_called_once()
 
     def test_apply_creates_icon_dir(self):
         ctx = _patch.build_ctx(self.patch, with_backup=True)
@@ -269,6 +423,13 @@ class CacheLocalizationTest(unittest.TestCase):
         self._orig_icons = m.FNOS_ICONS_DIR
         m.FNOS_ICONS_DIR = _TMP / "fnos-icons" / "cache-case"
         self.patch = m.DockerIconManager()
+        runtime = _TMP / self._testMethodName
+        for patcher in (patch.object(store.STATE, "path", runtime / "state.json"),
+                        patch.object(m._env, "DATA_ROOT", runtime),
+                        patch.object(m.workers, "is_host", return_value=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        store.set_patch_state(m.PATCH_ID, enabled=True, worker_generation=1)
 
     def tearDown(self):
         m._CACHE_JOB.update(self._orig_dir)
@@ -364,6 +525,25 @@ class CacheLocalizationTest(unittest.TestCase):
         finally:
             with m._CACHE_LOCK:
                 m._CACHE_JOB.update({"running": False, "done": 0, "total": 0})
+
+    def test_cache_worker_cannot_write_after_disable_and_reenable(self):
+        lib = IconLibrary(_TMP / self._testMethodName / "cache", m.LIBRARY_INDEX)
+        icon = "emby-1"
+
+        def download(*args):
+            store.set_patch_state(m.PATCH_ID, enabled=False)
+            store.set_patch_state(m.PATCH_ID, enabled=True, worker_generation=2)
+            return PNG_BYTES
+
+        job = dict(m._CACHE_JOB, running=True)
+        with patch.object(self.patch, "_library", return_value=lib), \
+                patch.object(lib, "names", return_value=[icon]), \
+                patch.object(lib, "download", side_effect=download) as fetch:
+            auto_detect.run_cache_worker(self.patch, "hd", m.workers.Run(m.PATCH_ID), job, threading.Lock())
+        fetch.assert_called_once_with("hd", icon)
+        self.assertFalse(lib.cache_path("hd", icon).exists())
+        self.assertFalse(job["running"])
+        self.assertEqual(job["message"], "下载已停止")
 
 
 if __name__ == "__main__":

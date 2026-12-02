@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from clients import secure_download
-from clients.icon_library import IconLibrary, IconLibraryError, is_png, png_problem
+from clients.icon_library import IconLibrary, IconLibraryError, is_png, png_problem, read_validated_png
 from core import backup as _backup
 from core import bind_mount as _bind_mount
 from core import env as _env
@@ -531,16 +531,7 @@ class FnosAppIcons(Patch):
         if not appid or appid not in self._app_ids():
             return None
         if appid in self._assignments():
-            stored = self._stored_path(appid)
-            try:
-                if stored.is_file():
-                    return stored.read_bytes()
-            except OSError as exc:
-                LOG.info("应用图标副本不可读 %s：%s", appid, exc)
-        target = self._target(appid)
-        try:
-            if target.is_file():
-                return target.read_bytes()
-        except OSError as exc:
-            LOG.info("应用图标不可读 %s：%s", appid, exc)
-        return None
+            data = read_validated_png(self._stored_path(appid), roots=[self._store_dir()])
+            if data is not None:
+                return data
+        return read_validated_png(self._target(appid), roots=[FNOS_APP_ICONS_DIR])

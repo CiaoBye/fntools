@@ -32,7 +32,7 @@ _TMP = Path(tempfile.mkdtemp(prefix="fntools-probe-test-"))
 os.environ["TRIM_PKGVAR"] = str(_TMP / "var")
 atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 
-from clients import container_icon_probe as probe  # noqa: E402
+from clients import container_icon_probe as probe, icon_codec  # noqa: E402
 from clients.docker_api import ContainerInfo  # noqa: E402
 from clients.icon_library import is_png, png_problem  # noqa: E402
 from core import docker_web_mount as _docker_web  # noqa: E402
@@ -138,6 +138,13 @@ class IcoAndParserTest(unittest.TestCase):
         self.assertIsNone(probe.ico_to_png(b"not-an-ico"))
         self.assertIsNone(probe.ico_to_png(b"\x00\x00\x01\x00\x01\x00"))
 
+    def test_malformed_inline_base64_is_ignored(self):
+        for payload in ("a", "aGk", "%E4%B8%AD"):
+            with self.subTest(payload=payload):
+                self.assertIsNone(probe._decode_data_url(f"data:image/png;base64,{payload}"))
+        self.assertEqual(probe._decode_data_url("data:image/png;base64,aGk="),
+                         (b"hi", "image/png"))
+
     def test_parse_html_icons_and_manifest(self):
         html = """<!doctype html>
         <html><head>
@@ -152,6 +159,32 @@ class IcoAndParserTest(unittest.TestCase):
         self.assertEqual(icons[0]["origin"], "apple-touch-icon")
         self.assertTrue(icons[1]["url"].startswith("data:image/svg+xml"))
         self.assertEqual(manifests, ["http://127.0.0.1:8585/app/site.webmanifest"])
+
+
+class BoundedDecoderTest(unittest.TestCase):
+    def test_roundtrip_has_no_preexec_callback(self):
+        with mock.patch.object(icon_codec.subprocess, "Popen", wraps=icon_codec.subprocess.Popen) as popen:
+            result = icon_codec._run_bounded_subprocess(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                b"decoder input",
+            )
+        self.assertEqual(result, b"decoder input")
+        self.assertNotIn("preexec_fn", popen.call_args.kwargs)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux decoder resource limits")
+    def test_decoder_inherits_resource_limits_after_exec(self):
+        script = (
+            "import json, resource; "
+            "print(json.dumps([resource.getrlimit(k) for k in "
+            "(resource.RLIMIT_CPU, resource.RLIMIT_AS, resource.RLIMIT_FSIZE)]))"
+        )
+        result = icon_codec._run_bounded_subprocess([sys.executable, "-c", script], b"")
+        self.assertIsNotNone(result)
+        for (soft, hard), ceiling in zip(
+            json.loads(result), (6, icon_codec.SUBPROCESS_MEM_LIMIT_BYTES, icon_codec.MAX_ICON_BYTES)
+        ):
+            self.assertEqual(soft, hard)
+            self.assertLessEqual(hard, ceiling)
 
 
 class LocalWebProbeTest(unittest.TestCase):

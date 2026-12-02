@@ -450,7 +450,7 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-当前（v0.9.8）全量自动化测试覆盖：**57 个 Python 测试套件（1,150+ 项测试/断言，含 11 项架构防回归守卫）、32 项 Shell 生命周期检查，以及 2 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
+当前（v0.9.9）全量自动化测试覆盖：**57 个 Python 测试套件（1,280+ 项测试/断言，含 11 项架构防回归守卫）、33 项 Shell 生命周期检查，以及 2 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
 
 ```bash
 # 从 fntools/ 目录一键并行运行全部 57 套 Python 测试

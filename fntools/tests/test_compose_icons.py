@@ -26,6 +26,7 @@ from core import docker_web_mount  # noqa: E402
 from core import patch as _patch  # noqa: E402
 from core import store as _store  # noqa: E402
 from patches import compose_icons as m  # noqa: E402
+from patches._icons import web_map  # noqa: E402
 
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -109,6 +110,12 @@ class ComposeInjectTest(unittest.TestCase):
         self.assertIn("emby", names)
         self.assertIn("moviepilot", names, "项目名应统一为小写")
         self.assertNotIn("bad/name", names, "含路径成分的项目名必须被过滤")
+
+    def test_map_reads_compose_config_from_registered_patch(self):
+        with patch.object(_patch, "get", return_value=self.patch) as get_patch:
+            projects = web_map.list_compose_projects()
+        get_patch.assert_called_once_with(m.PATCH_ID)
+        self.assertIn("emby", {project["name"] for project in projects})
 
     def test_safe_project(self):
         self.assertEqual(m.safe_project("Emby"), "emby")
@@ -205,6 +212,17 @@ class ComposeInjectTest(unittest.TestCase):
         self.assertEqual(self.patch.icon_bytes("compose", "emby"), PNG_BYTES)
         self.assertIsNone(self.patch.icon_bytes("hd", "emby"))
         self.assertIsNone(self.patch.icon_bytes("compose", "../etc/passwd"))
+
+    def test_icon_bytes_rejects_symlinks_and_invalid_png(self):
+        self.patch._write_icon("emby", PNG_BYTES, source="hd", name="x")
+        target = self.patch._icon_path("emby")
+        other = self.root / "other.png"
+        target.rename(other)
+        target.symlink_to(other)
+        self.assertIsNone(self.patch.icon_bytes("compose", "emby"))
+        target.unlink()
+        target.write_bytes(b"invalid image")
+        self.assertIsNone(self.patch.icon_bytes("compose", "emby"))
 
     def test_script_is_served_for_js_route(self):
         code, body = self.patch.handle_request("GET", "/script.js", {})

@@ -93,6 +93,14 @@ finally:
 PYEOF
 }
 
+service_ready() {
+    if command -v curl >/dev/null 2>&1; then
+        curl --noproxy '*' -fsS -m 1 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1
+    else
+        port_in_use
+    fi
+}
+
 find_running_server_pid() {
     "$PYTHON" - "$SERVER_DIR/server.py" "$PORT" <<'PYEOF' 2>/dev/null
 import os, shlex, sys, subprocess
@@ -194,19 +202,19 @@ start_process() {
     log_msg "启动服务: ${PYTHON} server.py (port=${PORT})"
     cd "${SERVER_DIR}" || fail "无法进入目录 ${SERVER_DIR}"
 
-    nohup "${PYTHON}" "${SERVER_DIR}/server.py" \
+    nohup "${PYTHON}" "${SERVER_DIR}/server.py" 9>&- \
         >> "${DATA_DIR}/logs/stdout.log" 2>&1 &
     local pid=$!
     printf "%s" "${pid}" > "${PID_FILE}"
 
-    # 等待端口就绪，最多 15 秒
+    # Python 会先绑定端口，待健康检查响应后才记录启动成功。
     local i=0
     while [ $i -lt 15 ]; do
         if ! check_process "${pid}"; then
             rm -f "${PID_FILE}"
             fail "FnTools 启动失败，详情见 ${DATA_DIR}/logs/stdout.log"
         fi
-        if port_in_use; then
+        if service_ready; then
             log_msg "启动成功 (pid=${pid}, port=${PORT})"
             return 0
         fi
@@ -257,20 +265,26 @@ stop_process() {
     kill -TERM "${pid}" 2>/dev/null
 
     local count=0
-    while check_process "${pid}" && is_our_pid "${pid}" && [ $count -lt 10 ]; do
+    while check_process "${pid}" && is_our_pid "${pid}" && [ "$count" -lt 20 ]; do
         sleep 1
         count=$((count + 1))
     done
 
     if check_process "${pid}" && is_our_pid "${pid}"; then
-        log_msg "进程未响应 TERM，发送 KILL"
-        kill -KILL "${pid}" 2>/dev/null
-        sleep 1
+        fail "进程 ${pid} 收到 TERM 后仍未退出，等待在途操作完成后可重试停止。"
     fi
     rm -f "${PID_FILE}"
     log_msg "已停止"
     return 0
 }
+
+case "$1" in
+    start|stop|restart|status)
+        if ! { exec 9>>"${DATA_DIR}/.lifecycle.lock" && fntools_lock_fd 9; }; then
+            fail "无法获取生命周期锁：${DATA_DIR}/.lifecycle.lock"
+        fi
+        ;;
+esac
 
 case "$1" in
     start)
@@ -287,6 +301,8 @@ case "$1" in
         # 这正是「装完新版本要手动停用再启用才生效」的原因。
         log_msg "重启服务（升级/安装后应用新代码）..."
         stop_process
+        rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
         sleep 1
         start_process
         exit $?

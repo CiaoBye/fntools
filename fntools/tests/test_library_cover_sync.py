@@ -2,6 +2,7 @@
 
 import hashlib
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -102,6 +103,26 @@ class CoverSyncTests(unittest.TestCase):
         self.assertEqual(plan["unmatched_emby"], ["仅Emby"])
         self.assertEqual(self.emby.downloads, 0)
 
+    def test_sync_skips_duplicate_emby_library_names_even_when_forced(self):
+        name = self.emby.libs[0]["name"]
+        self.emby.libs.append({"name": name, "id": "duplicate", "tag": "t4"})
+        result = self.patch.sync_once(force=True)
+        item = next(item for item in result["plan"] if item["guid"] == "g1")
+        self.assertEqual(item["action"], "skip")
+        self.assertIn("3、duplicate", item["reason"])
+        self.assertEqual(result["errors"], [{"title": name, "error": item["reason"]}])
+        self.assertNotIn(name, result["unmatched_emby"])
+        self.assertEqual(self.media.posters["g1"]["poster_type"], 0)
+        self.assertEqual(self.media.uploads, 1)
+
+    def test_sync_checks_conflicts_across_media_titles_with_same_guid(self):
+        self.media.libs = [("g1", self.emby.libs[0]["name"]), ("g1", self.emby.libs[1]["name"])]
+        result = self.patch.sync_once()
+        self.assertEqual([item["action"] for item in result["plan"]], ["skip", "skip"])
+        self.assertTrue(all("映射冲突" in row["error"] for row in result["errors"]))
+        self.assertEqual(self.emby.downloads, 0)
+        self.assertEqual(self.media.uploads, 0)
+
     def test_dry_run_never_writes(self):
         res = self.patch.apply(PatchContext(dry_run=True, settings={}))
         self.assertTrue(res.ok)
@@ -188,12 +209,59 @@ class CoverSyncTests(unittest.TestCase):
             res = self.patch.apply(PatchContext(dry_run=True, settings={}))
         self.assertFalse(res.ok)
 
-    def test_reapply_in_upgrade_callback_does_not_sync_inline(self):
-        with patch.dict("os.environ", {"FNTOOLS_DEFER_SYNC": "1"}), \
-             patch.object(lcs.LibraryCoverSync, "_start_worker"):
-            res = self.patch.apply(PatchContext(dry_run=False, settings={}))
-        self.assertTrue(res.ok)
-        self.assertEqual((self.emby.downloads, self.media.uploads), (0, 0))
+    def test_apply_does_not_sync_inline_or_start_a_cli_worker(self):
+        for defer in ("0", "1"):
+            with patch.dict("os.environ", {"FNTOOLS_DEFER_SYNC": defer}), \
+                 patch.object(self.patch, "_start_worker") as start, \
+                 patch.object(self.patch, "sync_once") as sync:
+                res = self.patch.apply(PatchContext(settings={}))
+            self.assertTrue(res.ok)
+            start.assert_not_called()
+            sync.assert_not_called()
+
+    def test_restore_default_returns_409_when_sync_holds_lock(self):
+        entered, release = threading.Event(), threading.Event()
+        def hold():
+            with self.patch._sync_lock:
+                entered.set()
+                release.wait(2)
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            with patch.object(lcs, "MANUAL_LOCK_TIMEOUT", 0.01), \
+                 patch.object(self.patch, "restore_default") as restore:
+                code, result = self.patch.handle_request("POST", "/restore-default", {})
+            self.assertEqual(code, 409)
+            self.assertFalse(result["ok"])
+            restore.assert_not_called()
+        finally:
+            release.set()
+            thread.join(2)
+
+    def test_worker_rechecks_external_disable_between_upload_and_save(self):
+        self.state["enabled"] = True
+        with patch.object(lcs.workers, "is_host", return_value=True), \
+             patch.object(lcs._sync_helpers, "upload_image_bytes") as upload, \
+             patch.object(self.media, "mdb_set_poster") as save:
+            def disable_during_upload(*args, **kwargs):
+                self.state["enabled"] = False
+                return ApiResponse(True, 200, {"data": {"hash_path": "img/new.jpg"}})
+            upload.side_effect = disable_during_upload
+            result = self.patch.sync_once(stop=lcs.workers.Run(self.patch.meta.id))
+        self.assertFalse(result["ok"])
+        upload.assert_called_once()
+        save.assert_not_called()
+        self.assertNotIn("last_sync", self.state)
+
+    def test_interval_zero_only_waits_for_changes(self):
+        self.state["enabled"] = True
+        with patch.object(lcs.workers, "is_host", return_value=True), \
+                patch.object(self.patch, "sync_once") as sync:
+            stop = lcs.workers.Run(self.patch.meta.id)
+            with patch.object(stop, "wait", side_effect=lambda _: stop.set()):
+                self.patch._loop(stop)
+            sync.assert_not_called()
 
 
 class PosterSyncDeferTests(unittest.TestCase):
@@ -211,11 +279,33 @@ class PosterSyncDeferTests(unittest.TestCase):
              patch.object(_store, "set_patch_state"), \
              patch.object(EmbyPosterSync, "_emby", return_value=fake_emby), \
              patch.object(EmbyPosterSync, "_media", return_value=fake_media), \
-             patch.object(EmbyPosterSync, "_start_worker"), \
+             patch.object(EmbyPosterSync, "_start_worker") as start, \
              patch.object(EmbyPosterSync, "poll_once", side_effect=AssertionError("不应内联扫描")):
             res = poster.apply(PatchContext(dry_run=False, settings=cfg))
         self.assertTrue(res.ok, res.message)
-        self.assertTrue(any("推迟" in a for a in res.actions))
+        start.assert_not_called()
+        self.assertTrue(any("后台" in a for a in res.actions))
+
+
+class CoverPlanRouteTests(unittest.TestCase):
+    def test_plan_uses_discovered_token_without_persisting_it(self):
+        cover = lcs.LibraryCoverSync()
+        media = FakeMedia()
+        media.token = ""
+        cfg = {"media_base": "http://127.0.0.1:5666"}
+        with patch.object(_store.CONFIG, "all", return_value=cfg), \
+                patch.object(_store, "patch_state", return_value={}), \
+                patch.object(_store, "commit_discovered_media_token") as commit, \
+                patch.object(lcs._sync_helpers, "MediaClient", return_value=media), \
+                patch.object(lcs._sync_helpers, "discover_local_token", return_value="detected"), \
+                patch.object(cover, "_emby", return_value=FakeEmby()):
+            status, plan = cover.handle_request("POST", "/plan", {})
+
+        self.assertEqual(status, 200)
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["items"][0]["action"], "upload")
+        self.assertEqual(media.token, "detected")
+        commit.assert_not_called()
 
 
 if __name__ == "__main__":

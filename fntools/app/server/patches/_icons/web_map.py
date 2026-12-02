@@ -1,20 +1,16 @@
 """Docker Web 图标映射聚合与 Compose 镜像继承计算（补丁层协作者）。
-
-将原属于 core/docker_web_mount.py 的 Docker API 读取、Compose YAML 解析与跨补丁映射聚合
-上移至 patches/_icons/，彻底消除 core -> clients / patches 的分层倒置，
-并通过 core.docker_web_mount.set_map_provider() 注入为挂载底座的映射提供者。
 """
 
 from __future__ import annotations
 
 import json
 import re
-import sys
 from pathlib import Path
 from typing import Any
 
 from clients.docker_api import DEFAULT_DOCKER_SOCKET, DockerClient, DockerUnavailable, image_slug
 from core import docker_web_mount as _docker_web
+from core import patch as _patch
 from core import store as _store
 
 _COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
@@ -26,22 +22,21 @@ norm_key = _docker_web.norm_key
 
 
 def _images_dir() -> Path:
-    mod = sys.modules.get("patches.docker_icon_manager")
-    if mod is not None:
-        cfg_dir = getattr(mod, "FNOS_ICONS_DIR", None)
-        if isinstance(cfg_dir, Path) and cfg_dir != _docker_web._DEFAULT_IMAGES_DIR:
-            return cfg_dir
+    manager = _patch.get("docker-icon-manager")
+    if manager is not None:
+        icons_dir = manager._icons_dir()
+        if icons_dir != _docker_web._DEFAULT_IMAGES_DIR:
+            return icons_dir
     if _docker_web.STATIC_DIR != _docker_web._DEFAULT_STATIC_DIR:
         return _docker_web.STATIC_DIR.parent
     return _docker_web._DEFAULT_IMAGES_DIR
 
 
 def list_containers(*, raise_on_error: bool = False) -> list[Any]:
-    mod = sys.modules.get("patches.docker_icon_manager")
-    sock = getattr(mod, "DOCKER_SOCKET", None) if mod is not None else None
-    socket_path = str(sock) if sock is not None else DEFAULT_DOCKER_SOCKET
+    manager = _patch.get("docker-icon-manager")
+    docker = manager._docker() if manager is not None else DockerClient(DEFAULT_DOCKER_SOCKET)
     try:
-        return DockerClient(socket_path).list_containers()
+        return docker.list_containers()
     except DockerUnavailable:
         if raise_on_error:
             raise
@@ -53,9 +48,8 @@ _list_containers = list_containers
 
 def list_compose_projects() -> list[dict[str, str]]:
     """读取飞牛 dockermgr.conf 里的 Compose 项目列表（含 folder，用于无容器项目的 yaml 继承）。"""
-    mod = sys.modules.get("patches.compose_icons")
-    conf = getattr(mod, "DOCKERMGR_CONF", None) if mod is not None else None
-    conf_path = conf if isinstance(conf, Path) else Path("/usr/trim/etc/dockermgr.conf")
+    compose = _patch.get("compose-icons")
+    conf_path = compose._project_config_path() if compose is not None else Path("/usr/trim/etc/dockermgr.conf")
     try:
         raw = json.loads(conf_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -177,9 +171,11 @@ def resolve_compose_inherited(
     projects: list[dict[str, str]] | None = None,
     *,
     containers: list[Any] | None = None,
+    docker_state: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """按 com.docker.compose.project 为未单独设图的 Compose 项目解析可继承的镜像图标。"""
-    docker_state = _store.patch_state("docker-icon-manager")
+    if docker_state is None:
+        docker_state = _store.patch_state("docker-icon-manager")
     if not bool(docker_state.get("enabled")):
         return {}
 
@@ -334,13 +330,15 @@ def resolve_compose_inherited(
     return resolved
 
 
-def build_map() -> tuple[dict[str, dict[str, str]], bool]:
+def build_map(*, docker_enabled: bool | None = None) -> tuple[dict[str, dict[str, str]], bool]:
     """汇总 docker-icon-manager 与 compose-icons 的同源映射与是否需要挂载。"""
     static_dir = _docker_web.STATIC_DIR
     public_prefix = _docker_web.PUBLIC_PREFIX
     docker_state = _store.patch_state("docker-icon-manager")
     compose_state = _store.patch_state("compose-icons")
-    docker_enabled = bool(docker_state.get("enabled"))
+    if docker_enabled is None:
+        docker_enabled = bool(docker_state.get("enabled"))
+    docker_state = {**docker_state, "enabled": docker_enabled}
     compose_enabled = bool(compose_state.get("enabled"))
 
     images_map: dict[str, str] = {}
@@ -398,7 +396,7 @@ def build_map() -> tuple[dict[str, dict[str, str]], bool]:
 
         try:
             containers_live = _list_containers(raise_on_error=True)
-            inherited = resolve_compose_inherited(containers=containers_live)
+            inherited = resolve_compose_inherited(containers=containers_live, docker_state=docker_state)
             for nk, info in inherited.items():
                 if nk in explicit_keys:
                     continue
@@ -427,9 +425,3 @@ def build_map() -> tuple[dict[str, dict[str, str]], bool]:
         "containers": containers_map,
         "compose": compose_map,
     }, needed
-
-
-_build_map = build_map
-
-# 模块加载时向 core/docker_web_mount 注册默认映射构建器（依赖倒置，core 零向上依赖）
-_docker_web.set_map_provider(build_map)

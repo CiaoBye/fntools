@@ -4,6 +4,8 @@ import io
 import socket
 import ssl
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -82,6 +84,58 @@ class SecureDownloadTests(unittest.TestCase):
         self.assertEqual(sock.connected, [(PUBLIC_IP, 443)])
         self.assertIn(b"Host: icons.example\r\n", b"".join(sock.sent))
         self.context.wrap_socket.assert_called_once_with(sock, server_hostname="icons.example")
+
+    def test_dns_deadline_bounds_stalled_workers_and_slots_recover(self):
+        release = threading.Event()
+        workers = []
+
+        def resolve(*args, **kwargs):
+            workers.append(threading.current_thread())
+            release.wait(2)
+            return addresses()
+
+        url = "https://icons.example/icon.png"
+        sock = FakeSocket()
+        with patch.object(download, "_DNS_SLOTS", threading.BoundedSemaphore(1)), \
+                patch.object(download.socket, "getaddrinfo", side_effect=resolve) as dns, \
+                patch.object(http_ipv4.socket, "socket", return_value=sock) as create:
+            try:
+                for error in ("解析域名", "等待域名解析"):
+                    with self.assertRaisesRegex(download.DownloadError, f"下载超时：{error}"):
+                        download.download_image(url, deadline=time.monotonic() + 0.05)
+                dns.assert_called_once()
+                create.assert_not_called()
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(1)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(download.download_image(url), PNG)
+
+    def test_redirect_dns_uses_same_deadline_and_never_connects_after_expiry(self):
+        release = threading.Event()
+        workers = []
+        first = FakeSocket(response(b"", "302 Found", {"Location": "https://next.example/icon.png"}))
+
+        def resolve(host, *args, **kwargs):
+            if host == "next.example":
+                workers.append(threading.current_thread())
+                release.wait(2)
+            return addresses()
+
+        with patch.object(download.socket, "getaddrinfo", side_effect=resolve) as dns, \
+                patch.object(http_ipv4.socket, "socket", return_value=first) as create:
+            try:
+                with self.assertRaisesRegex(download.DownloadError, "解析域名 next.example"):
+                    download.download_image("https://icons.example/icon.png",
+                                            deadline=time.monotonic() + 0.1)
+                self.assertEqual([call.args[0] for call in dns.call_args_list],
+                                 ["icons.example", "next.example"])
+                create.assert_called_once()
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(1)
 
     def test_mixed_public_and_private_answers_rejected_before_connection(self):
         with patch.object(download.socket, "getaddrinfo",

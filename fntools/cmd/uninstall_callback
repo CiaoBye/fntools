@@ -3,6 +3,7 @@
 
 DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
 LOG="${DATA_DIR}/logs/uninstall.log"
+JOB_RC=0
 _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_common.sh
 . "${_CMD_DIR}/_common.sh"
@@ -38,8 +39,13 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
             LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
             GEN_AT_UNINSTALL="$(cat "${GEN_FILE}" 2>/dev/null || true)"
             RUNNER="$(mktemp -d "${DATA_DIR}/.uninstall-fallback-XXXXXX" 2>/dev/null || true)"
-            if [ -n "${RUNNER}" ] && cp -a "${SERVER_DIR}" "${RUNNER}/server" 2>/dev/null; then
+            if [ -n "${RUNNER}" ] && cp -a "${SERVER_DIR}" "${RUNNER}/server" 2>/dev/null &&
+                cp "${_CMD_DIR}/_common.sh" "${RUNNER}/_common.sh"; then
                 FALLBACK_JOB='
+                    if ! . "$RUNNER/_common.sh"; then
+                        echo "！无法加载生命周期锁函数，已中止兜底回滚" >> "$LOG"
+                        rm -rf "$RUNNER"; exit 1
+                    fi
                     gen_changed() {
                         cur="$(cat "$GEN_FILE" 2>/dev/null || true)"
                         [ -n "$cur" ] && [ "$cur" != "$GEN_AT_UNINSTALL" ]
@@ -59,29 +65,25 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
                             echo "$(date "+%H:%M:%S") 兜底检测到应用已重新安装（升级），不回滚" >> "$LOG"
                             return 0
                         fi
-                        (cd "$RUNNER/server" && TRIM_PKGVAR="$DATA_DIR" "$PY" bin/fntools rollback-all) >> "$LOG" 2>&1
+                        if ! (cd "$RUNNER/server" && TRIM_PKGVAR="$DATA_DIR" "$PY" bin/fntools rollback-all) >> "$LOG" 2>&1; then
+                            echo "！兜底回滚存在未完成项，详见以上日志" >> "$LOG"
+                        fi
                     }
-                    if command -v flock >/dev/null 2>&1; then
-                        (
-                            if flock -x 9; then
-                                run_fb
-                            else
-                                echo "$(date "+%H:%M:%S") ！兜底无法获取生命周期锁（flock 失败），放弃回滚" >> "$LOG"
-                                exit 1
-                            fi
-                        ) 9>"$LOCK_FILE"
-                    else
-                        run_fb
+                    if ! fntools_with_lifecycle_lock "$LOCK_FILE" run_fb 2>>"$LOG"; then
+                        echo "！无法在生命周期锁内完成兜底回滚，已中止" >> "$LOG"
+                        rm -rf "$RUNNER"; exit 1
                     fi
                     rm -rf "$RUNNER"
                 '
                 export LOG WAIT MANIFEST GEN_FILE LOCK_FILE GEN_AT_UNINSTALL RUNNER DATA_DIR PY
                 if [ "${FOREGROUND}" = "1" ]; then
-                    bash -c "${FALLBACK_JOB}"
+                    bash -c "${FALLBACK_JOB}" || JOB_RC=$?
                 else
                     nohup bash -c "${FALLBACK_JOB}" >/dev/null 2>&1 &
                 fi
-                echo "--- 兜底回滚任务已安排（等待 ${WAIT} 秒确认非升级）---"
+                if [ "${JOB_RC}" -eq 0 ]; then
+                    echo "--- 兜底回滚任务已安排（等待 ${WAIT} 秒确认非升级）---"
+                fi
             else
                 echo "！兜底无法复制回滚程序到数据目录，跳过回滚"
                 [ -n "${RUNNER}" ] && rm -rf "${RUNNER}"
@@ -115,4 +117,4 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
     echo "===== 卸载完成 ====="
 } >> "${LOG}" 2>&1
 
-exit 0
+exit "${JOB_RC}"

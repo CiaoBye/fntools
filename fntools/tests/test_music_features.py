@@ -3,11 +3,15 @@
 
 import atexit
 import os
+import runpy
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import RLock
+from unittest.mock import patch
 
 os.environ["TRIM_PKGVAR"] = tempfile.mkdtemp(prefix="fntools-music-features-")
 atexit.register(shutil.rmtree, os.environ["TRIM_PKGVAR"], ignore_errors=True)
@@ -124,7 +128,6 @@ class MusicFeatureTests(unittest.TestCase):
         self.assertIn("文件还原失败", result.message)
 
     def add_duet_track(self):
-        import sqlite3
         with sqlite3.connect(str(self.fixture.db_path)) as conn:
             conn.execute("INSERT INTO artist (id, guid, name, cover_guid) VALUES (3, 'guid-3', '五条人', NULL)")
             conn.execute("INSERT INTO artist (id, guid, name, cover_guid) VALUES (4, 'guid-4', '左小祖咒', NULL)")
@@ -153,6 +156,53 @@ class MusicFeatureTests(unittest.TestCase):
         self.assertTrue(off.ok, off.message)
         self.assertFalse(lifecycle.status_of(self.align).enabled)
 
+    def test_align_and_revert_do_not_create_a_missing_database(self):
+        missing = Path(self.fixture.tmp_dir) / "missing #?.db"
+        for operation in (mf._album_align.align_album_artists, mf._album_align.revert_album_artists):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(sqlite3.OperationalError):
+                    operation(missing, RLock())
+                self.assertFalse(missing.exists())
+
+    def test_align_rolls_back_journal_on_write_failure(self):
+        self.add_duet_track()
+        with patch.object(mf._album_align, "record_journal", side_effect=sqlite3.OperationalError("write failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "write failed"):
+                mf._album_align.align_album_artists(self.fixture.db_path, RLock())
+        self.assertFalse(mf._align_journal(self.fixture.db_path)[0])
+        with sqlite3.connect(str(self.fixture.db_path)) as conn:
+            artists = conn.execute("SELECT artist_id FROM track_artist WHERE track_id = 203 ORDER BY artist_order")
+            self.assertEqual(artists.fetchall(), [(3,), (4,)])
+
+    def test_align_disable_lock_error_remains_pending_until_retry(self):
+        self.add_duet_track()
+        self.assertTrue(lifecycle.enable(self.align).ok)
+        with patch.object(mf._album_align, "connect_ro", side_effect=sqlite3.OperationalError("database is locked")):
+            off = lifecycle.disable(self.align)
+        self.assertFalse(off.ok)
+        self.assertIn("database is locked", off.message)
+        state = store.patch_state(mf.ALIGN_ID)
+        self.assertTrue(state["enabled"] and state["rollback_pending"])
+        self.assertTrue(mf._align_journal(self.fixture.db_path)[0])
+
+        retry = lifecycle.disable(self.align)
+        self.assertTrue(retry.ok, retry.message)
+        state = store.patch_state(mf.ALIGN_ID)
+        self.assertFalse(state["enabled"] or state["rollback_pending"])
+        self.assertFalse(mf._align_journal(self.fixture.db_path)[0])
+
+    def test_corrupt_db_does_not_look_like_an_empty_align_journal(self):
+        corrupt = Path(self.fixture.tmp_dir) / "corrupt.db"
+        corrupt.write_bytes(b"invalid sqlite database" * 32)
+        store.CONFIG.set("db_path", str(corrupt))
+        store.set_patch_state(mf.ALIGN_ID, enabled=True)
+
+        off = lifecycle.disable(self.align)
+
+        self.assertFalse(off.ok)
+        self.assertIn("净化记录还原失败", off.message)
+        self.assertTrue(store.patch_state(mf.ALIGN_ID)["rollback_pending"])
+
     def test_rollback_everything_removes_script_and_reverts_align(self):
         self.add_duet_track()
         for feature in (self.cover, self.metadata, self.align):
@@ -161,6 +211,46 @@ class MusicFeatureTests(unittest.TestCase):
         self.assertTrue(outcome["ok"], outcome)
         self.assertNotIn(HTML_MARKER_START, self.html())
         self.assertFalse(lifecycle.status_of(self.align).enabled)
+
+    def test_import_does_not_migrate_or_construct_a_second_service(self):
+        store.set_patch_state(mf.LOADER_ID, enabled=True)
+        state_before = store.STATE.path.read_bytes()
+        with patch.object(lifecycle, "register", side_effect=lambda cls: cls), \
+             patch.object(mf.MusicArtistEnhancer, "__init__", side_effect=AssertionError("duplicate service")):
+            runpy.run_path(mf.__file__, run_name="patches._music_features_import_test")
+        self.assertEqual(store.STATE.path.read_bytes(), state_before)
+        self.assertFalse(store.STATE.get("music_split_migrated"))
+
+    def test_watcher_reads_data_root_when_first_used(self):
+        refresh = mf.MusicAutoRefresh()
+        root = Path(self.fixture.tmp_dir)
+        with patch.object(mf._env, "DATA_ROOT", root):
+            self.assertEqual(refresh.watcher.state_path, root / "music-auto-refresh.json")
+            self.assertIs(refresh.watcher.service, lifecycle.get(mf.LOADER_ID))
+
+    def test_startup_migrates_state_before_checking_patches(self):
+        import server
+
+        store.set_patch_state(mf.LOADER_ID, enabled=True)
+        store.STATE.set("initialized", True)
+        observed = []
+
+        original_status = lifecycle.status_of
+
+        def status_after_migration(patch_obj):
+            observed.append(store.patch_state(mf.COVER_ID).get("enabled"))
+            return original_status(patch_obj)
+
+        with patch.object(server, "_ensure_auth_artifacts"), \
+             patch.object(server._backup, "reconcile_superseded"), \
+             patch.object(server, "report_interrupted_transactions"), \
+             patch("clients.media.discover_local_token", return_value=None), \
+             patch.object(server, "_data_root_drifted", return_value=False), \
+             patch.object(lifecycle, "all_patches", return_value=[self.cover]), \
+             patch.object(lifecycle, "status_of", side_effect=status_after_migration) as status:
+            server._initialize(test_mode=False)
+        status.assert_called_once_with(self.cover)
+        self.assertEqual(observed, [True])
 
     def test_migration_from_single_music_patch(self):
         store.set_patch_state(mf.LOADER_ID, enabled=True)

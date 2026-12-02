@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -372,9 +373,12 @@ class LocalLyricsStore:
                 stream.flush()
                 os.fsync(stream.fileno())
             _fs.fsync_dir(self.backup_dir)
-        except Exception:
+        except Exception as exc:
             # An incomplete journal is never accepted as a successful backup.
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                raise LyricsRefreshError(f"{exc}，清理未完成的备份 {path} 失败：{cleanup_exc}") from exc
             raise
         return str(path)
 
@@ -386,115 +390,105 @@ class LocalLyricsStore:
         if cur.rowcount != 1:
             raise LyricsRefreshError("歌词内容被其他操作修改，未覆盖")
 
+    def _pending_changes(self, conn, changes, before, restoring):
+        self._shard_schema(conn)
+        pending = []
+        for change in changes:
+            stored = conn.execute("SELECT content FROM lyric_content WHERE guid=?",
+                                  (change["stored_guid"],)).fetchone()
+            if stored is None:
+                raise LyricsRefreshError("歌词内容记录缺失，未覆盖")
+            current = _value(stored["content"])
+            if restoring and current == change["old"]:
+                continue  # Journal can include uncommitted/already restored rows.
+            if current != change[before]:
+                raise LyricsRefreshError("歌词内容已变化，请重新检测；未覆盖")
+            pending.append(change)
+        return pending
+
+    @staticmethod
+    def _rollback(conn, label, issues):
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error as exc:
+                issues.append(f"{label}事务回滚失败：{exc}")
+
     def _run(self, plan, restoring=False):
         result = {"updated": 0, "issues": list(plan.get("issues", [])), "backup": None}
         main = None
         shards = {}
         committed = []
-        pending = []
+        issues = result["issues"]
         before, after = ("new", "old") if restoring else ("old", "new")
         try:
             self._check_plan(plan, check_files=not restoring)
-            if not plan["changes"]:
+            changes = plan["changes"]
+            if not changes:
                 return result
-            # 1. 无写锁下先只读预检主库与各歌词分片，避免在备份 fsync 或等待分片锁期间占住 music.db 写锁
-            main = self._connect(self.db_path, readonly=True)
-            self._main_schema(main)
-            shard_paths: list[Path] = []
-            for change in plan["changes"]:
-                self._identity(main, change)
-                path = self._shard(change["stored_guid"])
-                if path not in shards:
-                    shards[path] = self._connect(path)
-                    shard_paths.append(path)
-                self._shard_schema(shards[path])
-                stored = shards[path].execute("SELECT content FROM lyric_content WHERE guid=?",
-                                              (change["stored_guid"],)).fetchone()
-                if stored is None:
-                    raise LyricsRefreshError("歌词内容记录缺失，未覆盖")
-                current = _value(stored["content"])
-                if restoring and current == change["old"]:
-                    continue
-                if current != change[before]:
-                    raise LyricsRefreshError("歌词内容已变化，请重新检测；未覆盖")
-            main.close()
-            main = None
-            # 2. 在零数据库事务锁下完成备份落盘与文件复验
+            groups = {}
+            for change in changes:
+                groups.setdefault(self._shard(change["stored_guid"]), []).append(change)
+            paths = sorted(groups)
+
+            # 只读预检和备份落盘都在申请写锁前完成。
+            with closing(self._connect(self.db_path, readonly=True)) as reader:
+                self._main_schema(reader)
+                for change in changes:
+                    self._identity(reader, change)
+            for path in paths:
+                with closing(self._connect(path, readonly=True)) as reader:
+                    self._pending_changes(reader, groups[path], before, restoring)
             if not restoring:
-                # Backup must reach durable storage before the first content write.
-                result["backup"] = self._backup(plan)
+                try:
+                    result["backup"] = self._backup(plan)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise LyricsRefreshError(f"歌词备份写入失败：{exc}") from exc
                 self._check_plan(plan, check_files=True)
-            # 3. 先按稳定顺序锁定歌词分片并复验内容；随后仅在最终「主库身份复验 + 分片提交」
-            #    这一极短窗口内对 music.db 持 BEGIN IMMEDIATE，彻底消除备份 fsync 阻塞与提交窗口竞态。
-            for path in sorted(shard_paths):
-                conn = shards[path]
+
+            # 统一先锁 music.db，再按路径顺序锁分片。主库写锁覆盖身份复验、提交和失败补偿。
+            main = self._connect(self.db_path)
+            main.execute("BEGIN IMMEDIATE")
+            self._main_schema(main)
+            for change in changes:
+                self._identity(main, change)
+            pending = {}
+            for path in paths:
+                conn = shards[path] = self._connect(path)
                 conn.execute("BEGIN IMMEDIATE")
-                self._shard_schema(conn)
-            for change in plan["changes"]:
-                path = self._shard(change["stored_guid"])
-                stored = shards[path].execute("SELECT content FROM lyric_content WHERE guid=?",
-                                              (change["stored_guid"],)).fetchone()
-                if stored is None:
-                    raise LyricsRefreshError("歌词内容记录缺失，未覆盖")
-                current = _value(stored["content"])
-                if restoring and current == change["old"]:
-                    continue  # Journal can include uncommitted/already restored rows.
-                if current != change[before]:
-                    raise LyricsRefreshError("歌词内容已变化，请重新检测；未覆盖")
-                pending.append(change)
-            if pending:
-                main = self._connect(self.db_path)
-                main.execute("BEGIN IMMEDIATE")
-                self._main_schema(main)
-                for change in pending:
-                    self._identity(main, change)
-            for path in sorted(shard_paths):
+                pending[path] = self._pending_changes(conn, groups[path], before, restoring)
+            for path, group in pending.items():
                 conn = shards[path]
-                group = [c for c in pending if self._shard(c["stored_guid"]) == path]
                 for change in group:
                     self._write_content(conn, change, before, after)
-                conn.commit()
+                conn.execute("COMMIT")
                 committed.extend(group)
-            if main is not None:
-                if main.in_transaction:
-                    main.execute("ROLLBACK")
-                main.close()
-                main = None
             result["updated"] = len(committed)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
-            result["issues"].append(f"歌词{'回滚' if restoring else '刷新'}失败：{exc}")
-            for conn in shards.values():
-                if conn.in_transaction:
-                    conn.rollback()
-            if main is not None and main.in_transaction:
-                try:
-                    main.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-            recovered = True
+            issues.append(f"歌词{'回滚' if restoring else '刷新'}失败：{exc}")
+            for path, conn in shards.items():
+                self._rollback(conn, path.name, issues)
             for change in reversed(committed):
-                conn = shards[self._shard(change["stored_guid"])]
+                path = self._shard(change["stored_guid"])
+                conn = shards[path]
                 try:
+                    if not main.in_transaction:
+                        raise LyricsRefreshError("music.db 写锁已释放")
                     conn.execute("BEGIN IMMEDIATE")
                     self._write_content(conn, change, after, before)
-                    conn.commit()
+                    conn.execute("COMMIT")
                 except (ValueError, sqlite3.Error) as rollback_exc:
-                    conn.rollback()
-                    recovered = False
+                    self._rollback(conn, path.name, issues)
                     result["updated"] += 1
-                    result["issues"].append(f"歌词 {change['id']} 补偿失败：{rollback_exc}")
+                    issues.append(f"歌词 {change['id']} 补偿失败：{rollback_exc}")
             if committed:
-                result["recovered"] = recovered
-                result["issues"].append("已恢复本次已写入的歌词" if recovered else "部分歌词未能恢复，请查看逐行备份")
+                result["recovered"] = result["updated"] == 0
+                issues.append("部分歌词未能恢复，请查看逐行备份" if result["updated"] else "已恢复本次已写入的歌词")
         finally:
             for conn in shards.values():
                 conn.close()
             if main is not None:
-                if main.in_transaction:
-                    try:
-                        main.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                self._rollback(main, self.db_path.name, issues)
                 main.close()
         return result
 
@@ -507,6 +501,8 @@ class LocalLyricsStore:
         try:
             with open(backup, "r", encoding="utf-8") as stream:
                 plan = json.load(stream)
+            if not isinstance(plan, dict):
+                raise LyricsRefreshError("歌词备份格式无效")
             result = self._run(plan, restoring=True)
             result["backup"] = str(backup)
             return result

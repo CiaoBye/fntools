@@ -15,9 +15,11 @@ import http.client
 import ipaddress
 import logging
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from typing import Callable
 from urllib.parse import urlparse, urljoin
 
@@ -30,6 +32,7 @@ MAX_REDIRECTS = 3
 DOWNLOAD_TIMEOUT = 15.0
 _PNG_MAGIC = image_format.PNG_MAGIC
 _USER_AGENT = "FnTools/1.0 (icon fetcher)"
+_DNS_SLOTS = threading.BoundedSemaphore(4)
 _NAT64_NETS = (
     ipaddress.IPv6Network("64:ff9b::/96"),
     ipaddress.IPv6Network("64:ff9b:1::/48"),
@@ -55,11 +58,44 @@ def _check_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
         raise DownloadError(f"目标地址不是公网地址，已拒绝：{host} -> {raw}")
 
 
-def _public_addresses(host: str, port: int) -> list:
+def _seconds_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DownloadError("下载超时")
+    return remaining
+
+
+def _public_addresses(host: str, port: int, *, deadline: float) -> list:
     """只解析一次：所有结果必须是公网地址，返回后用于实际连接。"""
+    # 系统 getaddrinfo 无法从调用方取消。限制仍在解析的线程数量，超时后不排队。
+    result: Future[list] = Future()
+    resolve = socket.getaddrinfo
+    slots = _DNS_SLOTS
+
+    def lookup() -> None:
+        try:
+            result.set_result(resolve(host, port, type=socket.SOCK_STREAM,
+                                      proto=socket.IPPROTO_TCP))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            slots.release()
+
+    if not slots.acquire(timeout=_seconds_left(deadline)):
+        raise DownloadError("下载超时：等待域名解析")
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM,
-                                   proto=socket.IPPROTO_TCP)
+        _seconds_left(deadline)
+        threading.Thread(target=lookup, name="icon-download-dns", daemon=True).start()
+    except DownloadError:
+        slots.release()
+        raise
+    except (OSError, RuntimeError) as exc:
+        slots.release()
+        raise DownloadError(f"无法启动域名解析：{host}") from exc
+    try:
+        infos = result.result(timeout=_seconds_left(deadline))
+    except FutureTimeout as exc:
+        raise DownloadError(f"下载超时：解析域名 {host}") from exc
     except OSError as exc:
         raise DownloadError(f"域名解析失败：{host}") from exc
     if not infos:
@@ -75,7 +111,7 @@ def _public_addresses(host: str, port: int) -> list:
     return sorted(infos, key=lambda info: info[0] != socket.AF_INET)
 
 
-def _validate(url: str, *, allow_http: bool,
+def _validate(url: str, *, allow_http: bool, deadline: float,
               allowed_hosts: set[str] | frozenset[str] | None = None) -> tuple[str, str, list]:
     try:
         parsed = urlparse(url)
@@ -97,7 +133,8 @@ def _validate(url: str, *, allow_http: bool,
         raise DownloadError("只允许 80 / 443 端口")
     if (parsed.scheme == "http" and port == 443) or (parsed.scheme == "https" and port == 80):
         raise DownloadError("协议与端口不匹配")
-    addresses = _public_addresses(host, port or (443 if parsed.scheme == "https" else 80))
+    addresses = _public_addresses(host, port or (443 if parsed.scheme == "https" else 80),
+                                  deadline=deadline)
     return url, host, addresses
 
 
@@ -119,11 +156,9 @@ def download_image(url: str, *, allow_http: bool = False,
     eff_deadline = deadline if deadline is not None else (time.monotonic() + base_timeout * (MAX_REDIRECTS + 1))
 
     for _hop in range(MAX_REDIRECTS + 1):
-        remaining = eff_deadline - time.monotonic()
-        if remaining <= 0:
-            raise DownloadError("下载超时")
+        _seconds_left(eff_deadline)
         current, host, addresses = _validate(current, allow_http=allow_http,
-                                             allowed_hosts=allowed_hosts)
+                                             allowed_hosts=allowed_hosts, deadline=eff_deadline)
         headers = {"User-Agent": user_agent, "Accept": accept}
         if headers_for_host is not None:
             headers.update(headers_for_host(host))
@@ -131,7 +166,7 @@ def download_image(url: str, *, allow_http: bool = False,
         try:
             opener = http_ipv4.build_pinned_opener(
                 host, addresses, proxy_url, extra_handlers=[http_ipv4.NoRedirectHandler()])
-            hop_timeout = max(0.2, min(base_timeout, remaining))
+            hop_timeout = min(base_timeout, _seconds_left(eff_deadline))
             with opener.open(req, timeout=hop_timeout) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 declared = resp.headers.get("Content-Length")
@@ -142,12 +177,10 @@ def download_image(url: str, *, allow_http: bool = False,
                 chunks: list[bytes] = []
                 total = 0
                 while True:
-                    rem_read = eff_deadline - time.monotonic()
-                    if rem_read <= 0:
-                        raise DownloadError("下载超时")
+                    rem_read = _seconds_left(eff_deadline)
                     if sock_obj is not None and hasattr(sock_obj, "settimeout"):
                         try:
-                            sock_obj.settimeout(max(0.1, min(base_timeout, rem_read)))
+                            sock_obj.settimeout(min(base_timeout, rem_read))
                         except OSError:
                             pass
                     chunk = resp.read(64 * 1024)
@@ -157,6 +190,7 @@ def download_image(url: str, *, allow_http: bool = False,
                     if total > limit:
                         raise DownloadError("图片体积超过上限")
                     chunks.append(chunk)
+                _seconds_left(eff_deadline)
                 data = b"".join(chunks)
                 if require_png and ctype and "image" not in ctype:
                     raise DownloadError(f"返回内容不是图片（Content-Type: {ctype}）")

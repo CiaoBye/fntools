@@ -81,6 +81,11 @@ run_main() {
     bash "${ROOT}/cmd/main" "$1" >/dev/null 2>&1
 }
 
+set_auth_required() {
+    TRIM_PKGVAR="${WORK}/var" python3 "${WORK}/target/server/bin/fntools" \
+        config --set "require_admin_token=$1" >/dev/null
+}
+
 cleanup() {
     run_main stop >/dev/null 2>&1 || true
     if [ -n "${BLOCKER:-}" ]; then kill "${BLOCKER}" 2>/dev/null || true; fi
@@ -126,10 +131,10 @@ ck "默认模式拒绝匿名读取补丁清单(401)" bash -c "test \"$(curl -s -
 ck "默认模式自动生成 0600 权限 admin_token" python3 -c "import os, stat; st = os.lstat('${WORK}/var/admin_token'); assert stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0o600"
 TOKEN="$(cat "${WORK}/var/admin_token")"
 ck "持令牌可读取补丁清单" bash -c "curl -sf -m 10 -H 'Authorization: Bearer ${TOKEN}' http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
-printf '%s\n' '{"require_admin_token": false}' > "${WORK}/var/config.json"
+set_auth_required false
 ck "显式关闭令牌后恢复直接访问" bash -c "curl -sf -m 10 http://127.0.0.1:${PORT}/api/patches | grep -q 'emby-poster-sync'"
 ck "显式关闭令牌后移除 .auth_required" test ! -e "${WORK}/var/.auth_required"
-printf '%s\n' '{"require_admin_token": true}' > "${WORK}/var/config.json"
+set_auth_required true
 ck "重新开启令牌后再次拒绝匿名请求(401)" bash -c "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/patches)\" = 401"
 ck "重新开启令牌后同步 0600 权限 .auth_required" python3 -c "import os, stat; st = os.lstat('${WORK}/var/.auth_required'); assert stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0o600"
 
@@ -186,8 +191,14 @@ section "重启服务"
 run_main start >/dev/null 2>&1
 ck "重启前服务就绪" wait_ready 60
 OLD_PID="$(cat "${WORK}/var/app.pid" 2>/dev/null)"
-run_main restart
-ck "restart 返回 0" test $? -eq 0
+run_main restart &
+FIRST_RESTART=$!
+run_main restart &
+SECOND_RESTART=$!
+wait "$FIRST_RESTART"
+ck "第一个并发 restart 返回 0" test $? -eq 0
+wait "$SECOND_RESTART"
+ck "第二个并发 restart 返回 0" test $? -eq 0
 ck "重启后服务就绪" wait_ready 60
 NEW_PID="$(cat "${WORK}/var/app.pid" 2>/dev/null)"
 ck "进程已更换（不是复用旧进程）" test -n "${NEW_PID}" -a "${NEW_PID}" != "${OLD_PID}"

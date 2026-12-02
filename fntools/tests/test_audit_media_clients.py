@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -271,6 +272,17 @@ class DiscoverTokenTests(unittest.TestCase):
             for base in ("http://192.168.1.10:5666", "http://evil.example:5666", "http://0.0.0.0:5666"):
                 self.assertIsNone(discover_local_token(base, patterns=self.patterns))
 
+    def test_discovery_does_not_cache_candidates_from_non_api_responses(self):
+        base = "http://127.0.0.1:5666"
+        responses = [_response(base, body, "text/html") for body in (
+            b"<html>Login</html>", b"", b'{"code":0}', b"<html>Maintenance</html>", b"\xff")]
+        for response in responses:
+            response.status = 200
+        with patch.object(MediaClient, "_open_request", side_effect=responses) as send:
+            self.assertIsNone(discover_local_token(base, patterns=self.patterns))
+            self.assertEqual(send.call_count, media_mod.DISCOVERY_MAX_CANDIDATES)
+            self.assertNotIn(base, media_mod._discovery_state["found"])
+
     def test_candidates_limited_short_timeout_and_cooldown(self):
         timeouts = []
 
@@ -310,6 +322,44 @@ class DiscoverTokenTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(discover_local_token("http://127.0.0.1:5666", patterns=self.patterns,
                                                   wait=False), "candidate-token-0019-abcdef")
+
+
+class EmbyPathTests(unittest.TestCase):
+    def test_item_rejects_invalid_identifiers_before_any_request(self):
+        for identifier in ("../Items", ".", "..", "a/b", "a\\b", "a%2fb", "a?b", "a#b", "a\nb"):
+            with self.subTest(identifier=identifier):
+                client = EmbyClient("http://emby", "t", user_id="user-id")
+                with patch.object(client, "api") as api:
+                    self.assertIsNone(client.item(identifier))
+                    client.user_id = identifier
+                    self.assertIsNone(client.item("123"))
+                api.assert_not_called()
+
+    def test_valid_item_and_user_paths_keep_existing_fallback(self):
+        client = EmbyClient("http://emby", "t", user_id="user-id")
+        with patch.object(client, "api", side_effect=[
+                (False, None, "HTTP 404"), (True, {"Id": "item-1"}, "")]) as api:
+            self.assertEqual(client.item("item-1").id, "item-1")
+        self.assertEqual([call.args[0] for call in api.call_args_list],
+                         ["/Users/user-id/Items/item-1", "/Items/item-1"])
+
+    def test_image_urls_validate_both_segments_and_keep_query_encoding(self):
+        client = EmbyClient("http://emby", "tok&x=1")
+        url = urllib.parse.urlsplit(client.image_url("item-1", "BoxRear", tag="a/b&c"))
+        self.assertEqual(url.path, "/Items/item-1/Images/BoxRear")
+        self.assertEqual(urllib.parse.parse_qs(url.query)["tag"], ["a/b&c"])
+        self.assertEqual(urllib.parse.parse_qs(url.query)["api_key"], ["tok&x=1"])
+        with patch.object(client, "_open") as send:
+            for item_id, kind in (("a/b", "Primary"), ("123", "../Primary"),
+                                  ("..", "Primary"), ("123", "Primary?x=1"),
+                                  (True, "Primary"), ("123", False)):
+                with self.subTest(item_id=item_id, kind=kind):
+                    with self.assertRaises(ValueError):
+                        client.image_url(item_id, kind)
+                    data, error = client.download_image(item_id, kind)
+                    self.assertIsNone(data)
+                    self.assertIn("无效", error)
+        send.assert_not_called()
 
 
 class PosterSearchGuidTests(unittest.TestCase):

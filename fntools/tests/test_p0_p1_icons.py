@@ -8,7 +8,7 @@
 5. Compose CLIENT_SCRIPT 支持中文项目名匹配与 MutationObserver 防抖，_reinject 支持自定义端口；
 6. fnos-app-icons POST /reapply 路由与 existed_before 记录；
 7. 多 tag 镜像 slug 识别与 _api_images 优先匹配容器/已分配 slug；
-8. IconLibrary (mtime_ns, size) 校验缓存与死代码移除；
+8. IconLibrary 文件指纹校验缓存与死代码移除；
 9. check().details.support_level 声明。
 """
 
@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from contextlib import ExitStack
@@ -40,9 +41,10 @@ os.environ.setdefault("TRIM_PKGVAR", str(_IMPORT_ROOT / "var"))
 from clients import icon_library  # noqa: E402
 from clients.docker_api import ContainerInfo, DockerClient  # noqa: E402
 from clients.icon_library import IconLibrary  # noqa: E402
-from core import backup, docker_web_mount, env, store  # noqa: E402
+from core import backup, docker_web_mount, env, store, workers  # noqa: E402
 from core import patch as _patch  # noqa: E402
 from patches import compose_icons, docker_icon_manager, fnos_app_icons  # noqa: E402
+from patches._icons import common as icon_common  # noqa: E402
 
 
 class _FakeBindMount:
@@ -213,9 +215,142 @@ class DockerIconsFixTest(_Isolated):
         mgr = backup.BackupManager.__new__(backup.BackupManager)
         mgr.record = rec
         mgr.rollback(force=True)
-        self.p.on_rollback(_patch.PatchContext(backup=mgr))
+        failure = {"ok": False, "message": "foreign mount"}
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value=failure), \
+             self.assertLogs("fntools.dockericons", level="WARNING") as logged:
+            self.p.on_rollback(_patch.PatchContext(backup=mgr))
+        self.assertIn("foreign mount", logged.output[0])
         self.assertNotIn("demo", self.p._assignments())
         self.assertFalse(self.p._stored_path("demo").exists())
+
+    def test_lifecycle_surfaces_web_mount_failure_as_warning(self):
+        failure = {"ok": False, "message": "foreign mount"}
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value=failure), \
+             patch.object(docker_web_mount, "refresh_on_start", return_value=failure), \
+             patch.object(workers, "is_host", return_value=True), \
+             patch.object(self.p, "_containers", return_value=[]), \
+             patch.object(self.p, "_auto_detect_enabled", return_value=False):
+            with self.assertLogs("fntools.dockericons", level="WARNING") as logged:
+                enabled = self.p.apply(_patch.PatchContext())
+                self.p.on_start(_patch.PatchContext())
+                disabled = self.p.revert(_patch.PatchContext())
+        expected = "同步 Docker 页面挂载失败：foreign mount"
+        self.assertTrue(enabled.ok)
+        self.assertEqual(enabled.warnings, [expected])
+        self.assertTrue(disabled.ok)
+        self.assertEqual(disabled.warnings, [expected])
+        self.assertEqual([record.getMessage() for record in logged.records], [expected] * 3)
+
+    def test_auto_commit_rechecks_persisted_stop_before_writing(self):
+        container = ContainerInfo(id="demo", name="demo", image="demo:latest", state="running")
+        pid = self.p.meta.id
+        for disabled in ("patch", "setting"):
+            with self.subTest(disabled=disabled):
+                store.set_patch_state(pid, enabled=True, worker_generation=1)
+                store.CONFIG.set("docker_auto_detect_icons", True)
+                def containers(**kwargs):
+                    if disabled == "patch":
+                        store.set_patch_state(pid, worker_generation=2)
+                    else:
+                        store.CONFIG.set("docker_auto_detect_icons", False)
+                    return [container]
+                with patch.object(workers, "is_host", return_value=True), \
+                        patch.object(self.p, "_containers", side_effect=containers), \
+                        patch.object(self.p, "_write_container_icon") as write, \
+                        patch.object(self.p, "_write_icon") as write_image:
+                    run = workers.Run(pid)
+                    ok, _ = self.p._commit_auto_icon(
+                        container_name="demo", slug="demo", native_slug="demo", exclusive_image=False,
+                        container_id="demo", data=ICON_A, source="auto", stop=run,
+                    )
+                self.assertFalse(ok)
+                write.assert_not_called()
+                write_image.assert_not_called()
+
+    def test_apply_never_starts_cli_watcher_and_reconcile_signals_external_disable(self):
+        pid = self.p.meta.id
+        store.set_patch_state(pid, enabled=False)
+        with patch.object(self.p, "_start_auto_watcher") as start, \
+             patch.object(self.p, "_containers", return_value=[]), \
+             patch.object(docker_web_mount, "sync_docker_web_mount", return_value={"ok": True}):
+            self.assertTrue(self.p.apply(_patch.PatchContext()).ok)
+            start.assert_not_called()
+            self.assertFalse(store.patch_state(pid)["enabled"])
+        for disabled in ("patch", "setting"):
+            stop = threading.Event()
+            store.set_patch_state(pid, enabled=disabled != "patch")
+            store.CONFIG.set("docker_auto_detect_icons", disabled != "setting")
+            with patch.object(workers, "is_host", return_value=True), \
+                    patch.object(docker_icon_manager.DockerIconManager, "_auto_stop", stop):
+                self.p.reconcile_worker(_patch.PatchContext())
+            self.assertTrue(stop.is_set())
+
+    def test_icon_mutations_log_web_mount_failure_after_writes(self):
+        store.set_patch_state("compose-icons", enabled=True)
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value={"ok": True}):
+            self.p._write_fallback_image({"stem": "fallback"}, ICON_A, source="upload", name="a.png")
+        failure = {"ok": False, "message": "foreign mount"}
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value=failure):
+            with self.assertLogs("fntools.dockericons", level="WARNING") as logged:
+                self.p._write_icon("demo", ICON_A, container="demo", source="upload", name="a.png")
+                self.assertEqual((self.icons / "demo.png").read_bytes(), ICON_A)
+                status, restored = self.p.handle_request("POST", "/restore", {"slug": "demo"})
+                self.assertEqual((status, restored["restored"]), (200, 1))
+                self.p._write_icon("demo", ICON_A, container="demo", source="upload", name="a.png")
+                status, forgotten = self.p.handle_request("POST", "/forget", {"slug": "demo"})
+                self.assertEqual((status, forgotten["status"]), (200, "forgotten"))
+                status, restored = self.p.handle_request("POST", "/restore", {"slug": "fallback"})
+                self.assertEqual((status, restored["restored"]), (200, 1))
+        self.assertEqual([record.getMessage() for record in logged.records],
+                         ["同步 Docker 页面挂载失败：foreign mount"] * 5)
+
+    def test_fallback_icon_rolls_back_new_and_replaced_files_on_mount_failure(self):
+        meta = {"stem": "fallback"}
+        stored = self.p._fallback_stored_path("fallback")
+        static = self.p._fallback_static_path("fallback")
+        failure = {"ok": False, "message": "foreign mount"}
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value=failure):
+            with self.assertRaisesRegex(OSError, "foreign mount"):
+                self.p._write_fallback_image(meta, ICON_A, source="upload", name="a.png")
+        self.assertFalse(stored.exists())
+        self.assertFalse(static.exists())
+        self.assertNotIn("fallback", self.p._fallback_assignments())
+
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value={"ok": True}):
+            previous = self.p._write_fallback_image(meta, ICON_A, source="upload", name="a.png")
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value=failure):
+            with self.assertRaisesRegex(OSError, "foreign mount"):
+                self.p._write_fallback_image(meta, ICON_B, source="upload", name="b.png")
+        self.assertEqual(stored.read_bytes(), ICON_A)
+        self.assertEqual(static.read_bytes(), ICON_A)
+        self.assertEqual(self.p._fallback_assignments()["fallback"], previous)
+
+    def test_reapply_stored_data_rejects_symlink_and_oversize(self):
+        entry = self.p._write_icon("demo", ICON_A, container="demo", source="upload", name="demo")
+        self.assertEqual(self.p._stored_data("demo", entry), ICON_A)
+        stored = self.p._stored_path("demo")
+        stored.unlink()
+        stored.symlink_to(self.icons / "demo.png")
+        self.assertIsNone(self.p._stored_data("demo", entry))
+        stored.unlink()
+        with stored.open("wb") as stream:
+            stream.truncate(docker_icon_manager.MAX_ICON_BYTES + 1)
+        self.assertIsNone(self.p._stored_data("demo", entry))
+
+    def test_container_icon_preserves_previous_state_on_web_mount_failure(self):
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value={"ok": True}):
+            previous = self.p._write_container_icon("demo", ICON_A, source="upload", name="a.png")
+        failure = {"ok": False, "message": "foreign mount"}
+        with patch.object(docker_web_mount, "sync_docker_web_mount", return_value=failure):
+            with self.assertRaisesRegex(OSError, "foreign mount"):
+                self.p._write_container_icon("demo", ICON_B, source="upload", name="b.png")
+            self.assertEqual(self.p._container_assignments()["demo"], previous)
+            self.assertEqual(self.p._container_stored_path("demo").read_bytes(), ICON_A)
+            self.assertEqual(self.p._container_static_path("demo").read_bytes(), ICON_A)
+            with self.assertLogs("fntools.dockericons", level="WARNING") as logged:
+                status, restored = self.p.handle_request("POST", "/container-restore", {"container": "demo"})
+        self.assertEqual((status, restored["restored"]), (200, 1))
+        self.assertIn("foreign mount", logged.output[0])
 
     def test_multitag_image_slugs_and_preferred_slug(self):
         client = DockerClient("/nonexistent")
@@ -447,6 +582,41 @@ class IconLibraryCacheTest(_Isolated):
             self.assertEqual(lib.ensure_cached("hd", name), target)
             self.assertEqual(lib.ensure_cached("hd", name), target)
             self.assertEqual(spy.call_count, 1)
+
+    def test_local_payload_uses_one_nofollow_open(self):
+        directory = self.root / "local"
+        directory.mkdir()
+        lib = IconLibrary(self.root / "cache", docker_icon_manager.LIBRARY_INDEX, local_dir=directory)
+        name = lib.names("hd")[0]
+        target = directory / f"{name}.png"
+        target.write_bytes(ICON_A)
+        for source in ("local", "hd"):
+            with self.subTest(source=source), patch.object(os, "open", wraps=os.open) as opened:
+                self.assertEqual(
+                    icon_common.resolve_icon_payload({"source": source, "name": name}, library_fn=lambda: lib),
+                    (ICON_A, source, name),
+                )
+                opened.assert_called_once()
+                self.assertEqual(opened.call_args.args[0], target)
+                self.assertTrue(opened.call_args.args[1] & os.O_NOFOLLOW)
+
+    def test_local_fallback_rejects_symlinks_and_oversized_files(self):
+        directory = self.root / "local"
+        directory.mkdir()
+        lib = IconLibrary(self.root / "cache", docker_icon_manager.LIBRARY_INDEX, local_dir=directory)
+        fallback = directory / "selfhst__test-icon.png"
+        fallback.write_bytes(ICON_B)
+        (directory / "test-icon.png").symlink_to(fallback)
+        oversized = directory / "hd__test-icon.png"
+        with oversized.open("wb") as fh:
+            fh.write(ICON_A)
+            fh.truncate(icon_library.MAX_ICON_BYTES + 1)
+        with patch.object(lib, "download") as download:
+            self.assertEqual(lib.ensure_cached("local", "test-icon"), fallback)
+            self.assertEqual(lib.read_cached_bytes("local", "test-icon", allow_download=False), ICON_B)
+            fallback.unlink()
+            self.assertIsNone(lib.read_cached_bytes("local", "test-icon", allow_download=False))
+            download.assert_not_called()
 
 
 class StaleLegacyBackupCompatTest(_Isolated):

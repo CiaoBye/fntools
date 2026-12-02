@@ -23,8 +23,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from clients.http_ipv4 import NoRedirectHandler
 from core import backup as _backup
 from core import store as _store
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
@@ -40,6 +41,7 @@ CONFIG_NAME = "fntools-danmaku.json"
 SCRIPT_WEB_PATH = f"/v/static/{SCRIPT_NAME}"
 
 HTTP_TIMEOUT = 15
+MAX_STATUS_BYTES = 1024 * 1024
 WEB_HTML_CANDIDATES = (
     "/usr/local/apps/@appcenter/trim.media/static/index.html",
     "/var/apps/trim.media/target/static/index.html",
@@ -75,9 +77,14 @@ def misaka_status(cfg: dict | None = None) -> dict:
     req = urllib.request.Request(f"{base}/api/v2/version", headers={
         "Accept": "application/json", "User-Agent": "FnTools-Danmaku"})
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            res = json.loads(resp.read(1024 * 1024).decode("utf-8"))
+        opener = urllib.request.build_opener(NoRedirectHandler())
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            payload = resp.read(MAX_STATUS_BYTES + 1)
+        if len(payload) > MAX_STATUS_BYTES:
+            return {"configured": True, "reachable": False, "message": "御坂响应超过大小限制"}
+        res = json.loads(payload.decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        exc.close()
         return {"configured": True, "reachable": False, "message": f"御坂返回 HTTP {exc.code}"}
     except (ValueError, UnicodeDecodeError):
         return {"configured": True, "reachable": False,
@@ -114,6 +121,10 @@ def make_inject_tag(script_text: str) -> str:
 
 def config_json(cfg: dict) -> str:
     return json.dumps({"base": misaka_base(cfg)}, ensure_ascii=False) + "\n"
+
+
+def _file_location(path: Path) -> Path:
+    return path.parent.resolve() / path.name
 
 
 # ---- 补丁 -------------------------------------------------------------------
@@ -289,12 +300,41 @@ class DanmakuPatch(Patch):
                         actions.append("已移除影视入口标签")
                 except (OSError, UnicodeDecodeError) as exc:
                     return ApplyResult(ok=False, message=f"无法还原影视入口文件：{exc}")
-            for path in (js, cfg_file):
-                if path.is_file():
-                    if not ctx.dry_run:
-                        path.unlink()
-                    actions.append(f"已删除 {path.name}")
+            actions.extend(self._remove_untracked_static(ctx, js, cfg_file))
         return ApplyResult(ok=True, message="影视弹幕已移除", actions=actions)
+
+    def _remove_untracked_static(self, ctx: PatchContext, js: Path, cfg_file: Path) -> list[str]:
+        source_id = ctx.backup.record.meta.get("source_backup_id") if ctx.backup else None
+        source = _backup.find_record(source_id) if source_id else None
+        if source_id and (source is None or source.patch_id != self.meta.id
+                          or source.meta.get("recovery_role") == "revert"):
+            return []
+        # 已还原的记录仍能证明文件有原始基线；重试停用时也应保留该路径。
+        covered = {_file_location(Path(item.path)) for item in source.items} if source else set()
+        actions: list[str] = []
+        for path, expected in ((js, script_source), (cfg_file, lambda: config_json(ctx.settings))):
+            if path.is_symlink() or not path.is_file() or _file_location(path) in covered:
+                continue
+            try:
+                digest = hashlib.sha256(expected().encode("utf-8")).hexdigest()
+            except DanmakuError:
+                continue
+            if _backup.sha256_file(path) == digest:
+                if not ctx.dry_run:
+                    path.unlink()
+                actions.append(f"已删除 {path.name}")
+        return actions
+
+    def rollback_drift_filter(self, ctx: PatchContext) -> Callable[[_backup.BackupItem, Path], bool] | None:
+        files = self._files(ctx)
+        if not files:
+            return None
+        html = files[0]
+        text = self._read(html)
+        if HTML_MARKER_START in text or HTML_MARKER_END in text:
+            return None
+        location = _file_location(html)
+        return lambda item, path: _file_location(path) == location
 
     def residue_free(self, ctx: PatchContext) -> bool | None:
         files = self._files(ctx)

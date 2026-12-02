@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from clients.emby import EmbyItem
 from clients.media import MediaClient
@@ -231,3 +231,29 @@ def matching_candidates(item: EmbyItem, entries: list[dict], index: dict) -> lis
     )
     positions = {pos for key in keys for pos in index.get(key, ())}
     return [entries[pos] for pos in sorted(positions)]
+
+
+def target_conflicts(mappings: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """按飞牛 GUID 找出映射到同一目标的不同 Emby ID。"""
+    sources: dict[str, set[str]] = defaultdict(set)
+    for guid, source_id in mappings:
+        if guid and source_id:
+            sources[guid].add(source_id)
+    return {guid: f"映射冲突：多个 Emby 来源（{'、'.join(sorted(ids))}）对应同一飞牛目标 {guid}，已跳过"
+            for guid, ids in sources.items() if len(ids) > 1}
+
+
+def item_target_conflicts(
+    items: list[EmbyItem], entries: list[dict],
+    match: Callable[[EmbyItem, list[dict]], tuple[dict | None, str]],
+) -> dict[str, tuple[str, str]]:
+    if len(items) < 2:
+        return {}
+    index = build_matching_index(entries)
+    mappings = []
+    for item in items:
+        target, _ = match(item, matching_candidates(item, entries, index))
+        if target:
+            mappings.append((str(target.get("guid") or target.get("item_guid") or ""), item.id))
+    conflicts = target_conflicts(mappings)
+    return {source: (guid, conflicts[guid]) for guid, source in mappings if guid in conflicts}

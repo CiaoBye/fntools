@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from clients import http_ipv4
 from clients import image_format
@@ -78,10 +78,10 @@ def _invalidate_scan_cache() -> None:
 def _serialized_music_write(fn):
     """手动、后台刷新和补年份共用写入锁；审计不包含登录凭据或歌词正文。"""
     @wraps(fn)
-    def run(self, guids, token):
+    def run(self, guids, token, **kwargs):
         with _music_write_lock:
             try:
-                result = fn(self, guids, token)
+                result = fn(self, guids, token, **kwargs)
             except Exception as exc:
                 _log.audit("music." + fn.__name__, patch="music-metadata-sync",
                            detail=f"requested={len(guids)}, exception={type(exc).__name__}",
@@ -918,8 +918,9 @@ class MusicArtistEnhancer(Patch):
         return _metadata_sync.name_guid_map(self._find_music_db(), table)
 
     @_serialized_music_write
-    def refresh_metadata(self, guids: list[str], token: str) -> dict:
-        return _metadata_sync.refresh_metadata(self, guids, token)
+    def refresh_metadata(self, guids: list[str], token: str,
+                         *, can_write: Callable[[], bool] | None = None) -> dict:
+        return _metadata_sync.refresh_metadata(self, guids, token, can_write=can_write)
 
     @_serialized_music_write
     def refresh_missing_years(self, guids: list[str], token: str) -> dict:
@@ -1003,8 +1004,11 @@ class MusicArtistEnhancer(Patch):
 
     def _api_metadata_drift(self, body: dict) -> tuple[int, Any]:
         full = str((body or {}).get("full", "0")).lower() not in ("0", "", "false", "none")
+        raw_limit = (body or {}).get("limit")
+        if isinstance(raw_limit, bool):
+            return 400, {"error": "limit 必须是整数"}
         try:
-            limit = int((body or {}).get("limit") or 0)
+            limit = int(raw_limit or 0)
         except (TypeError, ValueError):
             limit = 0
         try:
@@ -1020,6 +1024,8 @@ class MusicArtistEnhancer(Patch):
 
     def _api_missing_years(self, body: dict) -> tuple[int, Any]:
         after_id = (body or {}).get("after_id")
+        if isinstance(after_id, bool):
+            return 400, {"error": "after_id 必须是整数"}
         try:
             after_id = int(after_id) if after_id not in (None, "") else None
         except (TypeError, ValueError):
@@ -1132,6 +1138,8 @@ class MusicArtistEnhancer(Patch):
         try:
             force = bool((body or {}).get("force"))
             raw_artist_id = (body or {}).get("artist_id")
+            if isinstance(raw_artist_id, bool):
+                raise ValueError("歌手 ID 必须为正整数")
             artist_id = int(raw_artist_id) if raw_artist_id is not None else None
             if artist_id is not None and artist_id <= 0:
                 raise ValueError("歌手 ID 必须为正整数")
@@ -1146,6 +1154,8 @@ class MusicArtistEnhancer(Patch):
 
     def _api_save_cover(self, body: dict) -> tuple[int, Any]:
         aid = body.get("artist_id")
+        if isinstance(aid, bool):
+            return 400, {"error": "歌手 ID 必须为正整数"}
         aname = body.get("artist_name")
         aguid = body.get("artist_guid")
         image_url = body.get("image_url")

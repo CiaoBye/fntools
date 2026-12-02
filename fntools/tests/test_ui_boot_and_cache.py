@@ -449,8 +449,9 @@ class TestVersionDriftDetection(unittest.TestCase):
         server_src = (ROOT / "app" / "server" / "server.py").read_text(encoding="utf-8")
         self.assertIn("find_restart_script", server_src, "自愈未尝试调用 restart 脚本")
         self.assertIn("restart", server_src)
-        # 必须有降级路径：restart 不生效时退出进程让平台重拉
-        self.assertIn("os._exit(0)", server_src)
+        # 降级也要发送 SIGTERM，继续走请求排空。
+        self.assertIn("os.kill(os.getpid(), signal.SIGTERM)", server_src)
+        self.assertNotIn("os._exit(", server_src)
 
     def test_restart_script_prefers_own_install_dir(self):
         """必须优先用「与本进程代码同目录」的 cmd/main。

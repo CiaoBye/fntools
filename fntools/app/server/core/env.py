@@ -14,8 +14,10 @@ import tempfile
 from pathlib import Path
 
 APP_NAME = "fntools"
-APP_VERSION = "0.9.8"
+APP_VERSION = "0.9.9"
 SERVER_PORT_DEFAULT = 18080
+MUSIC_WEB_HTTP_PORT = 5666
+MUSIC_WEB_HTTPS_PORT = 5667
 
 
 def _env_path(name: str) -> Path | None:

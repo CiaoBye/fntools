@@ -35,13 +35,12 @@ class ApiAuthTests(unittest.TestCase):
         active = patch.object(server, "_admin_token", return_value=TOKEN)
         active.start()
         self.addCleanup(active.stop)
-        required = patch.object(server._store.CONFIG, "get",
-            side_effect=lambda key, default=None: "true" if key == "require_admin_token" else default)
+        required = patch.object(server, "_admin_auth_required", return_value=True)
         required.start()
         self.addCleanup(required.stop)
 
     def test_personal_mode_has_no_login_but_rejects_foreign_browser_writes(self):
-        with patch.object(server._store.CONFIG, "get", return_value=False), \
+        with patch.object(server, "_admin_auth_required", return_value=False), \
              patch.object(server, "_trusted_host", return_value=True), \
              patch.object(server, "_admin_token", side_effect=AssertionError("不应读取令牌")):
             self.assertTrue(handler()._authorize_api("GET", "/api/config"))
@@ -55,7 +54,8 @@ class ApiAuthTests(unittest.TestCase):
     def test_personal_mode_rejects_untrusted_host_names(self):
         """DNS 重绑定时 Origin 与 Host 同为攻击者域名，必须按主机名拒绝。"""
         config = {"require_admin_token": False, "allowed_hosts": "files.example"}
-        with patch.object(server._store.CONFIG, "get",
+        with patch.object(server, "_admin_auth_required", return_value=False), \
+             patch.object(server._store.CONFIG, "get",
                           side_effect=lambda key, default=None: config.get(key, default)), \
              patch.object(server.socket, "gethostname", return_value="AyuanFN"):
             rebound = handler(origin="http://evil.example:18080")

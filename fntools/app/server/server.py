@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ from core import log as _log
 from core import patch as _patch
 from core import store as _store
 import server_auth as _auth
+from server_lifecycle import FnToolsHTTPServer, health_loop, worker_loop
 import server_routes as _routes
 
 UI_DIR = env.UI_DIR
@@ -52,7 +53,6 @@ _SESSION_LOCK = threading.Lock()
 
 # ---- 鉴权与会话薄绑定（保持模块级属性可被测试按需打桩） --------------------
 _auth_policy_sentinel = _auth.auth_policy_sentinel
-_sync_auth_policy_sentinel = _auth.sync_auth_policy_sentinel
 _data_root_drifted = _auth.data_root_drifted
 _admin_auth_required = _auth.admin_auth_required
 _safe_equal = _auth.safe_equal
@@ -485,6 +485,10 @@ class Handler(BaseHTTPRequestHandler):
                 _DEADLINES.disarm(connection)
 
     def _route(self, method: str) -> None:
+        httpd = getattr(self, "server", None)
+        managed = isinstance(httpd, FnToolsHTTPServer)
+        if managed and httpd.stopping:
+            return self._reject_during_shutdown()
         path, query = _normalize_request_target(self.path)
         if not self._prepare_body(path):
             return
@@ -497,7 +501,20 @@ class Handler(BaseHTTPRequestHandler):
             connection = getattr(self, "connection", None)
             if connection is not None:
                 _DEADLINES.disarm(connection)
-        self._dispatch(method, path, query)
+        if not managed:
+            return self._dispatch(method, path, query)
+        if not httpd.begin_request(self.connection):
+            return self._reject_during_shutdown()
+        try:
+            self._dispatch(method, path, query)
+        finally:
+            if httpd.stopping:
+                self.close_connection = True
+            httpd.end_request(self.connection)
+
+    def _reject_during_shutdown(self) -> None:
+        self.close_connection = True
+        self._send(503, b'{"error":"Service is shutting down"}', extra={"Connection": "close"})
 
     def _dispatch(self, method: str, path: str, query: dict) -> None:
         try:
@@ -545,10 +562,6 @@ class Handler(BaseHTTPRequestHandler):
     def _api_inner(self, method: str, path: str, query: dict) -> None:
         _routes.dispatch_api(self, method, path, query, sys.modules[__name__])
 
-    @staticmethod
-    def _clear_credentials_for_new_address(updates: dict, *, current_cfg: dict | None = None) -> list[str]:
-        return _store.clear_credentials_for_new_address(updates, current_cfg=current_cfg)
-
     def _hook(self, method: str, path: str) -> None:
         _routes.handle_webhook(self, method, path, sys.modules[__name__])
 
@@ -587,41 +600,8 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
-class FnToolsHTTPServer(ThreadingHTTPServer):
-    """限制并发连接数的线程服务器：超出上限的新连接直接关闭，不再新开线程。"""
-
-    daemon_threads = True
-    max_connections = 64
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._slots = threading.BoundedSemaphore(self.max_connections)
-
-    def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
-            _log.warn(f"并发连接已达上限 {self.max_connections}，拒绝 {client_address[0]}",
-                      tag="http")
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
-
-
-def make_server(port: int | None = None, host: str = "0.0.0.0") -> ThreadingHTTPServer:
-    if port is None:
-        port = env.PORT
-    httpd = FnToolsHTTPServer((host, port), Handler)
-    httpd.daemon_threads = True
-    return httpd
+def make_server(port: int | None = None, host: str = "0.0.0.0") -> FnToolsHTTPServer:
+    return FnToolsHTTPServer((host, env.PORT if port is None else port), Handler)
 
 
 _INTERRUPTED: dict[str, Any] = {"count": 0, "ids": []}
@@ -644,33 +624,20 @@ def report_interrupted_transactions() -> list:
     return records
 
 
-class _Terminate(Exception):
-    """SIGTERM：让 serve_forever 退出，从而执行 finally 里的补丁 on_stop 与清理。"""
-
-
-def _graceful_shutdown_or_exit(fallback_timeout: float = 5.0) -> None:
-    """优先发送 SIGTERM 走优雅停机清理；若超时未退出再 os._exit(0) 兜底。"""
+def _request_shutdown() -> None:
     try:
         os.kill(os.getpid(), signal.SIGTERM)
-    except OSError:
-        os._exit(0)
-        return
-    time.sleep(fallback_timeout)
-    _log.warn("优雅停机超时，强制退出进程", tag="version")
-    os._exit(0)
+    except OSError as exc:
+        _log.error(f"请求服务停机失败：{exc}", tag="version")
 
 
-def version_watch_loop(interval: int = 10) -> None:
+def version_watch_loop(interval: int = 10, *, stop: threading.Event | None = None) -> None:
     """监视「装好了新版本、但服务还在跑旧代码」，并主动自愈。"""
     global _AUTO_RESTART_PID, _RESTART_ATTEMPT_TS
 
-    def _exit_soon() -> None:
-        time.sleep(0.5)
-        _graceful_shutdown_or_exit(fallback_timeout=5.0)
-
+    stop = stop or threading.Event()
     baseline = env.code_fingerprint()
-    while True:
-        time.sleep(interval)
+    while not stop.wait(interval):
         try:
             current = env.code_fingerprint()
             if not baseline or current == baseline:
@@ -694,8 +661,7 @@ def version_watch_loop(interval: int = 10) -> None:
                 if _RESTART_ATTEMPT_TS and time.time() - _RESTART_ATTEMPT_TS < 45:
                     continue
                 _log.warn("restart 未使服务停止，改为本进程退出以待平台重新拉起", tag="version")
-                threading.Thread(target=_exit_soon, daemon=True,
-                                 name="fntools-auto-exit").start()
+                _request_shutdown()
                 _RESTART_ATTEMPT_TS = 0.0
                 continue
 
@@ -704,7 +670,7 @@ def version_watch_loop(interval: int = 10) -> None:
             if script is not None:
                 _log.warn(f"主动重启服务以应用新代码：{script} restart", tag="version")
                 try:
-                    subprocess.Popen(
+                    restart = subprocess.Popen(
                         ["/bin/bash", str(script), "restart"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         start_new_session=True,
@@ -712,57 +678,31 @@ def version_watch_loop(interval: int = 10) -> None:
                              "TRIM_APPDEST": str(env.CODE_ROOT),
                              "TRIM_PKGVAR": str(env.PKG_VAR or env.DATA_ROOT)},
                     )
+                    threading.Thread(target=restart.wait, daemon=True, name="fntools-restart-reaper").start()
                     _RESTART_ATTEMPT_TS = time.time()
                     continue
                 except Exception as exc:
                     _log.error(f"调用 {script} 失败：{exc}", tag="version")
 
             _log.warn(f"本进程退出以应用新代码 {disk_version}（由平台重新拉起）", tag="version")
-            threading.Thread(target=_exit_soon, daemon=True,
-                             name="fntools-auto-exit").start()
+            _request_shutdown()
         except Exception as exc:
             _log.error(f"版本监视异常：{exc}")
 
 
-def health_loop(interval: int = 300) -> None:
-    """定期校验已启用补丁是否仍然生效。"""
-    while True:
-        time.sleep(interval)
-        for p in _patch.all_patches():
-            try:
-                state = _store.patch_state(p.meta.id)
-                if not state.get("enabled"):
-                    continue
-                try:
-                    st = _patch.status_of(p)
-                except Exception as exc:
-                    _log.error(f"健康检查 {p.meta.id} 异常：{exc}")
-                    continue
-                if st.enabled and st.healthy is not False:
-                    if state.get("degraded"):
-                        _store.set_patch_state(p.meta.id, degraded=False, degraded_reason="")
-                    continue
-                if not state.get("degraded"):
-                    reason = st.message or "补丁似乎已失效（可能被系统或应用升级覆盖）"
-                    _store.set_patch_state(p.meta.id, degraded=True,
-                                           degraded_reason=reason,
-                                           degraded_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-                    _log.warn(f"补丁 {p.meta.id} 已失效：{reason}", tag="health")
-                    _log.audit("patch.degraded", patch=p.meta.id, result="warn", detail=reason)
-            except Exception as exc:
-                _log.error(f"健康检查 {p.meta.id} 失败：{exc}")
-
-
-def serve(port: int | None = None) -> None:
-    env.ensure_dirs()
-    test_mode = os.environ.get("FNTOOLS_TEST_MODE") == "1"
+def _initialize(test_mode: bool) -> None:
     if not test_mode:
         _ensure_auth_artifacts()
+        try:
+            _backup.reconcile_superseded()
+        except Exception as exc:
+            _log.error(f"补完恢复点交接失败：{exc}", tag="backup")
         report_interrupted_transactions()
         try:
             from clients.media import MediaClient, discover_local_token
-            m_base = _store.CONFIG.get("media_base", "http://127.0.0.1:5666")
-            cur_tok = _store.CONFIG.get("media_token")
+            cfg = _store.CONFIG.all()
+            m_base = cfg.get("media_base", "http://127.0.0.1:5666")
+            cur_tok = cfg.get("media_token")
             client = MediaClient(m_base, cur_tok or "")
             tok_valid = client.check_token()[0] if cur_tok else False
             if not tok_valid:
@@ -777,7 +717,14 @@ def serve(port: int | None = None) -> None:
     loaded = _patch.load_patches()
     _log.info(f"已加载补丁：{', '.join(loaded) or '无'}")
     initialized = True if test_mode else _store.STATE.get("initialized")
-    if not test_mode and (_store.STATE.read_error or _store.CONFIG.read_error or _data_root_drifted()):
+    startup_safe = test_mode or not (_store.STATE.read_error or _store.CONFIG.read_error or _data_root_drifted())
+    if not test_mode and startup_safe and _patch.get("music-artist-enhancer") is not None:
+        try:
+            from patches.music_features import migrate_from_single_patch
+            migrate_from_single_patch()
+        except Exception as exc:
+            _log.warn(f"迁移飞牛音乐功能开关失败：{exc}", tag="music")
+    if not test_mode and not startup_safe:
         _log.error(
             f"状态/配置不可读或数据目录漂移，跳过首次启动默认补丁："
             f"state={_store.STATE.read_error or 'ok'} config={_store.CONFIG.read_error or 'ok'} "
@@ -799,49 +746,66 @@ def serve(port: int | None = None) -> None:
             try:
                 st = _patch.status_of(p)
                 sp = _store.patch_state(p.meta.id)
-                if st.enabled and not sp.get("enabled"):
+                desired = sp.get("enabled", st.enabled)
+                if st.enabled and "enabled" not in sp:
                     _log.info(f"补丁 {p.meta.id} 物理已生效，自动同步状态为已启用")
                     _store.set_patch_state(p.meta.id, enabled=True, message=st.message)
-                if (st.enabled or sp.get("enabled")) and st.available and getattr(st, "details", {}).get("version") == "legacy":
+                if desired and st.available and getattr(st, "details", {}).get("version") == "legacy":
                     _log.info(f"检测到补丁 {p.meta.id} 为历史版本注入，自动执行平滑升级重写...")
                     up_res = _patch.enable(p)
                     _log.info(f"补丁 {p.meta.id} 平滑升级结果：{up_res.message}")
                 p.on_start(_patch.build_ctx(p, with_backup=False))
             except Exception as exc:
                 _log.error(f"补丁 {p.meta.id} 启动同步失败：{exc}")
-        threading.Thread(target=health_loop, daemon=True, name="fntools-health").start()
-        threading.Thread(target=version_watch_loop, daemon=True, name="fntools-version").start()
+
+
+def serve(port: int | None = None) -> None:
+    from core import workers
+
+    test_mode = os.environ.get("FNTOOLS_TEST_MODE") == "1"
     host = "127.0.0.1" if test_mode else "0.0.0.0"
     httpd = make_server(port, host=host)
-    _log.info(f"FnTools 服务已启动：http://{host}:{httpd.server_address[1]}")
+    handlers = {}
+    stop_signal = None
+    configured_port = env.PORT
+    env.PORT = httpd.server_address[1]
 
-    previous_handler = None
-    if threading.current_thread() is threading.main_thread():
-        def _on_sigterm(signum, frame):  # noqa: ARG001
-            raise _Terminate()
-        try:
-            previous_handler = signal.signal(signal.SIGTERM, _on_sigterm)
-        except (ValueError, OSError):
-            previous_handler = None
+    def request_stop(signum, _frame):
+        nonlocal stop_signal
+        stop_signal = signal.Signals(signum)
+        httpd.stopping = True
+
     try:
-        httpd.serve_forever()
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                handlers[signum] = signal.signal(signum, request_stop)
+        env.ensure_dirs()
+        workers.set_host(not test_mode)
+        _initialize(test_mode)
+        if not httpd.stopping:
+            if not test_mode:
+                for name, target in (("workers", worker_loop), ("health", health_loop),
+                                     ("version", version_watch_loop)):
+                    threading.Thread(target=target, kwargs={"stop": httpd.stop_event}, daemon=True,
+                                     name=f"fntools-{name}").start()
+            _log.info(f"FnTools 服务已启动：http://{host}:{httpd.server_address[1]}")
+            httpd.serve_forever()
     except KeyboardInterrupt:
         pass
-    except _Terminate:
-        _log.info("收到 SIGTERM，正在停止服务")
     finally:
-        if previous_handler is not None:
-            try:
-                signal.signal(signal.SIGTERM, previous_handler)
-            except (ValueError, OSError):
-                pass
+        if stop_signal is not None:
+            _log.info(f"收到 {stop_signal.name}，正在停止服务")
+        httpd.server_close()
+        workers.set_host(False)
         if not test_mode:
             for p in _patch.all_patches():
                 try:
                     p.on_stop(_patch.build_ctx(p, with_backup=False))
                 except Exception:
                     pass
-        httpd.server_close()
+        env.PORT = configured_port
+        for signum, previous in handlers.items():
+            signal.signal(signum, previous)
 
 
 if __name__ == "__main__":

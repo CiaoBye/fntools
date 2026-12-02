@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from clients import secure_download
-from clients.icon_library import IconLibrary, IconLibraryError, png_problem
+from clients.icon_library import IconLibrary, IconLibraryError, png_problem, read_validated_png
 from core import backup as _backup
 from core import docker_web_mount as _docker_web
 from core import env as _env
@@ -86,7 +86,7 @@ class ComposeIcons(Patch):
     def on_start(self, ctx: PatchContext) -> None:
         if self._enabled():
             self._sync_static_copies()
-            _docker_web.refresh_on_start()
+            _docker_web.refresh_on_start(_web_map.build_map)
 
     # ---- 内部工具 -----------------------------------------------------------
     @staticmethod
@@ -113,10 +113,14 @@ class ComposeIcons(Patch):
             cache=self._cache_dir(), local=self._local_dir(), index_path=LIBRARY_INDEX
         )
 
+    @staticmethod
+    def _project_config_path() -> Path:
+        return DOCKERMGR_CONF
+
     def _projects(self) -> list[dict[str, str]]:
         """读取飞牛的 Compose 项目清单（界面显示的就是这份）。"""
         try:
-            raw = json.loads(DOCKERMGR_CONF.read_text(encoding="utf-8"))
+            raw = json.loads(self._project_config_path().read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             LOG.info("读取 dockermgr 配置失败：%s", exc)
             return []
@@ -201,7 +205,7 @@ class ComposeIcons(Patch):
                                actions=[f"将只读挂载 {_docker_web.DOCKER_HTML}"])
         self._sync_static_copies()
         _store.set_patch_state(PATCH_ID, enabled=True)
-        res = _docker_web.sync_docker_web_mount(dry_run=False)
+        res = _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
         if not res.get("ok"):
             _store.set_patch_state(PATCH_ID, enabled=False)
             return ApplyResult(ok=False, message=f"挂载失败：{res.get('message') or '未知错误'}")
@@ -216,7 +220,7 @@ class ComposeIcons(Patch):
             return ApplyResult(ok=True, message="预演：将解除 Compose 页面挂载，已设置的图标保留",
                                actions=["将解除 Docker 页面只读挂载（若镜像/容器图标也不需要）"])
         _store.set_patch_state(PATCH_ID, enabled=False)
-        sync_res = _docker_web.sync_docker_web_mount(dry_run=False)
+        sync_res = _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
         if isinstance(sync_res, dict) and sync_res.get("ok") is False:
             _store.set_patch_state(PATCH_ID, enabled=True)
             return ApplyResult(ok=False, message=f"解除 Docker 页面挂载失败：{sync_res.get('message', '未知错误')}")
@@ -244,12 +248,12 @@ class ComposeIcons(Patch):
                         self._save_assignment(project, None)
                         touched = True
                 if touched or str(_docker_web.DOCKER_HTML) in paths:
-                    _docker_web.sync_docker_web_mount(dry_run=False)
+                    _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
                 return
         for project in list(self._assignments()):
             self._static_icon_path(project).unlink(missing_ok=True)
             self._save_assignment(project, None)
-        _docker_web.sync_docker_web_mount(dry_run=False)
+        _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
 
     # ---- 图标写入 -----------------------------------------------------------
     @operation_locked
@@ -288,7 +292,7 @@ class ComposeIcons(Patch):
             _backup.atomic_write(target, data, mode=0o644)
             _backup.atomic_write(static_target, data, mode=0o644)
             self._save_assignment(safe, entry)
-            sync_res = _docker_web.sync_docker_web_mount(dry_run=False)
+            sync_res = _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
             if isinstance(sync_res, dict) and sync_res.get("ok") is False:
                 raise OSError(f"同步 Docker 页面挂载失败：{sync_res.get('message', '未知错误')}")
         except Exception:
@@ -451,7 +455,7 @@ class ComposeIcons(Patch):
             except OSError as exc:
                 results.append({"project": name, "status": "failed", "message": str(exc)})
         if rollback_snapshots:
-            sync_res = _docker_web.sync_docker_web_mount(dry_run=False)
+            sync_res = _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
             if isinstance(sync_res, dict) and sync_res.get("ok") is False:
                 for name, prev_entry, prev_t, prev_s in rollback_snapshots:
                     if prev_t is not None:
@@ -475,7 +479,7 @@ class ComposeIcons(Patch):
         prev_s = static_target.read_bytes() if static_target.is_file() else None
         static_target.unlink(missing_ok=True)
         self._save_assignment(project, None)
-        sync_res = _docker_web.sync_docker_web_mount(dry_run=False)
+        sync_res = _docker_web.sync_docker_web_mount(map_provider=_web_map.build_map)
         if isinstance(sync_res, dict) and sync_res.get("ok") is False:
             if prev_s is not None:
                 _backup.atomic_write(static_target, prev_s, mode=0o644)
@@ -490,10 +494,4 @@ class ComposeIcons(Patch):
         project = safe_project(name)
         if not project:
             return None
-        try:
-            target = self._icon_path(project)
-            if target.is_file():
-                return target.read_bytes()
-        except OSError as exc:
-            LOG.info("Compose 图标不可读 %s：%s", project, exc)
-        return None
+        return read_validated_png(self._icon_path(project), roots=[self._icons_dir()])

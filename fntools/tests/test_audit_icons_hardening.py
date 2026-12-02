@@ -12,10 +12,12 @@ import json
 import atexit
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import zlib
@@ -30,7 +32,7 @@ _IMPORT_ROOT = Path(tempfile.mkdtemp(prefix="fntools-audit-icons-import-"))
 atexit.register(shutil.rmtree, _IMPORT_ROOT, ignore_errors=True)
 os.environ.setdefault("TRIM_PKGVAR", str(_IMPORT_ROOT / "var"))
 
-from clients import icon_library  # noqa: E402
+from clients import docker_api, icon_library  # noqa: E402
 from clients.docker_api import ContainerInfo, DockerUnavailable  # noqa: E402
 from clients.icon_library import IconLibrary, IconLibraryError, png_problem  # noqa: E402
 from core import backup, docker_web_mount, env, store  # noqa: E402
@@ -83,6 +85,62 @@ def make_png(tag: bytes = b"x", width: int = 1, height: int = 1) -> bytes:
 ICON_A = make_png(b"a")
 ICON_B = make_png(b"b")
 OFFICIAL = make_png(b"official")
+
+
+class DockerEventStreamTests(unittest.TestCase):
+    def test_chunk_header_survives_idle_poll_and_stream_stops_without_eof(self):
+        stop = threading.Event()
+        idle = threading.Event()
+        delivered = threading.Event()
+        seen = []
+        errors = []
+        read_timeout = 0.03
+        poller = docker_api.select.poll()
+
+        def observe_idle(timeout):
+            ready = poller.poll(timeout)
+            if not ready:
+                idle.set()
+            return ready
+
+        def connect(conn):
+            client.settimeout(conn.timeout)
+            conn.sock = client
+
+        def consume():
+            try:
+                for event in docker_api.DockerClient().iter_container_start_events(
+                    stop, read_timeout=read_timeout,
+                ):
+                    seen.append(event)
+                    delivered.set()
+            except Exception as exc:
+                errors.append(exc)
+
+        client, daemon = socket.socketpair()
+        event = {"id": "new-container"}
+        payload = json.dumps(event).encode() + b"\n"
+        chunk = f"{len(payload):x}\r\n".encode() + payload + b"\r\n"
+        with client, daemon, \
+                patch.object(docker_api._UnixHTTPConnection, "connect", connect), \
+                patch.object(docker_api.select, "poll",
+                             return_value=MagicMock(register=poller.register,
+                                                    poll=observe_idle)):
+            daemon.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                           b"Connection: close\r\n\r\n" + chunk[:1])
+            worker = threading.Thread(target=consume, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(idle.wait(1), "事件连接应在半个 chunk 头后空闲轮询")
+                daemon.sendall(chunk[1:])
+                self.assertTrue(delivered.wait(1), "空闲后应继续收到同一连接上的事件")
+            finally:
+                stop.set()
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(seen, [event])
+            self.assertEqual(errors, [])
+            self.assertEqual(client.fileno(), -1)
 
 
 class _Isolated(unittest.TestCase):

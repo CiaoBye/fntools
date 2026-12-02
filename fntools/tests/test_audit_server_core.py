@@ -1,14 +1,19 @@
 """审计修复回归（服务端 / 核心 / 生命周期），不访问网络与真实 NAS 文件。"""
 
 import copy
+import io
 import json
 import os
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from urllib.error import HTTPError
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -17,7 +22,10 @@ SERVER = ROOT / "app" / "server"
 sys.path.insert(0, str(SERVER))
 
 import server
-from core import backup, env, store
+import server_lifecycle
+from clients import http_ipv4
+from clients.emby import EmbyClient
+from core import backup, env, fs, log, store
 from core import patch as lifecycle
 
 
@@ -30,10 +38,6 @@ def handler(*, path="/api/config", origin="", host="nas.test:18080", **headers):
     return h
 
 
-def personal(key, default=None):
-    return False if key == "require_admin_token" else default
-
-
 class TempDataMixin:
     def make_tmp(self) -> Path:
         tmp = tempfile.TemporaryDirectory(prefix="fntools-audit-core-")
@@ -42,16 +46,17 @@ class TempDataMixin:
 
 
 # ---- P0#2 改地址清凭据 / 影视登录目标 ------------------------------------------
-class AddressCredentialTests(unittest.TestCase):
+class AddressCredentialTests(TempDataMixin, unittest.TestCase):
     def post_config(self, body, saved):
         h = handler()
         h.read_json = Mock(return_value=body)
-        written = {}
-        with patch.object(server._store.CONFIG, "all", return_value=dict(saved)), \
-             patch.object(server._store.CONFIG, "update",
-                          side_effect=lambda values: written.update(values)), \
-             patch.object(server, "public_config", return_value={}):
+        root = self.make_tmp()
+        config = store.Store(root / "config.json")
+        with patch.object(env, "DATA_ROOT", root), patch.object(store, "CONFIG", config):
+            config.update(saved)
             h._api("POST", "/api/config", {})
+            current = config.all()
+        written = {key: value for key, value in current.items() if saved.get(key) != value}
         return h.json.call_args.args, written
 
     def test_changing_emby_url_without_new_key_clears_saved_key(self):
@@ -72,10 +77,39 @@ class AddressCredentialTests(unittest.TestCase):
 
     def test_same_address_keeps_saved_key(self):
         (_, data), written = self.post_config(
-            {"emby_url": "http://emby.test:8096/", "emby_token": "abcd********wxyz"},
+            {"emby_url": "http://EMBY.test:8096/", "emby_token": "abcd********wxyz"},
             {"emby_url": "http://emby.test:8096", "emby_token": "saved-secret"})
         self.assertNotIn("emby_token", written)
         self.assertEqual(data["cleared"], [])
+
+    def test_case_sensitive_address_path_change_clears_saved_key(self):
+        (_, data), written = self.post_config(
+            {"emby_url": "http://emby.test:8096/Other"},
+            {"emby_url": "http://emby.test:8096/other", "emby_token": "saved-secret"})
+        self.assertEqual(written["emby_token"], "")
+        self.assertEqual(data["cleared"], ["emby_token"])
+
+    def test_cli_clears_old_keys_and_keeps_explicit_replacements(self):
+        root = self.make_tmp()
+        config = root / "config.json"
+        cli = [sys.executable, str(SERVER / "bin" / "fntools"), "config"]
+        run_env = {**os.environ, "TRIM_PKGVAR": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+
+        def config_set(*pairs):
+            args = [arg for pair in pairs for arg in ("--set", pair)]
+            out = subprocess.run(cli + args, env=run_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            return json.loads(config.read_text())
+
+        old = config_set("emby_url=http://old.test:8096", "media_base=http://old.test:5666",
+                         "emby_token=old-emby-token", "media_token=old-media-token")
+        new = config_set("emby_url=http://new.test:8096", "media_base=http://new.test:5666")
+        self.assertEqual(new, {**old, "emby_url": "http://new.test:8096",
+                               "media_base": "http://new.test:5666", "emby_token": "", "media_token": ""})
+        self.assertEqual(json.loads(config.with_suffix(".json.bak").read_text()), old)
+        latest = config_set("emby_url=http://next.test:8096", "media_base=http://next.test:5666",
+                            "emby_token=new-emby-token", "media_token=new-media-token")
+        self.assertEqual((latest["emby_token"], latest["media_token"]), ("new-emby-token", "new-media-token"))
 
     def test_changing_media_base_clears_media_token(self):
         (_, data), written = self.post_config(
@@ -157,7 +191,7 @@ class ConfigValidationTests(unittest.TestCase):
     def test_api_rejects_invalid_and_ignores_unknown_keys(self):
         h = handler()
         h.read_json = Mock(return_value={"poll_interval": "abc", "icon_local_dir": "x"})
-        with patch.object(server._store.CONFIG, "update") as update:
+        with patch.object(store, "update_config") as update:
             h._api("POST", "/api/config", {})
             update.assert_not_called()
         code, data = h.json.call_args.args
@@ -166,8 +200,7 @@ class ConfigValidationTests(unittest.TestCase):
 
         h = handler()
         h.read_json = Mock(return_value={"require_admin_token": False, "sync_enabled": "false"})
-        with patch.object(server._store.CONFIG, "all", return_value={}), \
-             patch.object(server._store.CONFIG, "update") as update, \
+        with patch.object(store, "update_config", return_value=[]) as update, \
              patch.object(server, "public_config", return_value={}):
             h._api("POST", "/api/config", {})
         update.assert_called_once_with({"sync_enabled": False})
@@ -314,6 +347,129 @@ class BackupIntegrityTests(TempDataMixin, unittest.TestCase):
             self.assertEqual(backup.in_use_by(mgr.record.backup_id), "p1")
             mgr.rollback()
             self.assertIsNone(backup.in_use_by(mgr.record.backup_id))
+
+    def test_copy_closes_temp_fd_when_source_open_fails(self):
+        target = self.root / "result.txt"
+        mgr = backup.BackupManager("copy")
+        mkstemp = tempfile.mkstemp
+        created = []
+
+        def capture_temp(*args, **kwargs):
+            result = mkstemp(*args, **kwargs)
+            if kwargs.get("dir") == str(target.parent):
+                created.append(result)
+            return result
+
+        with patch.object(backup.tempfile, "mkstemp", side_effect=capture_temp):
+            with self.assertRaises(FileNotFoundError):
+                backup.copy_file_tracked(mgr, self.root / "missing.txt", target)
+        (fd, temp_path), = created
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertFalse(Path(temp_path).exists())
+
+    def test_rollback_all_and_reverted_cleanup_each_scan_once(self):
+        target = self.root / "bundle.js"
+        target.write_text("original")
+        source = backup.BackupManager("bulk")
+        backup.write_file_tracked(source, target, "patched")
+        source.commit()
+        cleanup = backup.BackupManager("bulk", meta={
+            "recovery_role": "revert", "source_backup_id": source.record.backup_id,
+        })
+        backup.write_file_tracked(cleanup, target, "patched")
+        cleanup.commit()
+        with patch.object(store.STATE, "get", return_value={}), \
+                patch.object(backup, "_state_read_error", return_value=""), \
+                patch.object(backup, "scan_records", wraps=backup.scan_records) as scan:
+            results = backup.rollback_all()
+            scan.assert_called_once_with()
+            self.assertEqual([row["backup_id"] for row in results], [cleanup.record.backup_id])
+            self.assertEqual(results[0]["restored"], [str(target)])
+            self.assertEqual(target.read_text(), "original")
+            scan.reset_mock()
+            self.assertEqual(backup.delete_reverted_records(), 2)
+            scan.assert_called_once_with()
+
+
+class BatchFourResourceTests(TempDataMixin, unittest.TestCase):
+    def test_log_rotation_keeps_one_backup(self):
+        path = self.make_tmp() / "app.log"
+        with patch.object(log, "_MAX_LOG_BYTES", 8):
+            for line in ("first", "second", "third"):
+                log._append(path, line)
+        self.assertEqual(path.read_text(), "third\n")
+        self.assertEqual(path.with_name("app.log.1").read_text(), "second\n")
+
+    def test_log_tail_reads_from_end_in_blocks(self):
+        class Reader(io.BytesIO):
+            bytes_read = 0
+
+            def read(self, size=-1):
+                chunk = super().read(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+        path = self.make_tmp() / "app.log"
+        data = b"ignore\n" * 10000 + "多字节\r\n\r\n最后一行".encode()
+        reader = Reader(data)
+        with patch.object(log, "_TAIL_BLOCK_BYTES", 5), patch.object(Path, "open", return_value=reader):
+            self.assertEqual(log.tail(path, 3), ["多字节", "", "最后一行"])
+        self.assertLess(reader.bytes_read, 50)
+        self.assertEqual(log.tail(path, 0), [])
+
+    def test_log_write_failure_warns_once(self):
+        path = self.make_tmp() / "app.log"
+        stderr = io.StringIO()
+        with patch.object(log, "_append_warned", False), patch.object(log.sys, "stderr", stderr), \
+                patch.object(Path, "open", side_effect=PermissionError("write denied")):
+            log._append(path, "one")
+            log._append(path, "two")
+        self.assertEqual(stderr.getvalue().count("write denied"), 1)
+
+    def test_atomic_write_cleans_up_when_interrupted(self):
+        target = self.make_tmp() / "config.json"
+        target.write_bytes(b"old")
+        with patch.object(fs.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                fs.atomic_write(target, b"new")
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_file_metadata_warns_on_chown_failure_under_root(self):
+        root = self.make_tmp()
+        source, target = root / "source", root / "target"
+        source.touch(mode=0o640)
+        target.touch()
+        with patch.object(fs.os, "geteuid", return_value=0), \
+                patch.object(fs.os, "chown", side_effect=PermissionError("chown failure")), \
+                patch.object(log, "warn") as warn:
+            fs.preserve_file_meta(source, target)
+        self.assertIn("chown failure", warn.call_args.args[0])
+        self.assertEqual(target.stat().st_mode & 0o777, source.stat().st_mode & 0o777)
+
+    def test_ipv4_closes_socket_when_tls_wrap_fails(self):
+        conn = http_ipv4._IPv4HTTPSConnection("nas.test")
+        sock = Mock()
+        addr = (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.1", 443))
+        with patch.object(http_ipv4.socket, "getaddrinfo", return_value=[addr]), \
+                patch.object(http_ipv4.socket, "socket", return_value=sock), \
+                patch.object(http_ipv4, "_GOOD_ADDR", {}), patch.object(http_ipv4, "_BAD_ADDRS", {}), \
+                patch.object(conn, "_wrap", side_effect=ssl.SSLError("handshake failed")):
+            with self.assertRaises(ssl.SSLError):
+                conn.connect()
+        sock.close.assert_called_once_with()
+        self.assertIsNone(conn.sock)
+
+    def test_emby_closes_http_error_responses(self):
+        client = EmbyClient("http://nas.test:8096", "token")
+        for call in (client.api, client.api_post):
+            with self.subTest(method=call.__name__):
+                body = io.BytesIO(b"error")
+                error = HTTPError("http://nas.test:8096/System/Info", 403, "Forbidden", {}, body)
+                with patch.object(client, "_open", side_effect=error):
+                    self.assertEqual(call("/System/Info"), (False, None, "HTTP 403"))
+                self.assertTrue(body.closed)
 
 
 # ---- P1#5 dry-run 由框架强制 ------------------------------------------------------
@@ -504,7 +660,7 @@ class CrossSiteTests(unittest.TestCase):
             self.assertFalse(server.Handler._is_cors_allowed(self.MUSIC + sub), sub)
 
     def test_foreign_music_origin_cannot_call_non_whitelisted_write(self):
-        with patch.object(server._store.CONFIG, "get", side_effect=personal), \
+        with patch.object(server, "_admin_auth_required", return_value=False), \
              patch.object(server, "_trusted_host", return_value=True):
             h = handler(path=self.MUSIC + "refresh-metadata", origin="http://nas.test:5666")
             self.assertFalse(h._authorize_api("POST", self.MUSIC + "refresh-metadata"))
@@ -513,7 +669,7 @@ class CrossSiteTests(unittest.TestCase):
 
     def test_cross_site_get_is_rejected_in_personal_mode(self):
         drift = self.MUSIC + "metadata-drift"
-        with patch.object(server._store.CONFIG, "get", side_effect=personal), \
+        with patch.object(server, "_admin_auth_required", return_value=False), \
              patch.object(server, "_trusted_host", return_value=True):
             # <img> 不带 Origin，但带 Sec-Fetch-Site
             for site in ("cross-site", "same-site"):
@@ -553,8 +709,10 @@ class LogoutTests(TempDataMixin, unittest.TestCase):
     def test_logout_revokes_current_session_server_side(self):
         token = "k" * 43
         revoke_file = self.make_tmp() / "revoked_sessions.json"
-        session = server._session_value(token)
-        other = server._session_value(token, int(time.time()) - 5)
+        issued_at = int(time.time())
+        session = server._session_value(token, issued_at)
+        other = server._session_value(token, issued_at)
+        self.assertNotEqual(session, other)
         with patch.object(server, "SESSION_REVOKE_FILE", revoke_file), \
              patch.object(server, "_admin_token", return_value=token):
             self.assertTrue(server._valid_session(token, session))
@@ -568,22 +726,38 @@ class LogoutTests(TempDataMixin, unittest.TestCase):
 
 
 # ---- P2 SIGTERM 与中断事务 ---------------------------------------------------------
-class SigtermTests(unittest.TestCase):
-    def test_sigterm_runs_on_stop_and_closes_server(self):
+class SigtermTests(TempDataMixin, unittest.TestCase):
+    def test_signals_run_on_stop_and_close_server(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signum=signum):
+                self.assert_signal_shutdown(signum)
+
+    def assert_signal_shutdown(self, signum):
         fake = Mock()
         fake.meta.id = "service"
         fake.meta.default_enabled = False
-        httpd = Mock()
-        httpd.server_address = ("0.0.0.0", 1)
-        httpd.serve_forever.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM) or time.sleep(2)
-        before = signal.getsignal(signal.SIGTERM)
+        httpd = server.make_server(0, host="127.0.0.1")
+        run_listener = httpd.serve_forever
+
+        def run_and_stop():
+            os.kill(os.getpid(), signum)
+            run_listener(poll_interval=0.02)
+
+        before = signal.getsignal(signum)
         with patch.dict(os.environ, {"FNTOOLS_TEST_MODE": "0"}), \
              patch.object(server.env, "ensure_dirs"), \
-             patch.object(server, "_ensure_auth_artifacts"), \
-             patch.object(server, "report_interrupted_transactions"), \
-             patch("clients.media.MediaClient"), \
+             patch.multiple(server, _ensure_auth_artifacts=Mock(), report_interrupted_transactions=Mock(),
+                            health_loop=Mock(), worker_loop=Mock(), version_watch_loop=Mock(),
+                            make_server=Mock(return_value=httpd)), \
+             patch.object(backup, "reconcile_superseded"), \
+             patch("clients.media.MediaClient") as client, \
              patch("clients.media.discover_local_token", return_value=None), \
-             patch.object(server._store.CONFIG, "get", return_value=""), \
+             patch.object(store.CONFIG, "all", return_value={
+                 "media_base": "http://old.test:5666", "media_token": "old-token",
+             }) as read_config, \
+             patch.object(store.CONFIG, "get", side_effect={
+                 "media_base": "http://old.test:5666", "media_token": "new-token",
+             }.get), \
              patch.object(server._store.STATE, "get", return_value=True), \
              patch.object(server._store.STATE, "read_error", ""), \
              patch.object(server._patch, "load_patches", return_value=[]), \
@@ -591,15 +765,47 @@ class SigtermTests(unittest.TestCase):
              patch.object(server._patch, "status_of", return_value=Mock(enabled=False, details={})), \
              patch.object(server._patch, "build_ctx"), \
              patch.object(server._store, "patch_state", return_value={}), \
-             patch.object(server, "health_loop", lambda: None), \
-             patch.object(server, "version_watch_loop", lambda: None), \
-             patch.object(server, "make_server", return_value=httpd):
+             patch.object(httpd, "serve_forever", side_effect=run_and_stop), \
+             patch.object(httpd, "server_close", wraps=httpd.server_close) as close:
+            client.return_value.check_token.return_value = (True, "ok")
             started = time.monotonic()
             server.serve(1)
+        read_config.assert_called_once_with()
+        client.assert_called_once_with("http://old.test:5666", "old-token")
         self.assertLess(time.monotonic() - started, 1.5)
         fake.on_stop.assert_called_once()
-        httpd.server_close.assert_called_once()
-        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        close.assert_called_once()
+        self.assertEqual(signal.getsignal(signum), before)
+
+    def test_failed_bind_has_no_startup_side_effects(self):
+        with socket.socket() as occupant:
+            occupant.bind(("0.0.0.0", 0))
+            occupant.listen()
+            with patch.dict(os.environ, {"FNTOOLS_TEST_MODE": "0"}), \
+                 patch.object(server.env, "ensure_dirs") as ensure_dirs, \
+                 patch.object(server, "_initialize") as initialize, \
+                 self.assertRaises(OSError):
+                server.serve(occupant.getsockname()[1])
+        initialize.assert_not_called()
+        ensure_dirs.assert_not_called()
+
+    def test_worker_tick_observes_external_state_changes(self):
+        worker = Mock()
+        worker.meta.id = "resident"
+        observed = []
+        worker.reconcile_worker.side_effect = lambda _ctx: observed.append(
+            store.patch_state("resident").get("enabled"))
+        root = self.make_tmp()
+        state_store = store.Store(root / "state.json", {"patches": {}})
+        stop = threading.Event()
+        with patch.object(env, "DATA_ROOT", root), patch.object(store, "STATE", state_store), \
+                patch.object(server._patch, "all_patches", return_value=[worker]):
+            for enabled in (True, False, True):
+                store.set_patch_state("resident", enabled=enabled)
+                server_lifecycle.reconcile_workers(stop)
+            stop.set()
+            server_lifecycle.reconcile_workers(stop)
+        self.assertEqual(observed, [True, False, True])
 
     def test_interrupted_transactions_are_reported(self):
         rec = Mock(backup_id="b1", patch_id="p1", phase="pending", items=[1, 2])
@@ -724,6 +930,56 @@ class DeployPackageCheckTests(unittest.TestCase):
         self.assertIn("TRIM_PKGVAR=", text, "远程测试必须注入隔离的 TRIM_PKGVAR，避免污染宿主数据目录")
         res = subprocess.run(["bash", "-n", str(deploy_path)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class Batch4LifecycleTests(unittest.TestCase):
+    def test_version_watcher_reaps_detached_restart_child(self):
+        stop = Mock()
+        stop.wait.side_effect = [False, True]
+        reaped = threading.Event()
+        child = Mock()
+        child.wait.side_effect = reaped.set
+        with patch.multiple(server, START_TS=0, _AUTO_RESTART_PID=0, _RESTART_ATTEMPT_TS=0.0,
+                            _RESTART_STATE={"required": False, "disk_version": ""}), \
+             patch.object(env, "code_fingerprint", side_effect=["old", "new"]), \
+             patch.object(env, "version_drift", return_value=(True, "new")), \
+             patch.object(env, "find_restart_script", return_value=Path("/mock/main")), \
+             patch.object(server._log, "warn"), patch.object(server, "_request_shutdown") as shutdown, \
+             patch.object(server.subprocess, "Popen", return_value=child) as start:
+            server.version_watch_loop(stop=stop)
+        self.assertTrue(start.call_args.kwargs["start_new_session"])
+        self.assertTrue(reaped.wait(1))
+        child.wait.assert_called_once_with()
+        shutdown.assert_not_called()
+
+    def test_startup_uses_actual_listener_port(self):
+        configured_port = env.PORT
+        observed = []
+
+        def initialize(test_mode):
+            self.assertTrue(test_mode)
+            observed.append(env.PORT)
+
+        with patch.dict(os.environ, {"FNTOOLS_TEST_MODE": "1"}), \
+             patch.object(env, "ensure_dirs"), patch.object(server, "_initialize", side_effect=initialize), \
+             patch.object(server.FnToolsHTTPServer, "serve_forever", autospec=True) as serve_forever:
+            server.serve(0)
+        httpd = serve_forever.call_args.args[0]
+        self.assertEqual(observed, [httpd.server_address[1]])
+        self.assertEqual(env.PORT, configured_port)
+
+    def test_log_endpoints_allow_zero_lines(self):
+        h = handler()
+        with patch.object(server._log, "tail", return_value=[]) as tail:
+            server._routes.handle_logs(h, {"lines": "0", "type": "audit"}, server)
+            tail.assert_called_once_with(env.AUDIT_LOG, 0)
+            h.json.assert_called_once_with(200, {"type": "audit", "lines": []})
+            h.json.reset_mock()
+            tail.reset_mock()
+            with patch.object(lifecycle, "get", return_value=Mock()):
+                server._routes.handle_patch_action(h, "GET", "/api/patches/sample/logs", {"lines": "0"}, server)
+            tail.assert_called_once_with(env.APP_LOG, 0)
+            h.json.assert_called_once_with(200, {"lines": []})
 
 
 if __name__ == "__main__":

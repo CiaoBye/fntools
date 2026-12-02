@@ -16,14 +16,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from clients.http_ipv4 import is_loopback_url, open_with_no_redirect
 from core import env as _env
 from patches._music.common import connect_ro, track_sidecar_paths
 from patches.music_lyrics_refresh import LocalLyricsStore
 
 MUSIC_API_BASE = "http://127.0.0.1:5666/music/api/v1"
 MUSIC_API_TIMEOUT = 20
-MUSIC_WEB_HTTP_PORT = 5666
-MUSIC_WEB_HTTPS_PORT = 5667
+MUSIC_API_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MUSIC_WEB_HTTP_PORT = _env.MUSIC_WEB_HTTP_PORT
+MUSIC_WEB_HTTPS_PORT = _env.MUSIC_WEB_HTTPS_PORT
 MUSIC_COVER_PATH = "/music/api/v1/static/cover"
 
 
@@ -152,16 +154,21 @@ def music_api(path: str, token: str, body: dict | None = None, *,
     if data:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore") or "{}"
+        with open_with_no_redirect(req, timeout=timeout, loopback_no_proxy=is_loopback_url(url)) as resp:
+            raw = resp.read(MUSIC_API_MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        exc.close()
         return False, f"HTTP {exc.code}"
     except Exception as exc:
         return False, f"{type(exc).__name__}"
+    if len(raw) > MUSIC_API_MAX_RESPONSE_BYTES:
+        return False, "音乐接口响应超过大小限制"
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw or b"{}")
     except ValueError:
         return False, "响应不是合法 JSON（令牌可能已失效）"
+    if not isinstance(payload, dict):
+        return False, "音乐接口响应格式异常"
     if payload.get("code") not in (0, None):
         return False, payload.get("msg") or f"code={payload.get('code')}"
     return True, payload.get("data")
@@ -358,7 +365,10 @@ def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dic
     }
 
 
-def refresh_metadata(service: Any, guids: list[str], token: str) -> dict:
+def refresh_metadata(service: Any, guids: list[str], token: str,
+                     *, can_write: Callable[[], bool] | None = None) -> dict:
+    if can_write is not None and not can_write():
+        return {"error": "自动刷新已取消"}
     if not guids:
         return {"error": "未指定要刷新的曲目"}
     if not token:
@@ -368,16 +378,20 @@ def refresh_metadata(service: Any, guids: list[str], token: str) -> dict:
     if not db_path:
         return {"error": "未找到飞牛音乐数据库"}
 
-    placeholders = ",".join("?" for _ in guids)
+    unique_guids = list(dict.fromkeys(guids))
+    rows: list[sqlite3.Row] = []
     with closing(connect_ro(db_path, timeout=10.0, row_factory=sqlite3.Row)) as conn:
-        rows = conn.execute(
-            f"""
-            SELECT t.guid, t.title, t.cover_guid, t.is_cue, af.path
-            FROM track t JOIN audio_file af ON af.id = t.audio_file_id
-            WHERE t.guid IN ({placeholders})
-            """,  # noqa: S608
-            guids,
-        ).fetchall()
+        for start in range(0, len(unique_guids), 500):
+            chunk = unique_guids[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(conn.execute(
+                f"""
+                SELECT t.guid, t.title, t.cover_guid, t.is_cue, af.path
+                FROM track t JOIN audio_file af ON af.id = t.audio_file_id
+                WHERE t.guid IN ({placeholders})
+                """,  # noqa: S608
+                chunk,
+            ).fetchall())
 
     artist_map = service._name_guid_map("artist")
     genre_map = service._name_guid_map("genre")
@@ -401,8 +415,8 @@ def refresh_metadata(service: Any, guids: list[str], token: str) -> dict:
         if not ok:
             failed.append({"guid": guid, "title": row["title"], "error": f"读取现状失败：{current}"})
             continue
-        cur_track = (current or {}).get("track") or {}
-        if cur_track.get("guid") != guid:
+        cur_track = current.get("track") if isinstance(current, dict) else None
+        if not isinstance(cur_track, dict) or cur_track.get("guid") != guid:
             failed.append({"guid": guid, "title": row["title"],
                            "error": "读取曲目现状失败（响应为空），已跳过以免覆盖字段"})
             continue
@@ -455,11 +469,15 @@ def refresh_metadata(service: Any, guids: list[str], token: str) -> dict:
                                               audio_signature=tags.get("_audio_signature"))
             if tags.get("_lyrics_issue"):
                 lyric_plan["issues"].append(tags["_lyrics_issue"])
+        if can_write is not None and not can_write():
+            return {"error": "自动刷新已取消"}
         ok, err = service._music_api("/track/metadata", token, body)
         if ok:
             metadata_refreshed += 1
             issues = []
             if lyric_plan is not None:
+                if can_write is not None and not can_write():
+                    return {"error": "自动刷新已取消", "metadata_refreshed": metadata_refreshed}
                 result = lyrics_store.apply(lyric_plan)
                 lyrics_updated += result["updated"]
                 issues.extend(result["issues"])
@@ -506,7 +524,7 @@ def refresh_missing_years(service: Any, guids: list[str], token: str) -> dict:
             placeholders = ",".join("?" for _ in chunk)
             rows.extend(conn.execute(
                 f"""
-                SELECT t.guid, t.title, t.year, t.cover_guid, af.path
+                SELECT t.guid, t.title, af.path
                 FROM track t JOIN audio_file af ON af.id = t.audio_file_id
                 WHERE t.guid IN ({placeholders})
                   AND (t.year IS NULL OR t.year = 0 OR trim(CAST(t.year AS TEXT)) = '')
@@ -530,8 +548,8 @@ def refresh_missing_years(service: Any, guids: list[str], token: str) -> dict:
         ok, current = service._music_api(f"/track/metadata?guid={urllib.parse.quote(guid)}", token)
         if not ok:
             return "failed", {"guid": guid, "title": row["title"], "error": f"读取现状失败：{current}"}
-        cur_track = (current or {}).get("track") or {}
-        if not cur_track.get("guid"):
+        cur_track = current.get("track") if isinstance(current, dict) else None
+        if not isinstance(cur_track, dict) or cur_track.get("guid") != guid:
             return "failed", {"guid": guid, "title": row["title"],
                                "error": "读取曲目现状失败，已跳过以免覆盖字段"}
         if not year_is_missing(cur_track.get("year")):
@@ -541,13 +559,21 @@ def refresh_missing_years(service: Any, guids: list[str], token: str) -> dict:
             values = cur_track.get(key) or []
             return [str(v["guid"]) for v in values if isinstance(v, dict) and v.get("guid")]
 
+        try:
+            with closing(connect_ro(db_path)) as conn:
+                current_row = conn.execute("SELECT cover_guid FROM track WHERE guid = ?", (guid,)).fetchone()
+        except sqlite3.Error as exc:
+            return "failed", {"guid": guid, "title": row["title"], "error": f"读取最新封面失败：{exc}"}
+        if current_row is None:
+            return "failed", {"guid": guid, "title": row["title"], "error": "曲目已从数据库移除"}
+
         body = {
             "guid": guid,
             "title": cur_track.get("title") or row["title"],
             "album": cur_track.get("album") or None,
             "artistGUIDs": current_guids("artists"),
             "genreGUIDs": current_guids("genres"),
-            "coverGUID": row["cover_guid"],
+            "coverGUID": current_row[0],
             "coverId": cur_track.get("coverId") or None,
             "discNo": cur_track.get("discNo"),
             "trackNo": cur_track.get("trackNo"),

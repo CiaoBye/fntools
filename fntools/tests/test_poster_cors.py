@@ -15,6 +15,25 @@ class CorsTests(unittest.TestCase):
   for origin,expected in [('http://192.168.1.100:5666',True),('http://127.0.0.1:5666',True),('http://192.168.1.100:8005',True),('http://evil.test:5666',False),('http://evil.test:8005',False),('http://192.168.1.100:9999',False),('https://192.168.1.100:5666',False),('null',False),('http://user@192.168.1.100:5666',False)]:
    handler.headers={'Host':'192.168.1.100:18080','Origin':origin}
    self.assertEqual(bool(handler._poster_origin()),expected,origin)
+ def test_music_gateway_origin_is_independent_of_film_address(self):
+  handler=Handler.__new__(Handler)
+  path='/api/patch-custom/music-artist-enhancer/save-cover'
+  cases={
+   'http://nas.test:5666':True,
+   'https://nas.test:5667':True,
+   'https://nas.test:5666':False,
+   'https://nas.test:9443':False,
+   'https://other.test:5667':False,
+   'http://user@nas.test:5666':False,
+   'http://nas.test:5666/music/':False,
+  }
+  for media in ('http://127.0.0.1:5666','https://other.test:9443','http://[broken'):
+   with patch.object(store.CONFIG,'get',return_value=media) as config_get:
+    for origin,expected in cases.items():
+     with self.subTest(media=media,origin=origin):
+      handler.headers={'Host':'nas.test:18080','Origin':origin}
+      self.assertEqual(handler._cors_origin(path),origin if expected else None)
+    config_get.assert_not_called()
  def test_tmdb_credential_is_masked(self):
   store.CONFIG.set('tmdb_token','secret-token-for-testing')
   result=public_config()

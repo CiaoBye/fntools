@@ -1,4 +1,5 @@
 import atexit
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/server"))
 os.environ["TRIM_PKGVAR"] = tempfile.mkdtemp(prefix="fntools-fanart-test-")
@@ -61,13 +63,43 @@ class FanartTests(unittest.TestCase):
             url = req.call_args.args[0].full_url
             self.assertIn("/tv/12345?api_key=fake-fanart-key", url)
 
+    def test_invalid_provider_ids_never_become_request_paths(self):
+        client = FanartClient("fake-fanart-key")
+        with patch.object(client, "_open") as send:
+            for category, item_id, kwargs in (
+                    ("movie", "../123", {}),
+                    ("movie", "123/456", {}),
+                    ("movie", "123?client_key=abc", {}),
+                    ("movie", "123", {"imdb_id": "tt123#456"}),
+                    ("tv", "123%2F456", {}),
+                    ("tv", "999", {"tvdb_id": "123\\456"}),
+                    ("tv", "999", {"imdb_id": "tt123.."})):
+                with self.subTest(category=category, item_id=item_id, kwargs=kwargs):
+                    with self.assertRaisesRegex(FanartError, "无效的 Fanart 媒体 ID"):
+                        client.images(category, item_id, **kwargs)
+        send.assert_not_called()
+
     def test_404_returns_empty_dict(self):
-        import urllib.error
-        err = urllib.error.HTTPError("https://webservice.fanart.tv/v3/movies/1", 404, "Not Found", {}, None)
+        body = io.BytesIO()
+        err = HTTPError("https://webservice.fanart.tv/v3/movies/1", 404, "Not Found", {}, body)
         with patch("urllib.request.urlopen", side_effect=err):
             client = FanartClient("fake-fanart-key")
             res = client.images("movie", "1")
             self.assertEqual(res, {})
+        self.assertTrue(body.closed)
+
+    def test_preview_and_original_http_errors_are_both_closed(self):
+        path = "/fanart/movies/120/movieposter/example.jpg"
+        preview_body, original_body = io.BytesIO(), io.BytesIO()
+        missing = HTTPError(FanartClient.preview_url(path), 404, "Not Found", {}, preview_body)
+        denied = HTTPError(FanartClient.image_url(path), 403, "Forbidden", {}, original_body)
+        client = FanartClient("fake-fanart-key")
+        with patch.object(client, "_open_image", side_effect=[missing, denied]) as open_image:
+            with self.assertRaises(FanartError):
+                client.download(path, preview=True)
+        self.assertEqual(open_image.call_count, 2)
+        self.assertTrue(preview_body.closed)
+        self.assertTrue(original_body.closed)
 
     def test_token_and_errors_do_not_expose_credentials(self):
         with patch("urllib.request.urlopen", side_effect=RuntimeError("secret-private-key-leak")):

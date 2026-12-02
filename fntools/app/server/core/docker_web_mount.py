@@ -36,17 +36,6 @@ DATA_SUBDIR = "docker-web"
 MARKER_START = "<!-- fntools-docker-web:start -->"
 MARKER_END = "<!-- fntools-docker-web:end -->"
 
-#: 依赖倒置回调：由补丁层（patches._icons.web_map）注册，保持 core 零向上依赖
-_MAP_PROVIDER: Callable[[], tuple[dict[str, dict[str, str]], bool]] | None = None
-
-
-def set_map_provider(
-    provider: Callable[[], tuple[dict[str, dict[str, str]], bool]] | None
-) -> None:
-    global _MAP_PROVIDER
-    _MAP_PROVIDER = provider
-
-
 def _data_dir() -> Path:
     return Path(_env.DATA_ROOT) / DATA_SUBDIR
 
@@ -321,10 +310,7 @@ def is_mounted() -> bool:
 
 
 def _build_map() -> tuple[dict[str, dict[str, str]], bool]:
-    """调用补丁层注册的映射提供者；未注册时安全返回空映射且无需挂载。"""
-    if _MAP_PROVIDER is None:
-        return {"images": {}, "containers": {}, "compose": {}}, False
-    return _MAP_PROVIDER()
+    return {"images": {}, "containers": {}, "compose": {}}, False
 
 
 @operation_locked
@@ -333,10 +319,11 @@ def sync_docker_web_mount(
     dry_run: bool = False,
     mapping: dict[str, dict[str, str]] | None = None,
     needed: bool | None = None,
+    map_provider: Callable[[], tuple[dict[str, dict[str, str]], bool]] | None = None,
 ) -> dict[str, Any]:
     """按当前启用状态与映射需求同步 STATIC_DIR、map.json 与 DOCKER_HTML 只读挂载。"""
     if mapping is None or needed is None:
-        mapping, needed = _build_map()
+        mapping, needed = (map_provider or _build_map)()
     mounted = _bind_mount.is_mounted(DOCKER_HTML)
 
     if not needed:
@@ -402,12 +389,11 @@ def sync_docker_web_mount(
 
 
 @operation_locked
-def refresh_on_start() -> dict[str, Any]:
-    """服务启动（如 NAS 重启后）自动检查并恢复只读挂载，不跨版本复用旧 HTML。"""
-    _, needed = _build_map()
+def refresh_on_start(
+    map_provider: Callable[[], tuple[dict[str, dict[str, str]], bool]] | None = None,
+) -> dict[str, Any]:
+    """启动时恢复按需挂载，并更新脚本与映射。"""
+    mapping, needed = (map_provider or _build_map)()
     if not needed:
         return {"ok": True, "needed": False, "mounted": is_mounted()}
-    if not is_mounted():
-        return sync_docker_web_mount(dry_run=False)
-    # 若已处于挂载态，确保 patch.js 与 map.json 存在并更新
-    return sync_docker_web_mount(dry_run=False)
+    return sync_docker_web_mount(mapping=mapping, needed=needed)

@@ -25,10 +25,13 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from clients import http_ipv4, secure_download
+from core.fs import atomic_write, read_regular_nofollow
+from core.locking import OPERATIONS
 
 LOG = logging.getLogger("fntools.icons")
 
@@ -74,50 +77,37 @@ _INDEX_LOCK = threading.Lock()
 #: 下载失败的负缓存：(源, 图标名) -> 截止时间戳
 _FAILED: dict[tuple[str, str], float] = {}
 _FAILED_LOCK = threading.Lock()
-#: 已通过 PNG 完整性校验的文件指纹缓存：resolved path -> (mtime_ns, size)
-_VALID_PNG_CACHE: dict[str, tuple[int, int]] = {}
+#: 已通过 PNG 完整性校验的缓存文件指纹，仅供返回路径时使用
+_VALID_PNG_CACHE: dict[Path, tuple[int, ...]] = {}
 _VALID_PNG_LOCK = threading.Lock()
 _MAX_VALID_PNG_CACHE = 8192
 
 
-def _is_cached_valid_png(path: Path, st: os.stat_result | None = None) -> bool:
-    """按 (mtime_ns, size) 命中缓存时免重复读盘与 CRC32 校验；未命中则读盘校验一次。"""
+def _is_cached_valid_png(path: Path) -> bool:
+    """指纹匹配时免重复校验；调用方如果需要字节，仍需通过单 fd 读取。"""
     try:
-        real = path.resolve()
-        if st is None:
-            st = real.stat()
+        st = path.lstat()
     except OSError:
         return False
-    if st.st_size <= 0 or st.st_size > MAX_ICON_BYTES:
+    if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_ICON_BYTES:
         return False
-    key = str(real)
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
     with _VALID_PNG_LOCK:
-        if _VALID_PNG_CACHE.get(key) == stamp:
+        if _VALID_PNG_CACHE.get(path) == stamp:
             return True
-    try:
-        data = real.read_bytes()
-    except OSError:
+    if read_validated_png(path) is None:
         return False
-    if not is_png(data):
+    try:
+        after = path.lstat()
+        if (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_mtime_ns, after.st_size) != stamp:
+            return False
+    except OSError:
         return False
     with _VALID_PNG_LOCK:
         if len(_VALID_PNG_CACHE) >= _MAX_VALID_PNG_CACHE:
             _VALID_PNG_CACHE.clear()
-        _VALID_PNG_CACHE[key] = stamp
+        _VALID_PNG_CACHE[path] = stamp
     return True
-
-
-def _mark_valid_png(path: Path) -> None:
-    try:
-        real = path.resolve()
-        st = real.stat()
-    except OSError:
-        return
-    with _VALID_PNG_LOCK:
-        if len(_VALID_PNG_CACHE) >= _MAX_VALID_PNG_CACHE:
-            _VALID_PNG_CACHE.clear()
-        _VALID_PNG_CACHE[str(real)] = (st.st_mtime_ns, st.st_size)
 
 
 def normalize(text: str) -> str:
@@ -185,21 +175,23 @@ def read_validated_png(
 ) -> bytes | None:
     """单次 fd 打开并校验 PNG 字节，消除先路径校验再 read_bytes 的 TOCTOU 竞态。"""
     p = Path(path)
+    if roots is None:
+        data = read_regular_nofollow(p, max_bytes=max_bytes)
+        return data if data and is_png(data) else None
     resolved_roots: list[Path] = []
-    if roots is not None:
-        for r in roots:
-            try:
-                resolved_roots.append(Path(r).resolve())
-            except OSError:
-                continue
-        if not resolved_roots:
-            return None
+    for r in roots:
         try:
-            real_parent = p.parent.resolve()
-        except OSError:
-            return None
-        if not any(real_parent == rr or rr in real_parent.parents for rr in resolved_roots):
-            return None
+            resolved_roots.append(Path(r).resolve())
+        except (OSError, RuntimeError):
+            continue
+    if not resolved_roots:
+        return None
+    try:
+        real_parent = p.parent.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not any(real_parent == rr or rr in real_parent.parents for rr in resolved_roots):
+        return None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(p, flags)
@@ -211,16 +203,12 @@ def read_validated_png(
             return None
         if st.st_size <= 0 or st.st_size > max_bytes:
             return None
-        if resolved_roots:
-            try:
-                lst = os.lstat(p)
-                if (lst.st_ino, lst.st_dev) != (st.st_ino, st.st_dev):
-                    return None
-                real = p.resolve()
-                if not any(real.parent == rr or rr in real.parents for rr in resolved_roots):
-                    return None
-            except OSError:
-                return None
+        lst = os.lstat(p)
+        if (lst.st_ino, lst.st_dev) != (st.st_ino, st.st_dev):
+            return None
+        real = p.resolve()
+        if not any(real.parent == rr or rr in real.parents for rr in resolved_roots):
+            return None
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -232,14 +220,14 @@ def read_validated_png(
                 return None
             chunks.append(chunk)
         data = b"".join(chunks)
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
-    if not data or png_problem(data):
+    if not data or not is_png(data):
         return None
     return data
 
@@ -355,41 +343,30 @@ class IconLibrary:
         self._opener_obj: Any = None
 
     # ---- 本地目录（用户自行下载的图标） --------------------------------------
-    def local_path(self, name: str, *, validate: bool = True) -> Path | None:
-        """在本地目录里找这个图标，支持原名与缓存命名两种写法。
-
-        名字必须先经 safe 规范化；文件解析后必须仍在本地目录内（符号链接不能
-        把读取引到目录外）；validate=True 时还要求是结构完整的 PNG。
-        validate=False 只用于「是否已缓存」这类展示，避免搜索时逐个读文件。
-        """
-        if self.local_dir is None:
-            return None
+    def _local_candidates(self, name: str) -> Iterable[Path]:
         safe = safe_icon_name(name)
-        if not safe:
-            return None
-        try:
-            root = self.local_dir.resolve()
-        except OSError:
-            return None
-        for candidate in (self.local_dir / f"{safe}.png",
-                          self.local_dir / f"hd__{safe}.png",
-                          self.local_dir / f"dash__{safe}.png",
-                          self.local_dir / f"selfhst__{safe}.png"):
+        if self.local_dir is not None and safe:
+            for prefix in ("", "hd__", "dash__", "selfhst__"):
+                yield self.local_dir / f"{prefix}{safe}.png"
+
+    def _read_local_icon(self, name: str) -> tuple[Path, bytes] | None:
+        if self.local_dir is not None:
+            for candidate in self._local_candidates(name):
+                data = read_validated_png(candidate, roots=[self.local_dir])
+                if data is not None:
+                    return candidate, data
+        return None
+
+    def local_path(self, name: str, *, validate: bool = True) -> Path | None:
+        """查找本地图标路径；validate=False 仅供展示缓存状态。"""
+        if validate:
+            local = self._read_local_icon(name)
+            return local[0] if local is not None else None
+        for candidate in self._local_candidates(name):
             try:
-                lst = os.lstat(candidate)
-                if not stat.S_ISREG(lst.st_mode):
-                    continue
-                real = candidate.resolve()
-                if real.parent != root and root not in real.parents:
-                    LOG.warning("本地图标指向目录外，已忽略：%s", candidate)
-                    continue
-                size = lst.st_size
-                if size <= 0 or size > MAX_ICON_BYTES:
-                    continue
-                if validate and not _is_cached_valid_png(real):
-                    LOG.info("本地图标不是合格的 PNG，已忽略：%s", candidate)
-                    continue
-                return candidate
+                st = candidate.lstat()
+                if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_ICON_BYTES:
+                    return candidate
             except OSError:
                 continue
         return None
@@ -655,7 +632,8 @@ class IconLibrary:
             last_err = f"{kind}: 未解析到有效图标列表"
         raise IconLibraryError(last_err or f"无法拉取 {repo} 图标索引")
 
-    def refresh_index(self, target_path: Path | None = None) -> dict[str, Any]:
+    def refresh_index(self, target_path: Path | None = None, *,
+                      can_write: Callable[[], bool] | None = None) -> dict[str, Any]:
         """在线拉取各图标源最新清单并在锁内重读合并后原子写入覆盖索引，避免并发刷新互相覆盖。"""
         dest = Path(target_path) if target_path is not None else self.overlay_index_path
         if dest is None:
@@ -665,6 +643,8 @@ class IconLibrary:
         errors: dict[str, str] = {}
 
         for src, cfg in sources.items():
+            if can_write is not None and not can_write():
+                raise IconLibraryError("索引更新已取消")
             repo = str(cfg.get("repo") or "").strip()
             ref = str(cfg.get("ref") or "main").strip()
             directory = str(cfg.get("dir") or "").strip()
@@ -678,7 +658,7 @@ class IconLibrary:
         if not fetched_by_src:
             raise IconLibraryError("所有图标源均拉取失败：" + "; ".join(f"{k}: {v}" for k, v in errors.items()))
 
-        with _INDEX_LOCK:
+        with (OPERATIONS if can_write is not None else nullcontext()), _INDEX_LOCK:
             existing_overlay: dict[str, Any] = {}
             try:
                 if dest.is_file() and not dest.is_symlink():
@@ -715,8 +695,9 @@ class IconLibrary:
                     summary[src] = {"total": len(before_set), "added": 0, "error": errors.get(src, "")}
 
             payload = json.dumps(new_overlay, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            from core import fs as _core_fs
-            _core_fs.atomic_write(dest, payload, mode=0o644)
+            if can_write is not None and not can_write():
+                raise IconLibraryError("索引更新已取消")
+            atomic_write(dest, payload, mode=0o644)
 
             self.overlay_index_path = dest
         return {
@@ -828,26 +809,25 @@ class IconLibrary:
         allow_download: bool = True,
     ) -> bytes | None:
         """以单次 fd 打开校验后直接返回 PNG 字节；allow_download=False 时绝不发起外网下载。"""
-        roots = [self.cache_dir]
-        if self.local_dir is not None:
-            roots.append(self.local_dir)
-        if not allow_download:
-            if source == "local":
-                local = self.local_path(name, validate=True)
-                return read_validated_png(local, roots=roots, max_bytes=MAX_ICON_BYTES) if local is not None else None
-            if not self.has_name(source, name):
-                return None
-            local = self.local_path(name)
-            if local is not None:
-                data = read_validated_png(local, roots=roots, max_bytes=MAX_ICON_BYTES)
-                if data is not None:
-                    return data
-            target = self.cache_path(source, name)
-            return read_validated_png(target, roots=roots, max_bytes=MAX_ICON_BYTES)
-        path = self.ensure_cached(source, name)
-        return read_validated_png(path, roots=roots, max_bytes=MAX_ICON_BYTES)
+        if source != "local" and not self.has_name(source, name):
+            if allow_download:
+                raise IconLibraryError(f"图标库中没有该图标：{source}/{name}")
+            return None
+        local = self._read_local_icon(name)
+        if local is not None:
+            return local[1]
+        if source == "local":
+            if allow_download:
+                raise IconLibraryError(f"本地自备目录中没有合格的 PNG 图标：{name}")
+            return None
+        target = self.cache_path(source, name)
+        data = read_validated_png(target, roots=[self.cache_dir])
+        if data is not None or not allow_download:
+            return data
+        return self._download_to_cache(source, name, target)
 
-    def ensure_cached(self, source: str, name: str) -> Path:
+    def ensure_cached(self, source: str, name: str, *,
+                      can_write: Callable[[], bool] | None = None) -> Path:
         """确保图标可用并返回其路径。
 
         优先级：用户自建的本地目录（原文件名即可）> 已下载的缓存 > 联网下载。
@@ -868,16 +848,25 @@ class IconLibrary:
             if target.is_file() and not target.is_symlink() and target.stat().st_size > 0:
                 if _is_cached_valid_png(target):
                     return target
-                # 缓存目录归本工具所有：坏文件直接删掉重新下载
-                LOG.info("缓存图标损坏，重新下载：%s", target)
-                target.unlink(missing_ok=True)
+                if can_write is None:
+                    # 缓存目录归本工具所有：坏文件直接删掉重新下载
+                    LOG.info("缓存图标损坏，重新下载：%s", target)
+                    target.unlink(missing_ok=True)
         except OSError as exc:
             LOG.debug("读取缓存图标失败 %s：%s", target, exc)
-        data = self.download(source, name)
-        from core import fs as _core_fs
-        _core_fs.atomic_write(target, data, mode=0o644)
-        _mark_valid_png(target)
+        self._download_to_cache(source, name, target, can_write=can_write)
         return target
+
+    def _download_to_cache(self, source: str, name: str, target: Path, *,
+                           can_write: Callable[[], bool] | None = None) -> bytes:
+        if can_write is not None and not can_write():
+            raise IconLibraryError("缓存任务已取消")
+        data = self.download(source, name)
+        with OPERATIONS if can_write is not None else nullcontext():
+            if can_write is not None and not can_write():
+                raise IconLibraryError("缓存任务已取消")
+            atomic_write(target, data, mode=0o644)
+        return data
 
     # ---- 自动匹配 -----------------------------------------------------------
     def auto_match(self, hints: Iterable[str], *, source: str = "dash"

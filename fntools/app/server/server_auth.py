@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -31,15 +32,7 @@ TRUSTED_HOST_SUFFIXES = (".fnos.net", ".fnnas.net")
 
 
 def auth_policy_sentinel() -> Path:
-    return _store.CONFIG.path.with_name(".auth_required")
-
-
-def sync_auth_policy_sentinel(explicit_value: Any) -> None:
-    """将磁盘配置里的令牌模式同步到独立哨兵，防止 config.json 丢失或损坏时静默降级为免令牌。"""
-    try:
-        _store.sync_auth_sentinel_file(_store.CONFIG.path, explicit_value)
-    except OSError:
-        pass
+    return _store.auth_sentinel_path(_store.CONFIG.path)
 
 
 def data_root_drifted() -> bool:
@@ -47,32 +40,7 @@ def data_root_drifted() -> bool:
 
 
 def admin_auth_required() -> bool:
-    raw = _store.CONFIG.get("require_admin_token", True)
-    if _store.CONFIG.read_error or data_root_drifted():
-        return True
-    sentinel = auth_policy_sentinel()
-    if _store.CONFIG.path.is_file():
-        try:
-            disk_cfg = json.loads(_store.CONFIG.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return True
-        if not isinstance(disk_cfg, dict):
-            return True
-        if "require_admin_token" in disk_cfg:
-            parsed = _store.parse_auth_toggle(disk_cfg.get("require_admin_token"))
-            if parsed is None:
-                return True
-            if parsed is True:
-                sync_auth_policy_sentinel(True)
-                return True
-            sync_auth_policy_sentinel(False)
-            return False
-        if sentinel.exists():
-            return True
-    elif sentinel.exists():
-        return True
-    parsed_raw = _store.parse_auth_toggle(raw)
-    return True if parsed_raw is None else parsed_raw
+    return data_root_drifted() or _store.stored_auth_required()
 
 
 def read_or_create_admin_token(token_file: Path, lock: threading.Lock) -> str:
@@ -109,12 +77,13 @@ def read_or_create_admin_token(token_file: Path, lock: threading.Lock) -> str:
 
 
 def ensure_auth_artifacts(token_file: Path, lock: threading.Lock) -> None:
-    """开启令牌鉴权时在服务启动期即确保 .auth_required 与 0600 权限 admin_token 就绪。"""
-    if not admin_auth_required():
-        return
-    if not auth_policy_sentinel().exists():
-        sync_auth_policy_sentinel(True)
-    read_or_create_admin_token(token_file, lock)
+    """启动时在配置写锁内核对并同步鉴权哨兵。"""
+    with _store.STATE_LOCK:
+        required = admin_auth_required()
+        if required != auth_policy_sentinel().exists():
+            _store.sync_auth_sentinel_file(_store.CONFIG.path, required)
+        if required:
+            read_or_create_admin_token(token_file, lock)
 
 
 def safe_equal(a: str, b: str) -> bool:
@@ -125,14 +94,18 @@ def safe_equal(a: str, b: str) -> bool:
     )
 
 
-def session_value(token: str, issued_at: int | None = None) -> str:
-    issued_at = int(time.time()) if issued_at is None else issued_at
-    digest = hmac.new(
+def _signed_session(token: str, payload: str, *, version: int) -> str:
+    signature = hmac.new(
         token.encode("ascii"),
-        f"fntools-session-v1:{issued_at}".encode("ascii"),
+        f"fntools-session-v{version}:{payload}".encode("ascii"),
         hashlib.sha256,
     ).hexdigest()
-    return f"{issued_at}.{digest}"
+    return f"{payload}.{signature}"
+
+
+def session_value(token: str, issued_at: int | None = None) -> str:
+    issued_at = int(time.time()) if issued_at is None else issued_at
+    return _signed_session(token, f"{issued_at}.{secrets.token_hex(8)}", version=2)
 
 
 def session_key(value: str) -> str:
@@ -175,13 +148,17 @@ def revoke_session(value: str, revoke_file: Path, lock: threading.Lock, *,
 
 def valid_session(token: str, value: str, revoke_file: Path, *,
                   session_ttl: int = SESSION_TTL) -> bool:
-    timestamp, sep, _ = value.partition(".")
+    timestamp, sep, suffix = value.partition(".")
     if not sep or len(timestamp) > 12 or not timestamp.isascii() or not timestamp.isdecimal():
         return False
     issued_at = int(timestamp)
     if not 0 <= time.time() - issued_at <= session_ttl:
         return False
-    if not safe_equal(value, session_value(token, issued_at)):
+    nonce, version_sep, _ = suffix.partition(".")
+    if version_sep and not re.fullmatch(r"[0-9a-f]{16}", nonce):
+        return False
+    payload = f"{issued_at}.{nonce}" if version_sep else str(issued_at)
+    if not safe_equal(value, _signed_session(token, payload, version=2 if version_sep else 1)):
         return False
     revoked = revoked_sessions(revoke_file, strict=False)
     if revoked is None:
@@ -257,16 +234,20 @@ def poster_origin(headers: Any, *, music: bool = False,
     origin = headers.get("Origin", "")
     try:
         parsed = urllib.parse.urlsplit(origin)
-        media = urllib.parse.urlsplit(_store.CONFIG.get("media_base") or "http://127.0.0.1:5666")
         requested = urllib.parse.urlsplit("//" + headers.get("Host", ""))
-        request_host = requested.hostname
-        allowed_ports = {media.port or (443 if media.scheme == "https" else 80)}
-        if not music:
-            allowed_ports.add(film_port_fn())
-        if (parsed.scheme == media.scheme and bool(parsed.hostname)
+        if music:
+            ports = {"http": env.MUSIC_WEB_HTTP_PORT, "https": env.MUSIC_WEB_HTTPS_PORT}
+            matches_gateway = parsed.scheme in ports and parsed.port == ports[parsed.scheme]
+            allowed_hosts = {requested.hostname}
+        else:
+            media = urllib.parse.urlsplit(_store.CONFIG.get("media_base") or "http://127.0.0.1:5666")
+            allowed_ports = {media.port or (443 if media.scheme == "https" else 80), film_port_fn()}
+            matches_gateway = (parsed.scheme == media.scheme
+                               and (parsed.port or (443 if parsed.scheme == "https" else 80)) in allowed_ports)
+            allowed_hosts = {media.hostname, requested.hostname}
+        if (matches_gateway and bool(parsed.hostname)
                 and not requested.username and not requested.password
-                and parsed.hostname in {media.hostname, request_host}
-                and (parsed.port or (443 if parsed.scheme == "https" else 80)) in allowed_ports
+                and parsed.hostname in allowed_hosts
                 and not parsed.username and not parsed.password and not parsed.path
                 and not parsed.query and not parsed.fragment):
             return origin

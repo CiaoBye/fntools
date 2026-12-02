@@ -1,7 +1,9 @@
 import atexit
+import io
 import json, os, sys, tempfile, unittest, subprocess, shutil
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app/server'))
 os.environ['TRIM_PKGVAR']=tempfile.mkdtemp(prefix='fntools-tmdb-test-')
 atexit.register(shutil.rmtree, os.environ['TRIM_PKGVAR'], ignore_errors=True)
@@ -25,6 +27,12 @@ class TmdbTests(unittest.TestCase):
                 TmdbClient('secret-private-token').images('tv','42')
             self.assertNotIn('secret-private-token',str(caught.exception))
             self.assertEqual(request.call_args.args[0].get_header('Authorization'),'Bearer secret-private-token')
+    def test_http_error_response_is_closed(self):
+        body = io.BytesIO(b'error')
+        error = HTTPError('https://api.themoviedb.org/3/movie/42/images', 403, 'Forbidden', {}, body)
+        with patch('urllib.request.urlopen', side_effect=error), self.assertRaisesRegex(TmdbError, 'HTTP 403'):
+            TmdbClient('a' * 32).images('movie', '42')
+        self.assertTrue(body.closed)
     def test_cdn_rejects_arbitrary_urls_and_traversal(self):
         for path in ['https://evil.test/x.jpg','/../x.jpg','//evil.test/x.jpg','/x.jpg?secret=1']:
             with self.assertRaises(TmdbError): TmdbClient.image_url(path)

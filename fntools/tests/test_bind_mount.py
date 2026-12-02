@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "app" / "server"
 sys.path.insert(0, str(SERVER))
 
-from core import bind_mount, env, patch as lifecycle
+from core import bind_mount, docker_web_mount, env, patch as lifecycle
 import server
 
 
@@ -194,6 +194,61 @@ class BindMountTests(unittest.TestCase):
         self.assertFalse(ok_f)
         self.assertEqual(err_f, "busy")
         write_spy2.assert_not_called()
+
+    def test_bind_umount_defaults_to_data_root_and_stops_at_foreign_layer(self):
+        foreign = f"101 1 8:1 /external/icon.png {self.target} ro - ext4 /dev/sda1 rw\n"
+        owned = f"102 101 8:1 /@appdata/fntools/app-icons/icon.png {self.target} ro - ext4 /dev/sda1 rw\n"
+        self.mountinfo.write_text(foreign + owned, encoding="utf-8")
+
+        def unmount(argv):
+            self.assertEqual(argv, ["umount", str(self.target)])
+            self.mountinfo.write_text(foreign, encoding="utf-8")
+            return True, ""
+
+        with patch.object(bind_mount, "MOUNTINFO_PATH", self.mountinfo), \
+             patch.object(env, "DATA_ROOT", Path("/vol1/@appdata/fntools")), \
+             patch.object(bind_mount, "_run_mount_cmd", side_effect=unmount) as run:
+            ok, error = bind_mount.bind_umount(self.target)
+        self.assertFalse(ok)
+        self.assertIn("不属于 FnTools", error)
+        run.assert_called_once_with(["umount", str(self.target)])
+
+    def test_bind_umount_allows_explicit_root_and_propagates_command_failure(self):
+        self.mountinfo.write_text(
+            f"101 1 8:1 {self.src} {self.target} ro - ext4 /dev/sda1 rw\n",
+            encoding="utf-8",
+        )
+        with patch.object(bind_mount, "MOUNTINFO_PATH", self.mountinfo), \
+             patch.object(env, "DATA_ROOT", self.root / "data"), \
+             patch.object(bind_mount, "_run_mount_cmd", return_value=(False, "busy")) as run:
+            self.assertFalse(bind_mount.bind_umount(self.target)[0])
+            run.assert_not_called()
+            self.assertEqual(bind_mount.bind_umount(self.target, owned_roots=(self.root,)), (False, "busy"))
+            run.assert_called_once_with(["umount", str(self.target)])
+
+    def test_docker_web_cleanup_keeps_files_on_foreign_mount(self):
+        data = self.root / "data"
+        static = self.root / "static"
+        static.mkdir()
+        self.mountinfo.write_text(
+            f"101 1 8:1 /foreign/index.html {self.target} ro - ext4 /dev/sda1 rw\n",
+            encoding="utf-8",
+        )
+        with patch.object(bind_mount, "MOUNTINFO_PATH", self.mountinfo), \
+             patch.object(env, "DATA_ROOT", data), \
+             patch.object(docker_web_mount, "DOCKER_HTML", self.target), \
+             patch.object(docker_web_mount, "STATIC_DIR", static), \
+             patch.object(bind_mount, "_run_mount_cmd") as run:
+            source = docker_web_mount._html_copy_path()
+            source.parent.mkdir(parents=True)
+            source.write_text("FnTools copy", encoding="utf-8")
+            result = docker_web_mount.sync_docker_web_mount(mapping={}, needed=False)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["mounted"])
+        self.assertIn("不属于 FnTools", result["message"])
+        self.assertTrue(static.is_dir())
+        self.assertTrue(source.is_file())
+        run.assert_not_called()
 
     def test_env_and_server_icon_sources_integration(self):
         self.assertIn("core/bind_mount.py", env.CODE_WATCH_FILES)

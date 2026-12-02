@@ -75,22 +75,43 @@ fntools_resolve_main_script() {
     return 1
 }
 
-# 在生命周期锁内刷新安装代次，阻止可能仍在等待中的旧版延迟卸载助手误回滚。
-fntools_bump_install_gen() {
-    local data_dir="$1"
-    local log_file="$2"
-    local gen_file="${data_dir}/.install_gen"
-    local lock_file="${data_dir}/.lifecycle.lock"
+# 在已打开且由调用方持有的文件描述符上加锁，两种实现共享同一把 flock 锁。
+fntools_lock_fd() {
     if command -v flock >/dev/null 2>&1; then
-        (
-            if flock -x 9; then
-                printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${gen_file}"
-            else
-                echo "！无法获取生命周期锁，跳过更新安装代次" >> "${log_file}" 2>&1
-                exit 1
-            fi
-        ) 9>"${lock_file}" 2>/dev/null || true
+        flock -x "$1"
     else
-        printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${gen_file}" 2>/dev/null || true
+        python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$1"
+    fi
+}
+
+fntools_with_lifecycle_lock() (
+    local lock_file="$1"
+    shift
+    if ! { exec 9>>"${lock_file}" && fntools_lock_fd 9; }; then
+        echo "！无法获取生命周期锁：${lock_file}" >&2
+        return 1
+    fi
+    "$@"
+)
+
+fntools_write_install_gen() {
+    local gen_file="$1" temp_file
+    [ ! -d "${gen_file}" ] || return 1
+    temp_file="$(mktemp "${gen_file}.XXXXXX")" || return 1
+    if printf '%s-%s-%s\n' "$(date '+%s')" "$$" "${RANDOM:-0}" > "${temp_file}" &&
+        mv -f "${temp_file}" "${gen_file}"; then
+        return 0
+    fi
+    rm -f "${temp_file}"
+    return 1
+}
+
+# 在生命周期锁内原子刷新代次，阻止旧版延迟卸载助手误回滚。
+fntools_bump_install_gen() {
+    local data_dir="$1" log_file="$2"
+    if ! fntools_with_lifecycle_lock "${data_dir}/.lifecycle.lock" \
+        fntools_write_install_gen "${data_dir}/.install_gen" >>"${log_file}" 2>&1; then
+        echo "！无法更新安装代次，已中止回调" | tee -a "${log_file}" >&2
+        return 1
     fi
 }

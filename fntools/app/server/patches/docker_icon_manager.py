@@ -22,18 +22,19 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from clients import container_icon_probe as _probe
 from clients import secure_download
 from clients.docker_api import DockerClient, DockerUnavailable, image_slug, safe_icon_stem
-from clients.icon_library import IconLibrary, IconLibraryError, is_png, png_problem
+from clients.icon_library import IconLibrary, IconLibraryError, png_problem, read_validated_png
 from core import backup as _backup
 from core import docker_web_mount as _docker_web
 from core import env as _env
 from core import icon_recovery as _icon_recovery
 from core import store as _store
-from core.fs import sha256_bytes as _sha256
+from core import workers
+from core.fs import read_regular_nofollow, sha256_bytes as _sha256
 from core.locking import operation_locked
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 from patches._icons import auto_detect as _auto_detect
@@ -96,6 +97,41 @@ def _atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
     _backup.atomic_write(str(path), data, mode=mode)
 
 
+def _write_mounted_icon(stored: Path, static: Path, data: bytes,
+                        save: Callable[[dict[str, Any] | None], None], sync: Callable[..., str],
+                        previous: dict[str, Any] | None, entry: dict[str, Any]) -> None:
+    paths = stored, static
+    snapshots = []
+    for path in paths:
+        snapshot = read_regular_nofollow(path, max_bytes=MAX_ICON_BYTES)
+        if snapshot is None:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("现有图标无法安全备份，已拒绝覆盖")
+        snapshots.append(snapshot)
+    written = 0
+    try:
+        for path in paths:
+            _atomic_write(path, data, mode=0o644)
+            written += 1
+        save(entry)
+        sync(required=True)
+    except Exception:
+        try:
+            for path, snapshot in zip(paths[:written], snapshots):
+                if snapshot is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write(path, snapshot, mode=0o644)
+        finally:
+            if written == len(paths):
+                save(previous)
+        raise
+
+
 @register
 class DockerIconManager(Patch):
     meta = PatchMeta(
@@ -121,7 +157,7 @@ class DockerIconManager(Patch):
     def __init__(self) -> None:
         self._list_cache: tuple[float, list] | None = None
         self._list_lock = threading.Lock()
-        self._lib_cache: tuple[tuple[str, str, str], IconLibrary] | None = None
+        self._lib_cache: tuple[tuple[str, str, str, str], IconLibrary] | None = None
         self._lib_lock = threading.Lock()
 
     # ---- 内部工具 -----------------------------------------------------------
@@ -162,12 +198,7 @@ class DockerIconManager(Patch):
         return _icon_common.overlay_index_path()
 
     def _library(self, ctx: PatchContext | None = None) -> IconLibrary:
-        proxy = ""
-        if ctx is not None:
-            proxy = str(ctx.settings.get("poster_proxy_url")
-                        or _store.CONFIG.get("poster_proxy_url") or "")
-        else:
-            proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
+        proxy = _icon_common.outbound_proxy_url(ctx.settings.get("tmdb_proxy_url") if ctx else None)
         cache_dir = self._cache_dir()
         local_dir = self._local_dir()
         overlay = self._overlay_index_path()
@@ -447,13 +478,9 @@ class DockerIconManager(Patch):
             actions.append(f"已识别 {len(containers)} 个容器")
         except DockerUnavailable as exc:
             warnings.append(f"暂时读不到容器清单：{exc}")
-        _store.set_patch_state(PATCH_ID, enabled=True)
         self._sync_static_copies()
-        _docker_web.sync_docker_web_mount(dry_run=False)
-        if self._auto_detect_enabled():
-            self._start_auto_watcher()
-        else:
-            self._stop_auto_watcher()
+        if warning := self._sync_web_mount(docker_enabled=True):
+            warnings.append(warning)
         return ApplyResult(ok=True, message="Docker 镜像与容器图标功能已开启", actions=actions,
                            warnings=warnings)
 
@@ -464,38 +491,62 @@ class DockerIconManager(Patch):
         if ctx.dry_run:
             return ApplyResult(ok=True, message="预演：将关闭入口，已设置的图标保留",
                                actions=["将关闭 Docker 镜像与容器图标功能入口"])
-        self._stop_auto_watcher()
         _store.set_patch_state(PATCH_ID, enabled=False)
-        _docker_web.sync_docker_web_mount(dry_run=False)
+        self._stop_auto_watcher(join=False)
+        warning = self._sync_web_mount()
         return ApplyResult(
             ok=True,
             message=(f"已关闭入口；{assigned} 个自定义图标予以保留，"
                      "如需还原请在面板里执行「还原」" if assigned else "已关闭入口"),
+            warnings=[warning] if warning else [],
         )
 
+    @staticmethod
+    def _sync_web_mount(*, required: bool = False, startup: bool = False,
+                        docker_enabled: bool | None = None) -> str:
+        if docker_enabled is not None:
+            mapping, needed = _web_map.build_map(docker_enabled=docker_enabled)
+            result = _docker_web.sync_docker_web_mount(mapping=mapping, needed=needed)
+        else:
+            sync = _docker_web.refresh_on_start if startup else _docker_web.sync_docker_web_mount
+            result = sync(map_provider=_web_map.build_map)
+        if isinstance(result, dict) and result.get("ok") is False:
+            message = f"同步 Docker 页面挂载失败：{result.get('message', '未知错误')}"
+            if required:
+                raise OSError(message)
+            LOG.warning("%s", message)
+            return message
+        return ""
+
     def on_start(self, ctx: PatchContext) -> None:
-        if self._enabled():
+        if workers.is_host() and self._enabled():
             self._sync_static_copies()
-            _docker_web.refresh_on_start()
-            if self._auto_detect_enabled():
-                self._start_auto_watcher()
+            self._sync_web_mount(startup=True)
+        self.reconcile_worker(ctx)
+
+    def reconcile_worker(self, ctx: PatchContext) -> None:
+        if workers.is_host() and self._enabled() and self._auto_detect_enabled():
+            self._start_auto_watcher()
+        elif stop := DockerIconManager._auto_stop:
+            stop.set()
 
     def on_stop(self, ctx: PatchContext) -> None:
         self._stop_auto_watcher()
 
     # ---- 自建容器图标自动发现（委托 patches._icons.auto_detect） --------------
     def _start_auto_watcher(self) -> None:
-        if not DOCKER_SOCKET.exists():
+        if not workers.is_host() or not self._enabled() or not DOCKER_SOCKET.exists():
             return
         cls = DockerIconManager
         with cls._auto_lock:
             cur_stop = getattr(cls, "_auto_stop", None)
-            if (cls._auto_thread and cls._auto_thread.is_alive()
-                    and cur_stop is not None and not cur_stop.is_set()):
+            if cls._auto_thread and cls._auto_thread.is_alive():
+                if cur_stop is not None and not workers.active(PATCH_ID, cur_stop):
+                    cur_stop.set()
                 return
             gen = int(getattr(cls, "_auto_gen", 0)) + 1
             cls._auto_gen = gen
-            stop = threading.Event()
+            stop = workers.Run(PATCH_ID)
             cls._auto_stop = stop
             t = threading.Thread(
                 target=self._auto_watch_loop,
@@ -506,7 +557,7 @@ class DockerIconManager(Patch):
             cls._auto_thread = t
             t.start()
 
-    def _stop_auto_watcher(self) -> None:
+    def _stop_auto_watcher(self, *, join: bool = True) -> None:
         cls = DockerIconManager
         with cls._auto_lock:
             stop = cls._auto_stop
@@ -514,8 +565,7 @@ class DockerIconManager(Patch):
             if stop is not None:
                 stop.set()
             cls._auto_gen = int(getattr(cls, "_auto_gen", 0)) + 1
-            cls._auto_thread = None
-        if thread and thread is not threading.current_thread():
+        if join and thread and thread is not threading.current_thread():
             thread.join(timeout=3.0)
 
     def _maybe_auto_refresh_index(self) -> None:
@@ -530,9 +580,9 @@ class DockerIconManager(Patch):
 
     @operation_locked
     def _migrate_exclusive_auto_to_container(
-        self, slug: str, entry: dict[str, Any], containers: list[Any],
+        self, slug: str, entry: dict[str, Any], containers: list[Any], **kwargs,
     ) -> bool:
-        return _auto_detect.migrate_exclusive_auto_to_container(self, slug, entry, containers)
+        return _auto_detect.migrate_exclusive_auto_to_container(self, slug, entry, containers, **kwargs)
 
     @operation_locked
     def _commit_auto_icon(self, **kwargs) -> tuple[bool, str]:
@@ -575,7 +625,7 @@ class DockerIconManager(Patch):
                     self._mark_auto_skipped_slug(slug, True)
                     changed = True
             if changed:
-                _docker_web.sync_docker_web_mount(dry_run=False)
+                self._sync_web_mount()
             return
         for slug, entry in list(self._assignments().items()):
             bid = entry.get("backup_id") if isinstance(entry, dict) else None
@@ -593,7 +643,7 @@ class DockerIconManager(Patch):
             self._fallback_stored_path(stem).unlink(missing_ok=True)
             self._fallback_static_path(stem).unlink(missing_ok=True)
             self._save_fallback_assignment(stem, None)
-        _docker_web.sync_docker_web_mount(dry_run=False)
+        self._sync_web_mount()
 
     # ---- 写入 ---------------------------------------------------------------
     @operation_locked
@@ -657,7 +707,7 @@ class DockerIconManager(Patch):
         if not str(source or "").startswith("auto-"):
             self._mark_auto_skipped_slug(stem, False)
         if _store.patch_state("compose-icons").get("enabled"):
-            _docker_web.sync_docker_web_mount(dry_run=False)
+            self._sync_web_mount()
         return entry
 
     @operation_locked
@@ -733,7 +783,7 @@ class DockerIconManager(Patch):
             self._save_assignment(slug, None)
             self._drop_stored(slug)
         if done and _store.patch_state("compose-icons").get("enabled"):
-            _docker_web.sync_docker_web_mount(dry_run=False)
+            self._sync_web_mount()
         return {"results": results, "restored": len(done)}
 
     def _drop_stored(self, slug: str) -> None:
@@ -744,21 +794,17 @@ class DockerIconManager(Patch):
 
     def _stored_data(self, slug: str, entry: dict[str, Any]) -> bytes | None:
         """取回当初写入的图标：优先本地副本（须与记录 sha256 一致），其次图标库。"""
-        try:
-            data = self._stored_path(slug).read_bytes()
-            if is_png(data) and _sha256(data) == entry.get("sha256"):
-                return data
-        except OSError:
-            pass
+        data = read_validated_png(self._stored_path(slug), max_bytes=MAX_ICON_BYTES)
+        if data is not None and _sha256(data) == entry.get("sha256"):
+            return data
         source, name = str(entry.get("source") or ""), str(entry.get("name") or "")
         lib = self._library()
         if source in lib.sources() and name:
             try:
-                data = lib.ensure_cached(source, name).read_bytes()
+                return lib.read_cached_bytes(source, name)
             except (IconLibraryError, OSError) as exc:
                 LOG.info("重新应用时取图标失败 %s/%s：%s", source, name, exc)
                 return None
-            return data if is_png(data) else None
         return None
 
     @operation_locked
@@ -807,7 +853,7 @@ class DockerIconManager(Patch):
         self._save_assignment(slug, None)
         self._drop_stored(slug)
         if _store.patch_state("compose-icons").get("enabled"):
-            _docker_web.sync_docker_web_mount(dry_run=False)
+            self._sync_web_mount()
         return {"slug": slug, "status": "forgotten", "retired_backups": retired,
                 "message": "已放弃记录，当前图标文件保持不变"}
 
@@ -1111,14 +1157,6 @@ class DockerIconManager(Patch):
     def _write_fallback_image(self, meta: dict[str, Any], data: bytes, *, source: str, name: str) -> dict[str, Any]:
         _icon_common.validate_png_icon(data, max_bytes=MAX_ICON_BYTES)
         stem = meta["stem"]
-        stored = self._fallback_stored_path(stem)
-        static = self._fallback_static_path(stem)
-        stored.parent.mkdir(parents=True, exist_ok=True)
-        static.parent.mkdir(parents=True, exist_ok=True)
-        if stored.is_symlink() or static.is_symlink():
-            raise ValueError("目标图标为符号链接，已拒绝覆盖")
-        _atomic_write(stored, data, mode=0o644)
-        _atomic_write(static, data, mode=0o644)
         entry = {
             "stem": stem,
             "image": meta.get("image", ""),
@@ -1128,8 +1166,11 @@ class DockerIconManager(Patch):
             "sha256": _sha256(data),
             "at": int(time.time()),
         }
-        self._save_fallback_assignment(stem, entry)
-        _docker_web.sync_docker_web_mount(dry_run=False)
+        _write_mounted_icon(
+            self._fallback_stored_path(stem), self._fallback_static_path(stem), data,
+            lambda state: self._save_fallback_assignment(stem, state), self._sync_web_mount,
+            self._fallback_assignments().get(stem), entry,
+        )
         return entry
 
     def _api_assign(self, body: dict) -> tuple[int, Any]:
@@ -1212,27 +1253,6 @@ class DockerIconManager(Patch):
         stem = safe_icon_stem(container)
         if not stem or "/" in container or "\\" in container or ".." in container:
             raise ValueError("容器名不合法")
-        stored = self._container_stored_path(stem)
-        static = self._container_static_path(stem)
-        stored.parent.mkdir(parents=True, exist_ok=True)
-        static.parent.mkdir(parents=True, exist_ok=True)
-        if stored.is_symlink() or static.is_symlink():
-            raise ValueError("目标图标为符号链接，已拒绝覆盖")
-        prev_entry = self._container_assignments().get(container)
-        prev_stored = stored.read_bytes() if stored.is_file() else None
-        prev_static = static.read_bytes() if static.is_file() else None
-
-        def _rollback_container_files() -> None:
-            if prev_stored is not None:
-                _atomic_write(stored, prev_stored, mode=0o644)
-            else:
-                stored.unlink(missing_ok=True)
-            if prev_static is not None:
-                _atomic_write(static, prev_static, mode=0o644)
-            else:
-                static.unlink(missing_ok=True)
-            self._save_container_assignment(container, prev_entry)
-
         entry = {
             "container": container,
             "stem": stem,
@@ -1241,16 +1261,11 @@ class DockerIconManager(Patch):
             "sha256": _sha256(data),
             "at": int(time.time()),
         }
-        try:
-            _atomic_write(stored, data, mode=0o644)
-            _atomic_write(static, data, mode=0o644)
-            self._save_container_assignment(container, entry)
-            sync_res = _docker_web.sync_docker_web_mount(dry_run=False)
-            if isinstance(sync_res, dict) and sync_res.get("ok") is False:
-                raise OSError(f"同步 Docker 页面挂载失败：{sync_res.get('message', '未知错误')}")
-        except Exception:
-            _rollback_container_files()
-            raise
+        _write_mounted_icon(
+            self._container_stored_path(stem), self._container_static_path(stem), data,
+            lambda state: self._save_container_assignment(container, state), self._sync_web_mount,
+            self._container_assignments().get(container), entry,
+        )
         if not str(source or "").startswith("auto-"):
             self._mark_auto_skipped_container(container, False)
         return entry
@@ -1330,7 +1345,7 @@ class DockerIconManager(Patch):
             self._save_container_assignment(name, None)
             results.append({"container": name, "status": "restored", "message": "已恢复继承镜像图标"})
             done += 1
-        _docker_web.sync_docker_web_mount(dry_run=False)
+        self._sync_web_mount()
         return 200, {"results": results, "restored": done}
 
     def _api_probe(self, body: dict) -> tuple[int, Any]:
@@ -1360,7 +1375,7 @@ class DockerIconManager(Patch):
         if not matched:
             return 200, {"candidates": [], "container": "", "message": "未找到关联的容器"}
 
-        proxy = str(_store.CONFIG.get("poster_proxy_url") or "")
+        proxy = _icon_common.outbound_proxy_url()
         all_cands = []
         seen_sha: set[str] = set()
         used_container = matched[0].name
@@ -1437,6 +1452,7 @@ class DockerIconManager(Patch):
             })
         return 200, {"plan": plan, "matched": sum(1 for p in plan if p["match"])}
 
+    @operation_locked
     def _api_restore(self, body: dict) -> tuple[int, Any]:
         slug = safe_icon_stem(str(body.get("slug") or ""))
         if slug:
@@ -1445,7 +1461,7 @@ class DockerIconManager(Patch):
                 self._fallback_static_path(slug).unlink(missing_ok=True)
                 self._save_fallback_assignment(slug, None)
                 self._mark_auto_skipped_slug(slug, True)
-                _docker_web.sync_docker_web_mount(dry_run=False)
+                self._sync_web_mount()
                 return 200, {"results": [{"slug": slug, "status": "removed", "message": "已还原"}], "restored": 1}
             return 200, self._restore_slugs([slug])
         if not body.get("all"):
@@ -1460,7 +1476,7 @@ class DockerIconManager(Patch):
                 self._save_fallback_assignment(fb, None)
                 res["results"].append({"slug": fb, "status": "removed", "message": "已还原"})
                 res["restored"] += 1
-            _docker_web.sync_docker_web_mount(dry_run=False)
+            self._sync_web_mount()
         return 200, res
 
     def _api_reapply(self, body: dict) -> tuple[int, Any]:
@@ -1499,7 +1515,6 @@ class DockerIconManager(Patch):
             stem = safe_icon_stem(raw)
             if not stem:
                 return None
-            from clients.icon_library import read_validated_png
             if source == "container":
                 candidates = (
                     (self._container_static_path(stem), _docker_web.STATIC_DIR / "containers"),
@@ -1559,8 +1574,12 @@ class DockerIconManager(Patch):
         job["elapsed"] = round(elapsed, 1)
         return job
 
+    @operation_locked
     def start_cache_all(self, source: str = DEFAULT_SOURCE) -> dict[str, Any]:
         """把整个图标库下载到本地（后台线程，可重复调用；已在跑则直接返回进度）。"""
+        stop = workers.Run(PATCH_ID)
+        if not workers.active(PATCH_ID, stop):
+            return self.cache_status()
         src = source if source in self._library().sources() else DEFAULT_SOURCE
         # 注意：_CACHE_LOCK 是普通锁，持锁期间**不能**调用 cache_status()
         # （它内部会再取同一把锁），否则重复点击会把这一个请求线程永久卡死。
@@ -1574,9 +1593,9 @@ class DockerIconManager(Patch):
                 })
         if already_running:
             return self.cache_status()
-        threading.Thread(target=self._cache_worker, args=(src,), daemon=True).start()
+        threading.Thread(target=self._cache_worker, args=(src, stop), daemon=True).start()
         return self.cache_status()
 
-    def _cache_worker(self, source: str) -> None:
+    def _cache_worker(self, source: str, stop: workers.Run) -> None:
         """并发拉取；已缓存的直接跳过，因此可以随时中断再点一次继续。"""
-        _auto_detect.run_cache_worker(self, source, _CACHE_JOB, _CACHE_LOCK)
+        _auto_detect.run_cache_worker(self, source, stop, _CACHE_JOB, _CACHE_LOCK)

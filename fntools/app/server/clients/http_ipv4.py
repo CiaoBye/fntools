@@ -102,7 +102,11 @@ class _IPv4Mixin:
                     sock.settimeout(self.timeout)
             except OSError:
                 pass
-            self.sock = self._wrap(sock)
+            try:
+                self.sock = self._wrap(sock)
+            except BaseException:
+                sock.close()
+                raise
             return
         raise last_error or OSError(f"无法连接：{self.host}")
 

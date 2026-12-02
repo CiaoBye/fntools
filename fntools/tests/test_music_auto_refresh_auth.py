@@ -30,7 +30,7 @@ class AutoRefreshAuthTests(unittest.TestCase):
                 CREATE TABLE user_token (id INTEGER,user_id INTEGER,token TEXT,expired_at TEXT,updated_at TEXT);''')
             c.executemany('INSERT INTO user VALUES (?,?,?)', [(1,'admin','active'),(2,'user','active'),(3,'admin','disabled')])
         self.service = mf.MusicAutoRefresh()
-        guard = patch.object(mf._svc, '_find_music_db', return_value=self.db)
+        guard = patch.object(mf._music_service(), '_find_music_db', return_value=self.db)
         guard.start()
         self.addCleanup(guard.stop)
 
@@ -61,24 +61,25 @@ class AutoRefreshAuthTests(unittest.TestCase):
     def test_default_off_and_lifecycle(self):
         self.assertFalse(self.service.meta.default_enabled)
         self.assertFalse(self.service.uses_web)
-        self.service.watcher = Mock()
+        self.service._watcher = Mock()
         with patch.object(mf, '_enabled', return_value=False):
             self.assertTrue(self.service.apply(PatchContext(dry_run=False)).ok)
-        self.service.watcher.reset_baseline.assert_called_once()
-        self.service.watcher.start.assert_called_once()
+        self.service.watcher.reset_baseline.assert_not_called()
+        self.service.watcher.start.assert_not_called()
         self.assertTrue(self.service.revert(PatchContext(dry_run=False)).ok)
         self.service.watcher.stop.assert_called_once()
 
     def test_reapply_and_restart_keep_saved_baseline(self):
-        self.service.watcher = Mock()
-        with patch.object(mf, '_enabled', return_value=True):
+        self.service._watcher = Mock()
+        with patch.object(mf, '_enabled', return_value=True), \
+                patch.object(mf.workers, 'is_host', return_value=True):
             self.service.apply(PatchContext(dry_run=False))
             self.service.on_start(PatchContext(dry_run=False))
         self.service.watcher.reset_baseline.assert_not_called()
-        self.assertEqual(self.service.watcher.start.call_count, 2)
+        self.service.watcher.start.assert_called_once()
 
     def test_dry_run_does_not_start_or_stop(self):
-        self.service.watcher = Mock()
+        self.service._watcher = Mock()
         self.service.apply(PatchContext(dry_run=True))
         self.service.revert(PatchContext(dry_run=True))
         self.service.watcher.assert_not_called()

@@ -8,9 +8,14 @@
 这里做静态与结构断言，防止再次漏同步（部署流程里另有 sync --check 门禁）。
 """
 
+import fcntl
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -130,6 +135,128 @@ class UpgradeRestartTests(unittest.TestCase):
     def test_install_callback_restarts_service(self):
         self.assertIn("restart", self.install,
                       "安装回调未重启服务：覆盖安装时会继续跑旧代码")
+
+
+class ShellLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fntools-lifecycle-contract-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data = self.root / "var"
+        self.app = self.root / "app"
+        self.commands = self.root / "bin"
+        self.calls = self.root / "calls"
+        self.version = self.root / "version"
+        self.data.mkdir()
+        self.commands.mkdir()
+        server_bin = self.app / "server" / "bin"
+        server_bin.mkdir(parents=True)
+        (server_bin.parent / "server.py").touch()
+        (server_bin / "fntools").write_text(
+            "import os, sys\n"
+            "with open(os.environ['TEST_CALLS'], 'a') as log:\n"
+            "    log.write(sys.argv[1] + '\\n')\n"
+            "sys.exit(int(os.environ.get('TEST_' + sys.argv[1].upper().replace('-', '_') + '_RC', '0')))\n"
+        )
+        self.version.write_text("1.0.0")
+        self.stub("curl", 'printf \'{"version":"%s"}\\n\' "$(cat "$TEST_VERSION")"')
+        main = self.app / "cmd" / "main"
+        main.parent.mkdir()
+        main.write_text('#!/bin/bash\nprintf "%s\\n" "$1" >> "$TEST_CALLS"\n'
+                        '[ "${TEST_RESTART_RC:-0}" = 0 ] || exit "$TEST_RESTART_RC"\n'
+                        'printf "%s" "${TEST_RESTART_VERSION:-$TRIM_APPVER}" > "$TEST_VERSION"\n')
+        main.chmod(0o755)
+        # 显式构造没有 flock 的 PATH，在 Linux 和 macOS 上都执行 fcntl 回退。
+        for name in ("cat", "chmod", "cp", "date", "dirname", "find", "mkdir",
+                     "mktemp", "mv", "rm", "sed", "tee"):
+            (self.commands / name).symlink_to(shutil.which(name))
+        (self.commands / "python3").symlink_to(sys.executable)
+        (self.commands / "bash").symlink_to("/bin/bash")
+        self.env = {**os.environ, "PATH": str(self.commands), "TRIM_APPDEST": str(self.app),
+                    "TRIM_PKGVAR": str(self.data), "TRIM_APPVER": "2.0.0",
+                    "TRIM_TEMP_LOGFILE": str(self.root / "error"),
+                    "TEST_CALLS": str(self.calls), "TEST_VERSION": str(self.version)}
+
+    def stub(self, name, commands):
+        path = self.commands / name
+        path.write_text(f"#!/bin/bash\n{commands}\n")
+        path.chmod(0o755)
+
+    def run_callback(self, name, **env):
+        return subprocess.run(["/bin/bash", str(ROOT / "cmd" / name)],
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=10)
+
+    def test_main_and_generation_share_the_fcntl_lock(self):
+        # 安装回调先建 logs 再读写安装代次；main 同样不得在持锁期间执行 stop。
+        lock = self.data / ".lifecycle.lock"
+        for name, args, log in (
+            ("install_callback", [], "install.log"),
+            ("main", ["stop"], "lifecycle.log"),
+        ):
+            with self.subTest(action=name), lock.open("a") as parent_lock:
+                fcntl.flock(parent_lock, fcntl.LOCK_EX)
+                with subprocess.Popen(["/bin/bash", str(ROOT / "cmd" / name), *args],
+                                      env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            child.wait(0.2)
+                        log_path = self.data / "logs" / log
+                        self.assertFalse(log_path.exists() and log_path.stat().st_size)
+                    finally:
+                        fcntl.flock(parent_lock, fcntl.LOCK_UN)
+                        _, error = child.communicate(timeout=10)
+                    self.assertEqual(child.returncode, 0, error)
+                    self.assertGreater(log_path.stat().st_size, 0)
+        self.assertTrue((self.data / ".install_gen").read_text().strip())
+
+    def test_native_flock_failure_aborts_callbacks_without_overwriting_generation(self):
+        self.stub("flock", "exit 2")
+        gen = self.data / ".install_gen"
+        gen.write_text("old-generation\n")
+        for callback in ("install_callback", "upgrade_callback"):
+            with self.subTest(callback=callback):
+                result = self.run_callback(callback)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("无法更新安装代次", result.stderr)
+        self.assertEqual(gen.read_text(), "old-generation\n")
+        self.assertFalse(self.calls.exists())
+        main = subprocess.run(["/bin/bash", str(CMD_MAIN), "stop"], env=self.env,
+                              capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(main.returncode, 0)
+        self.assertIn("无法获取生命周期锁", (self.root / "error").read_text())
+
+    def test_uninstall_jobs_fail_closed_when_lock_fails(self):
+        self.stub("flock", "exit 2")
+        for callback in ("uninstall_callback", "uninstall_init"):
+            with self.subTest(callback=callback):
+                result = self.run_callback(
+                    callback, TRIM_APP_STATUS="UNINSTALL", FNTOOLS_UNINSTALL_FOREGROUND="1",
+                    FNTOOLS_UNINSTALL_WAIT="0", FNTOOLS_UNINSTALL_DISAPPEAR_WAIT="0",
+                    FNTOOLS_SKIP_HOST_CLEANUP="1", FNTOOLS_APP_MANIFEST=str(self.root / "missing"),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("无法获取生命周期锁", (self.data / "logs" / "uninstall.log").read_text())
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(list(self.data.glob(".uninstall-runner.*")), [])
+        self.assertEqual(list(self.data.glob(".uninstall-fallback-*")), [])
+
+    def test_upgrade_propagates_reapply_and_restart_failures(self):
+        result = self.run_callback("upgrade_callback", TEST_REAPPLY_ALL_RC="1", TEST_RESTART_RC="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls.read_text().splitlines(), ["reapply-all", "restart", "status"])
+        log = (self.data / "logs" / "upgrade.log").read_text()
+        for error in ("部分补丁重新应用失败", "服务重启失败", "运行版本 1.0.0 与期望 2.0.0 不一致"):
+            self.assertIn(error, log)
+            self.assertIn(error, (self.root / "error").read_text())
+
+    def test_upgrade_status_warning_keeps_success_and_skips_duplicate_restart(self):
+        self.version.write_text("2.0.0")
+        result = self.run_callback("upgrade_callback", TEST_STATUS_RC="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["reapply-all", "status"])
+        log = (self.data / "logs" / "upgrade.log").read_text()
+        self.assertIn("跳过重复重启", log)
+        self.assertIn("状态巡检失败", log)
 
 
 class VersionConsistencyTests(unittest.TestCase):
