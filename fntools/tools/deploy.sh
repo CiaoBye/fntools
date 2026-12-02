@@ -193,7 +193,14 @@ fi
 
 # ---- 4. 打包 ---------------------------------------------------------------
 step "打包 .fpk"
-ssh "$HOST" "cd '${REMOTE_DIR}' && fnpack build"
+if ssh "$HOST" 'out="$(fnpack cert status 2>&1)" && ! printf "%s" "$out" | grep -Eqi "not configured|missing"'; then
+    ssh "$HOST" "cd '${REMOTE_DIR}' && fnpack build"
+elif ssh "$HOST" 'fnpack build --help 2>&1 | grep -q -- "--nosign"'; then
+    warn "NAS 未配置开发者证书，使用 fnpack build --nosign 构建未签名包"
+    ssh "$HOST" "cd '${REMOTE_DIR}' && fnpack build --nosign"
+else
+    ssh "$HOST" "cd '${REMOTE_DIR}' && fnpack build"
+fi
 # 校验包内不含缓存、测试、开发工具与本机凭据：
 # 同时检查 fpk 外层清单与 app.tgz 内层清单，任何一处混入都拒绝发布。
 FORBIDDEN_RE='(^|/)(__pycache__|tests|tools|\.pytest_cache|\.git|\.claude)(/|$)|(^|/)admin_token$|(^|/)(config|state)\.json$|\.pyc$|\.DS_Store$'
