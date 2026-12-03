@@ -159,7 +159,7 @@ class TestPanelBootGuard(unittest.TestCase):
         boot_body = self.html[self.html.find("async function boot()"):]
         self.assertRegex(boot_body, r"try\s*\{", "init 缺少 try 保护")
         self.assertRegex(boot_body, r"catch\s*\(err\)", "init 缺少 catch 兜底")
-        self.assertIn("loadPatches()", boot_body, "启动流程未加载补丁列表")
+        self.assertRegex(boot_body, r"loadPatches\(", "启动流程未加载补丁列表")
         self.assertIn("loadEnv()", boot_body, "启动流程未加载环境信息")
 
     def test_auto_retry_is_bounded_and_triggered(self):
@@ -340,6 +340,34 @@ class TestStaticCachePolicy(unittest.TestCase):
         self.assertIn("ETag", headers)
         self.assertIn("no-cache", headers.get("Cache-Control", ""))
         self.assertIn(b"@version", body)
+
+    def test_versioned_asset_is_immutable_but_unversioned_is_revalidated(self):
+        """带当前指纹的 /assets/*?v=… 永久缓存；指纹不符或缺失时必须回源校验。"""
+        import server as server_module
+        version = server_module._ui_asset_version()
+        _, headers, _ = self._request(f"/assets/core.js?v={version}")
+        self.assertIn("immutable", headers.get("Cache-Control", ""))
+        for path in ("/assets/core.js", "/assets/core.js?v=stale"):
+            with self.subTest(path=path):
+                _, headers, _ = self._request(path)
+                self.assertIn("no-cache", headers.get("Cache-Control", ""))
+        _, headers, _ = self._request(f"/music_enhancer.js?v={version}")
+        self.assertIn("no-cache", headers.get("Cache-Control", ""), "仅 /assets/ 下的资源可以永久缓存")
+
+    def test_text_assets_are_gzipped_only_when_accepted(self):
+        import gzip
+        _, plain_headers, plain = self._request("/assets/views.js")
+        self.assertNotIn("Content-Encoding", plain_headers)
+        status, headers, body = self._request("/assets/views.js", {"Accept-Encoding": "gzip"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Encoding"), "gzip")
+        self.assertIn("Accept-Encoding", headers.get("Vary", ""))
+        self.assertEqual(gzip.decompress(body), plain)
+        self.assertLess(len(body), len(plain) // 2)
+        self.assertNotEqual(headers["ETag"], plain_headers["ETag"], "压缩与未压缩表示必须有不同 ETag")
+        status, _, empty = self._request("/assets/views.js",
+                                         {"Accept-Encoding": "gzip", "If-None-Match": headers["ETag"]})
+        self.assertEqual((status, empty), (304, b""))
 
     def test_api_keeps_no_store(self):
         """API 状态必须实时：不能被缓存，否则开关状态显示过期。"""

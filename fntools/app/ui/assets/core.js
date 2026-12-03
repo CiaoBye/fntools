@@ -78,19 +78,16 @@ function requestAdminSession(authInfo = null) {
   if (adminLoginPromise) return adminLoginPromise;
   adminLoginPromise = new Promise((resolve, reject) => {
     const mask = document.createElement('div');
-    mask.className = 'confirm-mask';
-    mask.style.zIndex = '100001'; // 启动遮罩为 99999，首次登录必须位于其上方。
+    mask.className = 'confirm-mask fn-login-mask';
     const panel = document.createElement('form');
-    panel.className = 'confirm-panel';
-    panel.style.width = 'min(440px, 92vw)';
+    panel.className = 'confirm-panel fn-login';
     const title = document.createElement('h3');
     title.textContent = '登录 FnTools 管理界面';
     const description = document.createElement('p');
     description.className = 'cf-desc';
     description.textContent = '在 NAS 终端读取 FnTools 管理令牌，只在本次输入。';
     const tokenFile = document.createElement('p');
-    tokenFile.className = 'muted';
-    tokenFile.style.wordBreak = 'break-all';
+    tokenFile.className = 'muted fn-login__file';
     const label = document.createElement('label');
     label.textContent = '管理令牌';
     const input = document.createElement('input');
@@ -98,11 +95,10 @@ function requestAdminSession(authInfo = null) {
     input.name = 'fntools-admin-token';
     input.autocomplete = 'off';
     input.required = true;
-    input.style.cssText = 'display:block;width:100%;box-sizing:border-box;margin-top:8px;padding:10px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px';
     label.appendChild(input);
     const error = document.createElement('p');
     error.setAttribute('role', 'alert');
-    error.style.cssText = 'color:var(--err);min-height:1.4em;margin:8px 0';
+    error.className = 'fn-login__error';
     const actions = document.createElement('div');
     actions.className = 'cf-actions';
     const cancel = document.createElement('button');
@@ -321,6 +317,8 @@ const ICONS = {
   users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
   docker: '<path d="M4 13h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/><path d="M7 13V9h3v4M11 13V9h3v4M15 13V9h3v4M11 8V5h3v3"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
+  alert: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>',
+  check: '<circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/>',
   home: '<path d="M3 11 12 3l9 8"/><path d="M5 10v10h5v-6h4v6h5V10"/>',
 };
 const icon = (name, size = 18) =>

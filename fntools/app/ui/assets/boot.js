@@ -43,21 +43,15 @@ function showVersionBanner(runningVersion, codeVersion, state) {
   if (!bar) {
     bar = document.createElement('div');
     bar.id = 'version-banner';
-    bar.style.cssText = [
-      'position:sticky', 'top:0', 'z-index:60',
-      'display:flex', 'align-items:center', 'justify-content:center', 'gap:12px',
-      'flex-wrap:wrap', 'padding:10px 16px',
-      'background:var(--warn-subtle)', 'border-bottom:1px solid var(--warn)',
-      'color:var(--fg)', 'font-size:13px',
-    ].join(';');
+    bar.className = 'version-banner';
     document.body.insertBefore(bar, document.body.firstChild);
   }
   const html = auto
-    ? `<span>⏳ 正在自动应用新版本 <b>v${esc(codeVersion)}</b>…</span>
+    ? `<span>正在自动应用新版本 <b>v${esc(codeVersion)}</b>…</span>
        <span class="muted">服务重启期间无需操作，恢复后页面会自动刷新。</span>`
-    : `<span>⚠️ 已安装新版本 <b>v${esc(codeVersion)}</b>，但服务仍在运行 v${esc(runningVersion)}。</span>
+    : `<span>已安装新版本 <b>v${esc(codeVersion)}</b>，但服务仍在运行 v${esc(runningVersion)}。</span>
        <span class="muted">自动重启未生效，可点右侧按钮手动重启。</span>
-       <button class="btn primary btn-sm" id="version-restart-btn">↻ 立即重启服务</button>`;
+       <button class="btn primary btn-sm" id="version-restart-btn">立即重启服务</button>`;
   if (bar.dataset.state === state && bar.innerHTML === html) return;
   bar.dataset.state = state;
   bar.innerHTML = html;
@@ -83,7 +77,7 @@ async function restartAndWait(btn, codeVersion) {
       }
     } catch (err) { /* 服务尚未恢复，继续等待 */ }
   }
-  if (btn) { btn.disabled = false; btn.textContent = '↻ 立即重启服务'; }
+  if (btn) { btn.disabled = false; btn.textContent = '立即重启服务'; }
   return false;
 }
 
@@ -153,10 +147,11 @@ async function boot() {
   let ok = false;
   let reason = '';
   try {
-    CONFIG = await api('/api/config');
+    // 三个接口互不依赖，并行发出；登录弹窗在 401 时由 requestAdminSession 统一去重。
+    const [config, patches] = await Promise.all([api('/api/config'), api('/api/patches'), loadEnv()]);
+    CONFIG = config;
     renderConfigForm();
-    await loadPatches();
-    await loadEnv();
+    await loadPatches(patches);
     ok = true;
   } catch (err) {
     reason = (err && err.message) || '无法连接本地服务';

@@ -52,12 +52,14 @@
 @keyframes boot-spin { to { transform: rotate(360deg); } }
 .boot-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
 .boot-desc { font-size: 13px; color: var(--fg2); line-height: 1.6; margin-bottom: 14px; }
+.boot-card .btn { margin: 0 auto; }
 
 </style>
 <link rel="stylesheet" href="/assets/tokens.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/layout.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/workbench.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/components.css?v=__ASSET_V__">
+<link rel="stylesheet" href="/assets/pages.css?v=__ASSET_V__">
 </head>
 <body>
 
@@ -66,7 +68,7 @@
     <div class="boot-icon"></div>
     <div class="boot-title" id="boot-title">飞牛工具箱正在启动…</div>
     <div class="boot-desc" id="boot-desc">正在连接本地服务，通常只需要一两秒。</div>
-    <button class="btn ghost hidden" id="boot-retry" style="margin:0 auto">↻ 立即重试</button>
+    <button class="btn ghost hidden" id="boot-retry">↻ 立即重试</button>
   </div>
 </div>
 
@@ -176,9 +178,9 @@
           <button type="button" class="ic-btn sm" id="wb-toggle-import">上传 / 直链</button>
         </div>
         <div id="wb-import-drawer" class="ic-import-drawer hidden">
-          <label class="ic-btn sm" style="cursor:pointer">
+          <label class="ic-btn sm">
             选择 PNG
-            <input type="file" id="wb-lib-upload" accept="image/png" style="display:none">
+            <input type="file" id="wb-lib-upload" accept="image/png" class="hidden">
           </label>
           <input type="text" id="wb-lib-url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链（切换目标保留）">
           <button type="button" class="ic-btn sm primary" id="wb-lib-url-apply">应用</button>
@@ -231,7 +233,7 @@
     <!-- 1. Emby 媒体服务 -->
     <div class="setting-card" id="setting-connection">
       <div class="setting-card__head">
-        <div class="setting-card__icon" data-icon="refresh"></div>
+        <div class="setting-card__icon" data-icon="film"></div>
         <div>
           <h3 class="setting-card__title">Emby 媒体服务</h3>
           <p class="setting-card__desc">用于海报同步与媒体库封面同步。</p>
@@ -267,7 +269,7 @@
           <h3 class="setting-card__title">图片源与内部服务 <span class="badge off">按需</span></h3>
           <p class="setting-card__desc">TMDB / Fanart 密钥、出站代理与飞牛影视地址。</p>
         </div>
-        <span class="setting-card__chevron">▼</span>
+        <span class="setting-card__chevron" data-icon="chevron"></span>
       </summary>
       <div class="setting-card__body">
         <div class="form-section">
@@ -317,8 +319,8 @@
 
     <!-- 底部固定保存栏 -->
     <div class="settings-save-bar">
-      <div style="font-size:13.5px;font-weight:600">保存全部设置</div>
-      <button class="btn primary" id="save-config" style="padding:9px 26px;font-size:14px;min-width:150px">
+      <span class="settings-save-bar__hint" id="save-hint" role="status">修改后点击保存生效</span>
+      <button class="btn primary" id="save-config">
         <span>保存全部设置</span>
       </button>
     </div>
@@ -326,59 +328,54 @@
 
   <!-- TAB 3: 备份记录 -->
   <section id="tab-backups" class="hidden">
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <h2 style="margin:0">备份与回滚记录</h2>
-        <div class="row" style="gap:8px">
-          <button class="btn btn-sm ghost" id="btn-prune-reverted" title="清理所有已回滚的历史备份">
-            <span>清理已回滚</span>
-          </button>
-          <button class="btn btn-sm danger" id="rollback-all" title="停用全部功能并还原文件">
-            <span>全部还原</span>
-          </button>
-        </div>
+    <div class="page-head has-actions">
+      <div>
+        <h2>备份</h2>
+        <div class="page-sub">改动前自动快照，支持预演、还原与清理。</div>
       </div>
-      <div class="desc">改动前自动快照，支持预演、还原与清理。</div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>编号</th>
-              <th>功能</th>
-              <th>创建时间</th>
-              <th>项数</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="backup-body"></tbody>
-        </table>
+      <div class="page-head__actions">
+        <button class="btn btn-sm ghost" id="btn-prune-reverted" title="清理所有已回滚的历史备份">清理已回滚</button>
+        <button class="btn btn-sm danger" id="rollback-all" title="停用全部功能并还原文件">全部还原</button>
       </div>
+    </div>
+    <div class="panel table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>编号</th>
+            <th>功能</th>
+            <th>创建时间</th>
+            <th>项数</th>
+            <th>状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="backup-body"></tbody>
+      </table>
     </div>
   </section>
 
   <!-- TAB 4: 日志 -->
   <section id="tab-logs" class="hidden">
-    <div class="card">
-      <h2>运行日志</h2>
-      <div class="row" style="margin-bottom:12px;justify-content:space-between">
-        <div class="row">
-          <select id="log-type" style="width:auto">
-            <option value="app">应用服务日志</option>
-            <option value="audit">安全审计日志</option>
-          </select>
-          <div class="log-filters" id="log-filters">
-            <button class="log-chip active" data-level="">全部</button>
-            <button class="log-chip err" data-level="ERROR">错误</button>
-            <button class="log-chip warn" data-level="WARNING">警告</button>
-            <button class="log-chip info" data-level="INFO">信息</button>
-          </div>
-          <button class="btn" id="load-logs">刷新日志</button>
-        </div>
-        <span class="muted">最近 300 行</span>
-      </div>
-      <div class="log" id="log-view">加载中...</div>
+    <div class="page-head">
+      <h2>日志</h2>
+      <div class="page-sub">仅显示最近 300 行。</div>
     </div>
+    <div class="toolbar">
+      <select id="log-type" aria-label="日志类型">
+        <option value="app">应用服务日志</option>
+        <option value="audit">安全审计日志</option>
+      </select>
+      <div class="log-filters" id="log-filters">
+        <button class="log-chip active" data-level="">全部</button>
+        <button class="log-chip err" data-level="ERROR">错误</button>
+        <button class="log-chip warn" data-level="WARNING">警告</button>
+        <button class="log-chip info" data-level="INFO">信息</button>
+      </div>
+      <span class="spacer"></span>
+      <button class="btn" id="load-logs">刷新日志</button>
+    </div>
+    <div class="log" id="log-view">加载中...</div>
   </section>
 
 

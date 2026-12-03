@@ -15,7 +15,7 @@ function renderOverview() {
   const broken = vis.filter(p => rowState(p) === 'error');
   $('#ov-sub').textContent = `${enabled.length} 项功能已开启` + (broken.length ? ` · ${broken.length} 项需处理` : '');
 
-  const alerts = broken.map(p => `<div class="ov-alert">
+  const alerts = broken.map(p => `<div class="ov-alert">${icon('alert', 18)}
       <b>${esc(FEATURE_UI[p.meta.id]?.title || p.meta.name)} · 需处理</b><span>${esc(patchStatusText(p))}</span>
       <button class="btn btn-sm" data-nav="logs">查看日志</button>
       ${canReapply(p)
@@ -24,7 +24,7 @@ function renderOverview() {
   let banner = '';
   if (!broken.length) {
     banner = enabled.length
-      ? '<div class="ov-ok">✓ 所有已开启的功能运行正常</div>'
+      ? `<div class="ov-ok">${icon('check', 18)}所有已开启的功能运行正常</div>`
       : `<div class="recommend-banner"><span>还没有开启任何功能。推荐功能都可以随时关闭并还原。</span>
           <button class="btn btn-sm primary" id="btn-enable-recommended">开启推荐功能</button></div>`;
   }
@@ -38,25 +38,29 @@ function renderOverview() {
 
   const embyOn = Boolean(CONFIG.emby_url && CONFIG.emby_token_set) ||
     PATCHES.some(p => ['emby-poster-sync', 'library-cover-sync'].includes(p.meta.id) && patchEnabled(p));
-  $('#ov-body').innerHTML = `${alerts}${banner}
-    <div class="ov-kpis">
-      <div class="card ov-kpi"><small>已开启功能</small><div>${enabled.length} / ${vis.length}</div></div>
-      <div class="card ov-kpi"><small>Emby 连接</small><div id="ov-emby">${embyOn ? '检测中…' : '未配置'}</div></div>
-      <div class="card ov-kpi"><small>最近备份</small><div id="ov-backup">…</div></div>
+  const kpi = (label, id, value) =>
+    `<div class="ov-kpi"><span class="ov-kpi__label">${label}</span><span class="ov-kpi__value" id="${id}">${value}</span></div>`;
+  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}
+    <div class="panel ov-kpis">
+      ${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`)}
+      ${kpi('Emby 连接', 'ov-emby', embyOn ? '检测中…' : '未配置')}
+      ${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>')}
     </div>
-    <div class="ov-grid">
-      <div class="card"><div class="ov-title">常用操作</div>
-        <div class="detail-ops">${quick || '<span class="muted">开启功能后，这里会出现它们的常用操作</span>'}
-          <button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button></div></div>
-      <div class="card"><div class="ov-title">最近活动</div><div id="ov-activity"><span class="muted">加载中…</span></div></div>
-    </div>`;
+    <div class="ov-actions">
+      <span class="ov-actions__label">常用操作</span>${quick}
+      <button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button>
+    </div>
+    <section class="panel">
+      <div class="ov-panel__head"><h3 class="ov-title">最近活动</h3></div>
+      <div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div>
+    </section>`;
 
   const live = () => seq === overviewSeq && currentView === 'home';
   const setKpi = (id, text, cls, title = '') => {
     const el = live() && $(id);
     if (el) {
       el.textContent = text;
-      el.className = cls || '';
+      if (cls) el.dataset.tone = cls; else delete el.dataset.tone;
       if (title) el.title = title; else el.removeAttribute('title');
     }
   };
@@ -77,12 +81,12 @@ function renderOverview() {
       const lv = (m[2] || '').toUpperCase();
       if (lv === 'DEBUG') continue;
       rows.push(`<div class="ov-act ${lv === 'ERROR' ? 'err' : lv.startsWith('WARN') ? 'warn' : ''}">
-        <time>${esc(m[1].slice(11, 16))}</time><span>${esc(m[4])}</span></div>`);
+        <time>${esc(m[1].slice(11, 16))}</time><i class="ov-act__dot"></i><span>${esc(m[4])}</span></div>`);
       if (rows.length >= 6) break;
     }
     const el = live() && $('#ov-activity');
-    if (el) el.innerHTML = rows.join('') || '<span class="muted">暂无活动</span>';
-  }).catch(() => { const el = live() && $('#ov-activity'); if (el) el.innerHTML = '<span class="muted">日志加载失败</span>'; });
+    if (el) el.innerHTML = rows.join('') || '<div class="empty-state"><b>暂无活动</b>开启功能或执行操作后，这里会记录最近发生的事。</div>';
+  }).catch(() => { const el = live() && $('#ov-activity'); if (el) el.innerHTML = '<div class="empty-state"><b>日志加载失败</b>可到「日志」页查看原始记录。</div>'; });
 }
 
 const VALID_TABS = new Set(['home', 'backups', 'logs', 'config']);
@@ -113,9 +117,9 @@ function navigate(view) {
 
 let navBooted = false;
 let patchesReqSeq = 0;
-async function loadPatches() {
+async function loadPatches(prefetched = null) {
   const seq = ++patchesReqSeq;
-  const res = await api('/api/patches');
+  const res = prefetched || await api('/api/patches');
   if (seq !== patchesReqSeq) return;
   PATCHES = res.patches || [];
   renderNav();
@@ -145,6 +149,7 @@ function syncSecretInput(el) {
 }
 
 function renderConfigForm() {
+  setConfigDirty(false);
   document.querySelectorAll('#tab-config [data-k]').forEach(el => {
     const k = el.dataset.k;
     if (SECRET_FIELDS.has(k)) {
@@ -205,13 +210,13 @@ async function loadBackups() {
   if (seq !== backupsReqSeq) return;
   const nameOf = (id) => (PATCHES.find(p => p.meta.id === id)?.meta.name) || id;
   const rows = (res.backups || []).map(b => `<tr>
-    <td class="muted nowrap" style="font-family:ui-monospace,Menlo,monospace" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
+    <td class="muted nowrap cell-mono" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
     <td><b>${esc(nameOf(b.patch_id))}</b></td>
     <td class="muted nowrap">${esc(b.created_at)}</td>
     <td class="nowrap">${esc(b.items)} 项</td>
     <td class="nowrap">${backupStatus(b)}</td>
     <td class="nowrap">
-      <div class="row" style="gap:6px;flex-wrap:nowrap">
+      <div class="cell-actions">
         ${b.reverted ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}
         ${b.in_use_by
           ? `<button class="btn btn-sm ghost" disabled title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：停用该功能或先回滚后才能删除">删除</button>`
@@ -219,7 +224,7 @@ async function loadBackups() {
       </div>
     </td>
   </tr>`).join('');
-  $('#backup-body').innerHTML = rows || '<tr><td colspan="6" class="muted">暂无备份记录</td></tr>';
+  $('#backup-body').innerHTML = rows || '<tr><td colspan="6"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></td></tr>';
 }
 
 /* ---------- 日志 / 环境 ---------- */
@@ -286,6 +291,18 @@ async function loadEnv() {
 
 
 /* ---------- 统一事件处理 ---------- */
+/* 设置页「有未保存的修改」提示：任何输入触发，表单重新渲染（启动、保存成功）时复位。 */
+function setConfigDirty(dirty) {
+  const hint = $('#save-hint');
+  if (!hint) return;
+  hint.classList.toggle('is-dirty', dirty);
+  hint.textContent = dirty ? '有未保存的修改' : '修改后点击保存生效';
+}
+
+document.addEventListener('input', (e) => {
+  if (e.target.closest('#tab-config')) setConfigDirty(true);
+});
+
 document.addEventListener('input', (e) => {
   const input = e.target.closest('input[data-k], input[data-fk]');
   if (!input) return;
@@ -302,6 +319,7 @@ document.addEventListener('click', async (e) => {
     if (input) {
       input.value = '';
       input.dataset.cleared = '1';
+      setConfigDirty(true);
       input.placeholder = '已标记清除，保存后生效';
       clearSecretBtn.classList.add('hidden');
       input.focus();
@@ -833,7 +851,7 @@ $('#save-config').onclick = async () => {
   const label = btn.querySelector('span') || btn;
   const original = label.textContent;
   btn.disabled = true;
-  label.textContent = '⏳ 正在保存…';
+  label.textContent = '正在保存…';
   try {
     const data = collectConfigFromTabs();
     const changedKeys = Object.keys(data).filter(k =>
@@ -854,7 +872,7 @@ $('#save-config').onclick = async () => {
       // 仅重新应用依赖本次变动配置项的已启用补丁，不误触无关或实验性功能
       const activeInjects = PATCHES.filter(p => p.status?.enabled && affectedIds.has(p.meta.id));
       if (activeInjects.length > 0) {
-        label.textContent = '⏳ 同步已启用功能…';
+        label.textContent = '同步已启用功能…';
         toast('正在为相关已启用功能同步最新设置...', '');
         const failures = [];
         for (const p of activeInjects) {

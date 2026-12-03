@@ -220,7 +220,7 @@ class TestUiP0P1Fixes(unittest.TestCase):
         self.assertNotIn("var(--text)", self.html)
         self.assertNotIn("var(--primary", self.html)
         self.assertNotIn(".feature-head .btn { display: none; }", self.html)
-        self.assertIn('<div class="table-wrap">', self.html)
+        self.assertRegex(self.html, r'<div class="[^"]*\btable-wrap\b[^"]*">')
         self.assertIn("setupDrawerModal", self.script)
         self.assertIn("visibilitychange", self.script)
         self.assertIn("document.hidden", self.script)

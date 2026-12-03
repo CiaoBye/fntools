@@ -55,7 +55,6 @@ DEFAULT_UI_ASSET_LIMIT = 650
 UI_ASSET_CEILINGS: dict[str, int] = {
     "assets/icon-workbench.js": 1600,
     "assets/views.js": 980,
-    "assets/components.css": 860,
 }
 
 
@@ -437,6 +436,19 @@ class ArchitectureGuardsTest(unittest.TestCase):
             for js in js_files:
                 proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"node --check {js.relative_to(UI_DIR)} 失败:\n{proc.stderr}")
+
+    def test_ui_inline_styles_only_shrink(self) -> None:
+        """静态样式一律写进 CSS 类；index.html 与各脚本禁止新增内联 style，图标工作台的存量棘轮只减不增。"""
+        pattern = re.compile(r'style="|\.style\.|cssText')
+        ceilings = {"index.html": 0, "assets/icon-workbench.js": 15}
+        targets = [UI_DIR / "index.html", *sorted(ASSETS_DIR.glob("*.js"))]
+        violations = []
+        for path in targets:
+            rel = path.relative_to(UI_DIR).as_posix()
+            count = len(pattern.findall(path.read_text(encoding="utf-8")))
+            if count > ceilings.get(rel, 0):
+                violations.append(f"app/ui/{rel} 内联样式 {count} 处，超过上限 {ceilings.get(rel, 0)}（请改用 CSS 类）")
+        self.assertEqual(violations, [], "\n".join(violations))
 
     def test_code_watch_files_covers_all_server_modules(self) -> None:
         """core.env.CODE_WATCH_FILES 必须动态覆盖 server/ 下全部 Python 模块，避免 NAS 升级自愈漏检。"""

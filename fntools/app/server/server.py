@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import mimetypes
@@ -165,6 +166,28 @@ def _ui_asset_version() -> str:
         except OSError:
             continue
     return h.hexdigest()[:12]
+
+
+_IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
+_GZIP_MIN_BYTES = 1024
+_GZIP_CACHE: dict[str, bytes] = {}
+_GZIP_CACHE_LIMIT = 64
+
+
+def _compressible(ctype: str) -> bool:
+    base = ctype.split(";", 1)[0].strip()
+    return base.startswith("text/") or base in (
+        "application/javascript", "application/json", "image/svg+xml")
+
+
+def _gzip_cached(etag: str, payload: bytes) -> bytes:
+    """按 ETag（含 mtime、大小、指纹）缓存压缩结果，同一资源只压缩一次。"""
+    hit = _GZIP_CACHE.get(etag)
+    if hit is None:
+        if len(_GZIP_CACHE) >= _GZIP_CACHE_LIMIT:
+            _GZIP_CACHE.clear()
+        hit = _GZIP_CACHE[etag] = gzip.compress(payload, compresslevel=6, mtime=0)
+    return hit
 
 
 class _BodyTooLarge(Exception):
@@ -537,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ("/", ""):
                 self._static("index.html")
             else:
-                self._static(path.lstrip("/"))
+                self._static(path.lstrip("/"), query)
         except _BodyTooLarge:
             self.close_connection = True
             self.json(413, {"error": "请求体过大"})
@@ -566,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
         _routes.handle_webhook(self, method, path, sys.modules[__name__])
 
     # ---- 静态资源 -----------------------------------------------------------
-    def _static(self, rel: str) -> None:
+    def _static(self, rel: str, query: dict | None = None) -> None:
         if ".." in rel or rel.strip("/") == "config":
             return self.text(404 if rel.strip("/") == "config" else 400,
                              "not found" if rel.strip("/") == "config" else "bad path")
@@ -584,20 +607,26 @@ class Handler(BaseHTTPRequestHandler):
             ctype += "; charset=utf-8"
         file_stat = target.stat()
         asset_v = _ui_asset_version() if target.name == "index.html" else ""
+        gzip_ok = _compressible(ctype) and file_stat.st_size >= _GZIP_MIN_BYTES and \
+            "gzip" in (self.headers.get("Accept-Encoding") or "")
         etag = (f'"{int(file_stat.st_mtime)}-{file_stat.st_size}-{asset_v}"'
                 if asset_v else f'"{int(file_stat.st_mtime)}-{file_stat.st_size}"')
+        if gzip_ok:
+            etag = etag[:-1] + '-gz"'
+        # 带当前指纹的 /assets/*?v=… 内容寻址：指纹变化 URL 即变化，可永久缓存、免再校验。
+        immutable = (rel.startswith("assets/") and bool(query) and
+                     query.get("v") == _ui_asset_version())
+        cache_control = _IMMUTABLE_CACHE if immutable else "no-cache, must-revalidate"
+        extra = {"Cache-Control": cache_control, "ETag": etag, "Vary": "Accept-Encoding"}
         if self.headers.get("If-None-Match") == etag:
-            return self._send(304, b"", ctype, extra={
-                "Cache-Control": "no-cache, must-revalidate",
-                "ETag": etag,
-            })
+            return self._send(304, b"", ctype, extra=extra)
         payload = target.read_bytes()
         if asset_v and b"__ASSET_V__" in payload:
             payload = payload.replace(b"__ASSET_V__", asset_v.encode("ascii"))
-        self._send(200, payload, ctype, extra={
-            "Cache-Control": "no-cache, must-revalidate",
-            "ETag": etag,
-        })
+        if gzip_ok:
+            payload = _gzip_cached(etag, payload)
+            extra["Content-Encoding"] = "gzip"
+        self._send(200, payload, ctype, extra=extra)
 
 
 def make_server(port: int | None = None, host: str = "0.0.0.0") -> FnToolsHTTPServer:

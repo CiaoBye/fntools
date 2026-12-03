@@ -30,8 +30,8 @@ function showBackupPreview(id) {
     <div class="tool-content" tabindex="0" data-results></div>
     <div role="status" aria-live="polite" data-status></div>
     <div class="tool-footer">
-      <label class="hidden" data-force-wrap style="display:flex;align-items:center;gap:6px;margin-right:auto;font-size:12.5px;cursor:pointer">
-        <input type="checkbox" data-force style="width:auto">
+      <label class="hidden check-label" data-force-wrap>
+        <input type="checkbox" data-force>
         <span>强制回滚（跳过校验并覆盖）</span>
       </label>
       <button type="button" class="btn danger" data-commit disabled>执行回滚</button>
@@ -245,7 +245,7 @@ function showLyricsImportCandidates() {
       allEntries.push(...items, ...warnings);
       results.innerHTML = allEntries.length ? `<ul class="tool-results">${allEntries.map(item => `<li>
         <strong>${esc(item.title || '未命名曲目')}</strong>
-        <span class="badge ${item._kind === 'candidate' ? 'ok' : 'warn'}" style="margin-left:6px">${item._kind === 'candidate' ? '待补录' : '需处理'}</span>
+        <span class="badge ${item._kind === 'candidate' ? 'ok' : 'warn'}">${item._kind === 'candidate' ? '待补录' : '需处理'}</span>
         <div class="muted">${esc(item.audio_path)}</div>
         <div>${esc(item.lyric_path || item.reason)}</div>
       </li>`).join('')}</ul>` : '<p>没有待补录或需处理的曲目。</p>';
@@ -404,15 +404,15 @@ async function refreshDriftedMetadata(items, btn) {
     ];
     const summary = `基本标签已刷新 ${d.metadata_refreshed ?? d.refreshed ?? 0} / ${d.requested || 0} 个曲目，已更新 ${d.lyrics_updated || 0} 份歌词`;
     toast(summary + missed, problems.length ? 'err' : 'ok');
-    const panel = btn.closest('.card');
+    const panel = btn.closest('.drift-panel');
     panel.querySelector('[data-metadata-result]')?.remove();
     const result = document.createElement('div');
     result.dataset.metadataResult = '';
     result.setAttribute('role', 'status');
-    result.style.cssText = 'font-size:12.5px;line-height:1.6;max-height:180px;overflow:auto';
+    result.className = 'metadata-result';
     result.innerHTML = `<div>${esc(summary + missed)}</div>`
       + (problems.length ? `<details open><summary>有 ${esc(problems.length)} 个曲目未完整刷新</summary>`
-        + problems.map(p => `<div style="color:var(--warn)">${esc(p)}</div>`).join('') + '</details>' : '')
+        + problems.map(p => `<div class="warn-text">${esc(p)}</div>`).join('') + '</details>' : '')
       + ((d.metadata_refreshed ?? d.refreshed ?? 0) ? `<div class="muted">${d.lyrics_updated
           ? '刷新飞牛音乐页面并重新打开歌曲，可载入更新后的信息和歌词。'
           : '刷新飞牛音乐页面，可载入已更新的基本标签。'}</div>` : '');
@@ -444,7 +444,7 @@ function showMetadataDrift(data) {
   const stats = `检查 ${esc(data.checked)} 个文件（另有 ${esc(data.skipped)} 个未参与检查），`
     + `发现 <b>${esc(data.drifted)}</b> 个与库中不一致 · 耗时 ${esc((Number(data.elapsed_ms || 0) / 1000).toFixed(1))}s`;
   // 读不出标签的文件数必须显示：否则 ffprobe 缺失/全部读取失败时，
-  // 界面会显示「未发现差异 🎉」，把「工具没工作」伪装成「标签没问题」。
+  // 界面会显示「未发现差异」，把「工具没工作」伪装成「标签没问题」。
   const unreadable = data.unreadable || 0;
   const lyricIssues = data.lyric_issues || [];
   const lyricWarn = data.lyrics_available === false
@@ -452,7 +452,7 @@ function showMetadataDrift(data) {
     : (lyricIssues.length ? `<details open><summary>有 ${esc(lyricIssues.length)} 项歌词未完成检查</summary>`
       + lyricIssues.map(i => `<div class="muted">${esc(i.title || i.guid)}：${esc(i.error)}</div>`).join('') + '</details>' : '');
   const warn = (unreadable
-    ? `<div style="padding:10px 12px;border-radius:8px;background:var(--warn-subtle);border:1px solid var(--warn);color:var(--fg);font-size:12.5px">
+    ? `<div class="drift-warn">
          有 <b>${esc(unreadable)}</b> 个文件读不出内嵌标签（格式不支持 / 权限不足 / 文件损坏），
          它们<b>未参与比对</b>，所以「未发现差异」不代表这些文件没问题。
        </div>`
@@ -460,52 +460,51 @@ function showMetadataDrift(data) {
   const rows = items.map((it, index) => {
     const first = it.diffs[0];
     const extra = it.diffs.slice(1)
-      .map(d => `<div class="muted" style="font-size:12px;margin-top:2px">${esc(d.field)}：「${esc(d.db)}」→「${esc(d.file)}」</div>`)
+      .map(d => `<div class="muted drift-diff">${esc(d.field)}：「${esc(d.db)}」→「${esc(d.file)}」</div>`)
       .join('');
     return `<tr>
-      <td style="width:32px"><input type="checkbox" data-drift-index="${index}"
+      <td class="drift-check"><input type="checkbox" data-drift-index="${index}"
         aria-label="${esc('选择：' + it.title + '，' + it.path)}"></td>
       <td>
-        <div style="font-weight:600">${esc(it.title)}</div>
-        <div class="muted" style="font-size:11.5px;word-break:break-all">${esc(it.path)}</div>
+        <div class="drift-title">${esc(it.title)}</div>
+        <div class="muted drift-path">${esc(it.path)}</div>
         ${extra}
       </td>
-      <td style="white-space:nowrap">${esc(first.field)}</td>
+      <td class="nowrap">${esc(first.field)}</td>
       <td class="muted">${esc(first.db) || '<i>（空）</i>'}</td>
       <td><b>${esc(first.file) || '<i>（空）</i>'}</b></td>
     </tr>`;
   }).join('');
 
   const body = items.length
-    ? `<div style="overflow:auto;flex:1;border:1px solid var(--line);border-radius:8px">
-         <table style="margin:0">
-           <thead><tr><th><input type="checkbox" id="drift-select-all" aria-label="选择全部曲目"></th><th style="width:auto">曲目</th><th>字段</th><th>飞牛库里的值</th><th>文件里的值</th></tr></thead>
+    ? `<div class="drift-table">
+         <table>
+           <thead><tr><th><input type="checkbox" id="drift-select-all" aria-label="选择全部曲目"></th><th>曲目</th><th>字段</th><th>飞牛库里的值</th><th>文件里的值</th></tr></thead>
            <tbody>${rows}</tbody>
          </table>
        </div>`
-    : `<div style="padding:28px;text-align:center;color:var(--fg2)">
-         <div style="font-size:15px;margin-bottom:6px">未发现差异 🎉</div>
+    : `<div class="empty-state">
+         <b>未发现差异</b>
          <div class="muted">${data.full
             ? '在本次成功读取的标签与已有本地歌词中未发现差异；未完成的检查见上方提示。'
             : '默认检查比库记录更新的音频或歌词文件；若外部工具保留了修改时间，可点「全量检查」比对全部文件（约需几分钟）。'}</div>
        </div>`;
 
   const mask = document.createElement('div');
-  mask.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:999;'
-    + 'display:flex;align-items:center;justify-content:center;padding:24px';
+  mask.className = 'confirm-mask';
   mask.innerHTML = `
-    <div class="card" style="max-width:920px;width:100%;max-height:82vh;margin:0;display:flex;flex-direction:column;gap:12px">
+    <div class="confirm-panel drift-panel">
       <div>
-        <h2 style="margin:0 0 4px"><span class="icon">🔍</span> 元数据差异检测</h2>
-        <div class="desc" style="margin:0">对比文件标签、已有内嵌及外置歌词与飞牛音乐库里的值。</div>
+        <h3>元数据差异检测</h3>
+        <div class="desc">对比文件标签、已有内嵌及外置歌词与飞牛音乐库里的值。</div>
       </div>
       <div class="muted">${stats}${data.full ? ' · 全量模式' : ''}</div>
       ${warn}
       ${body}
-      <div class="muted" style="line-height:1.6">
+      <div class="muted drift-note">
         飞牛的「扫描音乐库」不会重新解析已入库的文件，所以这些差异<b>点多少次扫描都不会消失</b>。
       </div>
-      <div class="row" style="justify-content:flex-end">
+      <div class="row drift-actions">
         ${items.length ? '<button class="btn primary" id="drift-refresh" disabled>刷新选中曲目（0）</button>' : ''}
         ${data.full ? '' : '<button class="btn ghost" id="drift-full">全量检查</button>'}
         <button class="btn ghost" id="drift-close">关闭</button>

@@ -353,7 +353,7 @@ function renderPatchGroup() {
     vis.some(p => p.meta.default_enabled && p.status?.available);
   $('#recommend-banner').classList.toggle('hidden', !firstUse);
   const main = items.filter(p => !isExperimentalPatch(p)), exp = items.filter(isExperimentalPatch);
-  const list = (xs) => `<div class="feature-list">${xs.map(featureRow).join('')}</div>`;
+  const list = (xs) => `<div class="feature-list panel">${xs.map(featureRow).join('')}</div>`;
   $('#patch-list').innerHTML = (main.length ? list(main) : '') + (exp.length
     ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span>
         <span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}`
