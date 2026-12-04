@@ -43,8 +43,9 @@ fntools/
 │   │   ├── bin/fntools         # 命令行工具
 │   │   ├── server.py           # HTTP 服务外壳与生命周期管理
 │   │   ├── server_auth.py      # 会话、管理员令牌与 CSRF 防护
+│   │   ├── server_lifecycle.py # HTTP 排空与常驻 Worker 协调
 │   │   └── server_routes.py    # REST API 与统一预览路由分发
-│   └── ui/                     # 零构建前端面板（薄 index.html + assets/ 10 个原生 CSS/JS + 独立注入脚本）
+│   └── ui/                     # 零构建前端面板（薄 index.html + assets/ 11 个原生 CSS/JS + 独立注入脚本）
 ├── tools/
 │   ├── deploy.sh               # 一键：同步 → NAS 全量测试 → 打包校验 → 下载（加 --install 自动升级安装）
 │   ├── test_local.py           # 本地并行运行全部 Python 测试套件
@@ -52,7 +53,7 @@ fntools/
 └── tests/                      # 57 套 Python 回归（含架构防回归守卫）+ 生命周期 Shell + Node 前端校验
 ```
 
-> 详细架构分层、状态所有权与决策记录见 [docs/architecture/ARCHITECTURE_MAP.md](docs/architecture/ARCHITECTURE_MAP.md) 与 [ADR.md](docs/architecture/ADR.md)。  
+> 架构约束由 [test_architecture_guards.py](fntools/tests/test_architecture_guards.py) 自动守卫，外部系统实测边界见 [AGENTS.md](AGENTS.md)。  
 > 开发调试时 `python3 server.py` 会在本地起服务；发布打包走 `bash tools/deploy.sh --verify`，需要一步自动升级安装到 NAS 时直接运行 `bash tools/deploy.sh --install`。
 
 ---
@@ -511,8 +512,7 @@ python3 tests/test_architecture_guards.py
 
 ## 已知限制
 
-- **Emby 海报同步已在真实环境跑通单条闭环**（《一战再战》下载 → 上传 → 保存 → 页面刷新验证，
-  见[修复记录](docs/repair-2026-09-17.md#最终真实页面闭环验收)），但**全量轮询与
+- **Emby 海报同步已在真实环境跑通单条闭环**（《一战再战》下载 → 上传 → 保存 → 页面刷新验证），但**全量轮询与
   Backdrop / Logo 两种图片类型尚未实机验收**，首次使用请先点「预演」。
 - 影视的 `saveEditDetail` 请求体是**照抄现有字段再覆盖图片**的方式，
   若影视版本变更了字段结构，可能需要调整（日志会记录失败原因）。

@@ -13,6 +13,11 @@
   8. core.env.CODE_WATCH_FILES 全量覆盖 server/**/*.py
   9. tests/test_*.py 全部登记在 tools/deploy.sh
  10. danmaku_overlay.js 与 clients/media.py 签名密钥同步
+ 11. 服务端零未授权第三方依赖（仅标准库 + requests）
+ 12. 全局锁序运行时强制（OPERATIONS -> music_write -> STATE）
+ 13. 外部注入脚本单文件自包含（零 import/export/require）与仓库文档链接有效
+ 14. 禁止在全局锁或同步锁临界区内执行外部图片下载（防慢外网阻塞锁）
+ 15. server_routes 禁止在已有 list_records() 时无参重复调用 active_backup_owners()
 """
 
 from __future__ import annotations
@@ -142,6 +147,15 @@ def _tarjan_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
     return cycles
 
 
+def _is_server_entry_module(target: str) -> bool:
+    root = target.split(".", 1)[0]
+    return root == "server" or root.startswith("server_")
+
+
+def _is_server_entry_rel(rel: str) -> bool:
+    return "/" not in rel and (rel == "server.py" or rel.startswith("server_"))
+
+
 class ArchitectureGuardsTest(unittest.TestCase):
     def test_layer_boundaries_no_upward_imports(self) -> None:
         """禁止向下层反向依赖：core 不得依赖 clients/patches/server；clients 不得依赖 patches/server；patches 不得依赖 server*。"""
@@ -171,20 +185,20 @@ class ArchitectureGuardsTest(unittest.TestCase):
                             continue
                         if target == "clients" or target.startswith("clients.") \
                                 or target == "patches" or target.startswith("patches.") \
-                                or target in ("server", "server_auth", "server_routes"):
+                                or _is_server_entry_module(target):
                             violations.append(
                                 f"{rel}:{node.lineno} 违规向上导入 `{target}`"
                                 "（core 层必须零向上依赖，请通过依赖注入回调或上移业务至 patches/_<domain>/ 解决）"
                             )
                     elif layer == "clients":
                         if target == "patches" or target.startswith("patches.") \
-                                or target in ("server", "server_auth", "server_routes"):
+                                or _is_server_entry_module(target):
                             violations.append(
                                 f"{rel}:{node.lineno} 违规向上导入 `{target}`"
                                 "（clients 层不得依赖 patches 或 server*）"
                             )
                     elif layer == "patches":
-                        if target in ("server", "server_auth", "server_routes"):
+                        if _is_server_entry_module(target):
                             violations.append(
                                 f"{rel}:{node.lineno} 违规向上导入 `{target}`"
                                 "（patches 层不得反向导入 server* 入口层）"
@@ -303,7 +317,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
                 if isinstance(node, ast.ImportFrom):
                     mod_name = node.module or ""
                     imported_names = {a.name for a in node.names}
-                    if rel in ("server.py", "server_auth.py", "server_routes.py") \
+                    if _is_server_entry_rel(rel) \
                             and mod_name in ("core.store", "store"):
                         bad = sorted(imported_names & forbidden_store_privates)
                         if bad:
@@ -323,7 +337,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
                             violations.append(
                                 f"{rel}:{node.lineno} 禁止使用 BackupManager.__new__（请改用 BackupManager.for_record(record)）"
                             )
-                    if rel in ("server.py", "server_auth.py", "server_routes.py"):
+                    if _is_server_entry_rel(rel):
                         if node.attr in forbidden_store_privates and isinstance(node.value, ast.Name) \
                                 and node.value.id in ("store", "_store"):
                             violations.append(
@@ -499,6 +513,160 @@ class ArchitectureGuardsTest(unittest.TestCase):
         a, b = EmbyPosterSync(), EmbyPosterSync()
         self.assertIsNot(a._webhook_queue, b._webhook_queue)
         self.assertIsNot(a._worker_lock, b._worker_lock)
+
+    def test_no_unauthorized_third_party_imports(self) -> None:
+        """后端运行时仅允许 Python 标准库、requests 及本仓内部模块，禁止引入未授权第三方依赖。"""
+        local_roots = {"core", "clients", "patches"}
+        for p in SERVER_DIR.iterdir():
+            if p.is_file() and p.suffix == ".py":
+                local_roots.add(p.stem)
+        allowed = set(sys.stdlib_module_names) | {"requests"} | local_roots
+        violations: list[str] = []
+        for rel, path in _iter_server_py():
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top not in allowed:
+                            violations.append(f"{rel}:{node.lineno} 禁止引入未授权第三方依赖 `{alias.name}`")
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top not in allowed:
+                        violations.append(f"{rel}:{node.lineno} 禁止引入未授权第三方依赖 `{node.module}`")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_lock_order_hierarchy_enforced(self) -> None:
+        """全局锁序 OPERATIONS -> _music_write_lock -> STATE 必须由运行时强制校验，防止 ABBA 死锁。"""
+        from core import locking
+        from patches import music_artist_enhancer as mae
+
+        # 合法顺序 + 可重入嵌套
+        with locking.OPERATIONS:
+            with locking.OPERATIONS:
+                with mae._music_write_lock:
+                    with mae._music_write_lock:
+                        with locking.STATE:
+                            with locking.STATE:
+                                pass
+
+        # 反向获取均须立即抛出 LockOrderError
+        with locking.STATE:
+            with self.assertRaises(locking.LockOrderError):
+                with locking.OPERATIONS:
+                    pass
+            with self.assertRaises(locking.LockOrderError):
+                with mae._music_write_lock:
+                    pass
+
+        with mae._music_write_lock:
+            with self.assertRaises(locking.LockOrderError):
+                with locking.OPERATIONS:
+                    pass
+
+    def test_injected_scripts_self_contained(self) -> None:
+        """外部注入脚本（music_enhancer.js / danmaku_overlay.js）必须保持单文件自包含、零外部模块依赖。"""
+        mod_re = re.compile(r"^\s*(?:import\s+.+\s+from\s+|export\s+(?:default|const|let|var|function|class)\b)", re.M)
+        req_re = re.compile(r"\brequire\s*\(")
+        violations: list[str] = []
+        for name in ("music_enhancer.js", "danmaku_overlay.js"):
+            text = (UI_DIR / name).read_text(encoding="utf-8")
+            if mod_re.search(text):
+                violations.append(f"app/ui/{name} 包含 ES 模块 import/export 语法（外部注入脚本必须自包含）")
+            if req_re.search(text):
+                violations.append(f"app/ui/{name} 包含 CommonJS require() 调用（外部注入脚本必须自包含）")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_repo_packaging_and_readme_links_clean(self) -> None:
+        """校验 Git 仓库态不追踪二进制 fntools.fpk，且 README.md 相对路径链接全部指向现存文件。"""
+        repo_root = ROOT.parent
+        readme = repo_root / "README.md"
+        if readme.is_file():
+            text = readme.read_text(encoding="utf-8")
+            broken: list[str] = []
+            for target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", text):
+                if target.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                rel_path = target.split("#", 1)[0].strip()
+                if rel_path and not (repo_root / rel_path).exists():
+                    broken.append(target)
+            self.assertEqual(broken, [], f"README.md 存在失效相对链接: {broken}")
+
+        if (repo_root / ".git").exists():
+            gitignore = repo_root / ".gitignore"
+            self.assertTrue(gitignore.is_file() and "fntools.fpk" in gitignore.read_text(encoding="utf-8"),
+                            ".gitignore 必须忽略二进制发布产物 fntools.fpk")
+            git = shutil.which("git")
+            if git:
+                proc = subprocess.run(
+                    [git, "ls-files", "fntools.fpk"],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.stdout.strip(), "", "fntools.fpk 不应由 Git 追踪（改由 GitHub Releases 分发）")
+
+    def test_no_external_download_under_locks(self) -> None:
+        """禁止在全局锁或补丁同步锁的 with 块内调用 secure_download 外部下载，避免慢外网阻塞锁或引发状态码混淆。"""
+        lock_names = {
+            "OPERATIONS", "STATE", "STATE_LOCK",
+            "_music_write_lock", "_webhook_lock", "_worker_lock", "_sync_lock",
+        }
+        download_funcs = {"download_image", "download_raster_image"}
+        violations: list[str] = []
+
+        def _is_guarded_lock(expr: ast.AST) -> str | None:
+            if isinstance(expr, ast.Name) and expr.id in lock_names:
+                return expr.id
+            if isinstance(expr, ast.Attribute) and expr.attr in lock_names:
+                return expr.attr
+            if isinstance(expr, ast.IfExp):
+                return _is_guarded_lock(expr.body) or _is_guarded_lock(expr.orelse)
+            return None
+
+        for rel, path in _iter_server_py():
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.With):
+                    continue
+                held = [n for item in node.items if (n := _is_guarded_lock(item.context_expr))]
+                if not held:
+                    continue
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        fn = sub.func
+                        name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                        if name in download_funcs:
+                            violations.append(
+                                f"{rel}:{sub.lineno} 禁止在锁 {held} 临界区内调用外部下载 `{name}`（请先在锁外完成下载与校验）"
+                            )
+
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_server_routes_no_redundant_backup_scan(self) -> None:
+        """server_routes.py 同一函数中若已调用 list_records()，调用 active_backup_owners() 时必须复用该列表避免二次扫盘。"""
+        path = SERVER_DIR / "server_routes.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        violations: list[str] = []
+        for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+            calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+            has_list = any(
+                (isinstance(c.func, ast.Attribute) and c.func.attr == "list_records")
+                or (isinstance(c.func, ast.Name) and c.func.id == "list_records")
+                for c in calls
+            )
+            if not has_list:
+                continue
+            for c in calls:
+                is_owners = (
+                    (isinstance(c.func, ast.Attribute) and c.func.attr == "active_backup_owners")
+                    or (isinstance(c.func, ast.Name) and c.func.id == "active_backup_owners")
+                )
+                if is_owners and not c.args and not c.keywords:
+                    violations.append(
+                        f"server_routes.py:{c.lineno} 函数 `{fn.name}` 已调用 list_records()，应传入 records 避免重复扫盘"
+                    )
+        self.assertEqual(violations, [], "\n".join(violations))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from clients import secure_download as _secure_download
 from core import backup as _backup
 from core import env as _env
 from core import fs as _fs
+from core import locking as _locking
 from core import log as _log
 from core import store as _store
 from core.backup import BackupManager
@@ -57,7 +58,7 @@ from patches._music.online_search import (
 from .music_lyrics_refresh import LocalLyricsStore, LyricsRefreshError
 
 logger = logging.getLogger("FnTools.MusicArtistEnhancer")
-_music_write_lock = threading.RLock()
+_music_write_lock = _locking.OrderedRLock("music_write", rank=_locking.RANK_MUSIC_WRITE)
 
 # 重量级只读扫描（全库 stat + 每请求 8 路 ffprobe）的全局互斥与短时缓存
 _heavy_scan_lock = threading.Lock()

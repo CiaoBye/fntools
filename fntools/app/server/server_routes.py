@@ -288,14 +288,15 @@ def handle_config(h: Any, method: str, query: dict, srv: Any) -> None:
 
 def handle_backups(h: Any, method: str, path: str, srv: Any) -> bool:
     if path == "/api/backups" and method == "GET":
-        owners = _backup.active_backup_owners()
+        records = _backup.list_records()
+        owners = _backup.active_backup_owners(records)
         recs = [{
             "backup_id": r.backup_id, "patch_id": r.patch_id,
             "created_at": r.created_at, "reason": r.reason,
             "items": len(r.items), "applied": r.applied, "reverted": r.reverted,
             "phase": r.phase, "applied_at": r.applied_at, "reverted_at": r.reverted_at,
             "in_use_by": None if r.reverted else owners.get(r.backup_id),
-        } for r in _backup.list_records()]
+        } for r in records]
         h.json(200, {"backups": recs})
         return True
 

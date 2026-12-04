@@ -1,6 +1,6 @@
 """飞牛影视（trim.media）客户端。
 
-逆向得到的接口约定（见项目 docs/ 中的调研记录）：
+逆向实测得到的接口约定：
 
 * 请求签名（所有 /v/api/v1/* 接口）
       raw   = [SECRET, pathname, nonce, timestamp, md5(payload), api_key].join("_")
