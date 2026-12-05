@@ -57,12 +57,11 @@ class TestUiP0P1Fixes(unittest.TestCase):
 
     def test_h7_secret_fields_never_backfill_mask(self):
         self.assertIn("SECRET_FIELDS", self.script)
-        self.assertIn("'danmaku_url'", self.script)
+        self.assertNotIn("'danmaku_url'", self.script)
         self.assertIn("function syncSecretInput", self.script)
         self.assertIn('data-clear-secret="emby_token"', self.html)
         self.assertIn('data-clear-secret="tmdb_token"', self.html)
         self.assertIn('data-clear-secret="fanart_token"', self.html)
-        self.assertIn("未登录访客亦可读", self.script)
         sync_fn = re.search(r"function syncSecretInput\(el\)\s*\{([\s\S]*?)\n\}", self.script)
         self.assertIsNotNone(sync_fn)
         self.assertIn("el.value = ''", sync_fn.group(1))

@@ -40,7 +40,6 @@ from core import docker_web_mount  # noqa: E402
 from core import patch as patch_mod  # noqa: E402
 from core import store as store_mod  # noqa: E402
 from patches import compose_icons as ci_mod  # noqa: E402
-from patches import danmaku as danmaku_mod  # noqa: E402
 from patches import docker_icon_manager as dim_mod  # noqa: E402
 from patches import emby_poster_sync as eps_mod  # noqa: E402
 from patches import music_artist_enhancer as mae_mod  # noqa: E402
@@ -198,49 +197,70 @@ class BatchASecurityBackupAndLifecycleTests(unittest.TestCase):
             self.assertFalse(t2.is_alive(), "检测到补丁启停锁死锁")
             self.assertEqual(errors, [])
 
-    def test_p1_7_danmaku_enable_A_partial_upgrade_reapply_B_disable_leaves_no_A_token(self):
-        tmp = Path(tempfile.mkdtemp(prefix="fntools-v096-dm-"))
+    def test_p1_7_multifile_enable_A_partial_upgrade_reapply_B_disable_leaves_no_A_token(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fntools-v096-mf-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         web = tmp / "static"
         static_sub = web / "static"
         static_sub.mkdir(parents=True)
         index_html = web / "index.html"
         index_html.write_text("<html><head></head><body>v1</body></html>", encoding="utf-8")
+        cfg_json = static_sub / "custom.json"
+        js_file = static_sub / "custom.js"
+
+        class MultiFileUpgradePatch(patch_mod.Patch):
+            meta = patch_mod.PatchMeta(id="test-p1-7-multifile", name="测试部分升级合并", mode="inject")
+
+            def apply(self, ctx):
+                ctx.write(js_file, "// custom script\n")
+                ctx.write(cfg_json, json.dumps({"endpoint": ctx.settings["endpoint"]}))
+                html = index_html.read_text(encoding="utf-8")
+                if "<!-- M -->" not in html:
+                    ctx.write(index_html, html.replace("</body>", "<!-- M --></body>"))
+                return patch_mod.ApplyResult(ok=True, message="ok")
+
+            def revert(self, ctx):
+                if index_html.is_file():
+                    html = index_html.read_text(encoding="utf-8").replace("<!-- M -->", "")
+                    backup_mod.atomic_write(index_html, html)
+                return patch_mod.ApplyResult(ok=True, message="ok")
+
+            def rollback_drift_filter(self, ctx):
+                html = index_html.read_text(encoding="utf-8")
+                if "<!-- M -->" not in html:
+                    loc = index_html.parent.resolve() / index_html.name
+                    return lambda _item, path: (path.parent.resolve() / path.name) == loc
+                return None
 
         cfg = store_mod.Store(tmp / "config.json", {
-            danmaku_mod.URL_KEY: "https://a.example.com/secret-token-A",
+            "endpoint": "https://a.example.com/secret-token-A",
         })
         state = store_mod.Store(tmp / "state.json", {"patches": {}})
-        dm = danmaku_mod.DanmakuPatch()
+        tp = MultiFileUpgradePatch()
 
-        with patch.object(danmaku_mod, "WEB_HTML_CANDIDATES", (str(index_html),)), \
-             patch.object(backup_mod.env, "BACKUP_DIR", tmp / "backups"), \
+        with patch.object(backup_mod.env, "BACKUP_DIR", tmp / "backups"), \
              patch.object(patch_mod._store, "STATE", state), \
              patch.object(patch_mod._store, "CONFIG", cfg), \
-             patch.object(danmaku_mod._store, "CONFIG", cfg), \
-             patch.object(danmaku_mod._store, "STATE", state), \
              patch.object(store_mod, "STATE", state), \
              patch.object(store_mod, "CONFIG", cfg):
             # 1. 启用 A
-            r1 = patch_mod.enable(dm)
+            r1 = patch_mod.enable(tp)
             self.assertTrue(r1.ok, r1.message)
-            cfg_json = static_sub / danmaku_mod.CONFIG_NAME
-            js_file = static_sub / danmaku_mod.SCRIPT_NAME
             self.assertIn("secret-token-A", cfg_json.read_text(encoding="utf-8"))
 
-            # 2. 模拟官方局部升级：仅覆写 index.html，fntools-danmaku.json 仍在磁盘
+            # 2. 模拟官方局部升级：仅覆写 index.html，custom.json 仍在磁盘
             index_html.write_text("<html><head></head><body>upgraded-v2</body></html>", encoding="utf-8")
 
             # 3. 切换地址到 B 并重新应用
-            cfg.set(danmaku_mod.URL_KEY, "https://b.example.com/secret-token-B")
-            r2 = patch_mod.enable(dm)
+            cfg.set("endpoint", "https://b.example.com/secret-token-B")
+            r2 = patch_mod.enable(tp)
             self.assertTrue(r2.ok, r2.message)
             self.assertIn("secret-token-B", cfg_json.read_text(encoding="utf-8"))
 
             # 4. 停用：绝不能复活含 A 令牌的静态 JSON，且应恢复升级后的 v2 index.html
-            r3 = patch_mod.disable(dm)
+            r3 = patch_mod.disable(tp)
             self.assertTrue(r3.ok, r3.message)
-            self.assertFalse(cfg_json.exists(), "停用后复活了旧的 fntools-danmaku.json")
+            self.assertFalse(cfg_json.exists(), "停用后复活了旧的 custom.json")
             self.assertFalse(js_file.exists())
             self.assertEqual(index_html.read_text(encoding="utf-8"),
                              "<html><head></head><body>upgraded-v2</body></html>")

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "server"))
 
 from patches.hide_no_avatar_actors import (
     BH_ANCHOR,
+    RU_ANCHOR,
     UH_ANCHOR,
     MARKER,
     HideNoAvatarActors,
@@ -74,14 +75,40 @@ class HideNoAvatarActorsTests(unittest.TestCase):
         restored, _ = restore_hide_actors_injection(t2)
         self.assertEqual(restored, FIXTURE_TEXT)
 
-    def test_film_098_1_actor_anchor_roundtrip(self):
-        fixture = FIXTURE_TEXT.replace(BH_ANCHOR, UH_ANCHOR)
-        transformed, count = prepare_hide_actors_transform(fixture)
-        self.assertEqual(count, 1)
-        self.assertIn("n=(0,G.useMemo)", transformed)
-        restored, restored_count = restore_hide_actors_injection(transformed)
-        self.assertEqual(restored_count, 1)
-        self.assertEqual(restored, fixture)
+    def test_film_098_1_and_099_actor_anchors_roundtrip(self):
+        for anchor, react in ((UH_ANCHOR, "G"), (RU_ANCHOR, "W")):
+            with self.subTest(react=react):
+                fixture = FIXTURE_TEXT.replace(BH_ANCHOR, anchor)
+                transformed, count = prepare_hide_actors_transform(fixture)
+                self.assertEqual(count, 1)
+                self.assertIn(f"n=(0,{react}.useMemo)", transformed)
+                restored, restored_count = restore_hide_actors_injection(transformed)
+                self.assertEqual(restored_count, 1)
+                self.assertEqual(restored, fixture)
+
+    def test_node_execution_099_ze_director_enum(self):
+        if not self.has_node:
+            self.skipTest("node 不可用")
+        fixture = FIXTURE_TEXT.replace(BH_ANCHOR, RU_ANCHOR).replace("(0,q.", "(0,W.")
+        script = f"""
+        let W = {{ useMemo: (fn, deps) => fn(), useRef: () => ({{ current: null }}) }};
+        let ze = {{ Actor: "Actor", Director: "Director", Writer: "Writer" }};
+        let l = () => ({{ t: x => x }});
+        let u = () => ({{ state: null }});
+        let J = {{ jsx: (tag, props) => props }};
+        var rU;
+        {prepare_hide_actors_transform(fixture, filter_crew=False)[0]}
+        let testPersons = [
+            {{ name: "A1", profilePath: "/a1.jpg", job: "Actor" }},
+            {{ name: "A2", profilePath: "", job: "Actor" }},
+            {{ name: "D1", profilePath: "", job: ze.Director }},
+            {{ name: "W1", profilePath: "", job: "Writer" }}
+        ];
+        console.log(JSON.stringify(rU({{ persons: testPersons }}).children));
+        """
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(json.loads(proc.stdout.strip()), ["A1", "D1"])
 
     def test_invalid_structure_raises(self):
         with self.assertRaisesRegex(ValueError, "结构发生变化"):

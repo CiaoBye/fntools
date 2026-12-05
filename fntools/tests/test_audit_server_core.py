@@ -631,7 +631,7 @@ class EndpointTests(unittest.TestCase):
                                    reverted_at="")
         h = handler(path="/api/backups")
         state = {"patches": {"poster-search-all-langs": {"backup_id": "rec-1"},
-                             "danmaku": {"backup_id": "rec-3"}, "x": "bad"}}
+                             "hide-no-avatar-actors": {"backup_id": "rec-3"}, "x": "bad"}}
         with patch.object(server._backup, "list_records",
                           return_value=[rec("rec-1"), rec("rec-2"), rec("rec-3", reverted=True)]), \
              patch.object(server._store.STATE, "get", side_effect=lambda k, d=None: state.get(k, d)):

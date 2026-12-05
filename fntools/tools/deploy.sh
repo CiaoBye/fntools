@@ -138,7 +138,6 @@ run_test "原生云端"   "python3 tests/test_fn_cloud.py"
 run_test "旧注入恢复" "python3 tests/test_poster_search.py"
 run_test "跨源与脱敏" "python3 tests/test_poster_cors.py"
 run_test "无头像演员" "python3 tests/test_hide_no_avatar_actors.py"
-run_test "影视弹幕" "python3 tests/test_danmaku.py"
 run_test "音乐封面增强" "python3 tests/test_music_artist_enhancer.py"
 run_test "元数据差异"   "python3 tests/test_music_metadata_drift.py"
 run_test "歌词安全刷新" "python3 tests/test_music_lyrics_refresh.py"
@@ -178,7 +177,7 @@ run_test "v0.9.5 审计专项回归" "python3 tests/test_audit_v095_fixes.py"
 run_test "v0.9.6 二审专项回归" "python3 tests/test_audit_v096_fixes.py"
 run_test "架构防回归守卫" "python3 tests/test_architecture_guards.py"
 if ssh "$HOST" "command -v node >/dev/null 2>&1"; then
-    for cjs in tests/danmaku_overlay_check.cjs tests/docker_web_patch_check.cjs; do
+    for cjs in tests/docker_web_patch_check.cjs; do
         if out=$(ssh "$HOST" "cd '${REMOTE_DIR}' && node '${cjs}' 2>&1"); then
             ok "Node 校验 ${cjs##*/}"
         else

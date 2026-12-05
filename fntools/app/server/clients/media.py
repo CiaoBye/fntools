@@ -57,7 +57,7 @@ API_BASE_V2 = "/v/api/v2"
 # 不带就一律返回含糊的 "Invalid Params"，非常难查。
 CLIENT_HEADERS = {
     "X-Trim-Client": "web",
-    "X-Trim-Client-Version": "629",
+    "X-Trim-Client-Version": "640",
 }
 
 

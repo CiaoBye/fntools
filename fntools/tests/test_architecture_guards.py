@@ -12,12 +12,11 @@
   7. 前端静态资产完整性、?v=__ASSET_V__ 版本占位、#boot-mask 防白屏与 JS 语法检查
   8. core.env.CODE_WATCH_FILES 全量覆盖 server/**/*.py
   9. tests/test_*.py 全部登记在 tools/deploy.sh
- 10. danmaku_overlay.js 与 clients/media.py 签名密钥同步
- 11. 服务端零未授权第三方依赖（仅标准库 + requests）
- 12. 全局锁序运行时强制（OPERATIONS -> music_write -> STATE）
- 13. 外部注入脚本单文件自包含（零 import/export/require）与仓库文档链接有效
- 14. 禁止在全局锁或同步锁临界区内执行外部图片下载（防慢外网阻塞锁）
- 15. server_routes 禁止在已有 list_records() 时无参重复调用 active_backup_owners()
+ 10. 服务端零未授权第三方依赖（仅标准库 + requests）
+ 11. 全局锁序运行时强制（OPERATIONS -> music_write -> STATE）
+ 12. 外部注入脚本单文件自包含（零 import/export/require）与仓库文档链接有效
+ 13. 禁止在全局锁或同步锁临界区内执行外部图片下载（防慢外网阻塞锁）
+ 14. server_routes 禁止在已有 list_records() 时无参重复调用 active_backup_owners()
 """
 
 from __future__ import annotations
@@ -285,6 +284,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
             for retired, desc in (
                 ("sync_images", "僵尸配置键 sync_images"),
                 ("media_host", "已下线遗留配置键 media_host（请统一使用 media_base）"),
+                ("danmaku_url", "已下线配置键 danmaku_url"),
                 ("/upload-test", "已彻底下线路由 /upload-test"),
             ):
                 if f'"{retired}"' in text or f"'{retired}'" in text:
@@ -408,7 +408,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
                     f"app/ui/{rel} 达 {lines} 行，超过棘轮上限 {limit} 行（请按视图/领域继续拆分）"
                 )
 
-        for name, limit in (("music_enhancer.js", 2400), ("danmaku_overlay.js", 650)):
+        for name, limit in (("music_enhancer.js", 2400),):
             lines = len((UI_DIR / name).read_text(encoding="utf-8").splitlines())
             if lines > limit:
                 violations.append(f"app/ui/{name} 达 {lines} 行，超过棘轮上限 {limit} 行")
@@ -446,7 +446,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
 
         node = shutil.which("node")
         if node:
-            js_files = sorted([*ASSETS_DIR.glob("*.js"), UI_DIR / "danmaku_overlay.js", UI_DIR / "music_enhancer.js"])
+            js_files = sorted([*ASSETS_DIR.glob("*.js"), UI_DIR / "music_enhancer.js"])
             for js in js_files:
                 proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"node --check {js.relative_to(UI_DIR)} 失败:\n{proc.stderr}")
@@ -481,21 +481,6 @@ class ArchitectureGuardsTest(unittest.TestCase):
             if not re.search(rf'^\s*run_test\s+.*tests/{re.escape(p.name)}\b', deploy_text, re.M)
         ]
         self.assertEqual(missing, [], f"以下测试套件未以 run_test 登记在 tools/deploy.sh: {missing}")
-
-    def test_danmaku_and_media_signing_key_in_sync(self) -> None:
-        """飞牛影视签名密钥在 clients/media.py 与 danmaku_overlay.js 之间保持一致（PD-04 防漂移守卫）。"""
-        media_text = (SERVER_DIR / "clients" / "media.py").read_text(encoding="utf-8")
-        dm_text = (UI_DIR / "danmaku_overlay.js").read_text(encoding="utf-8")
-        m_py = re.search(r'^SIGN_SECRET\s*=\s*["\']([^"\']+)["\']', media_text, re.M)
-        m_js = re.search(r"var\s+SIGN_SECRET\s*=\s*['\"]([^'\"]+)['\"]", dm_text)
-        self.assertIsNotNone(m_py, "未在 clients/media.py 中找到 SIGN_SECRET 定义")
-        self.assertIsNotNone(m_js, "未在 danmaku_overlay.js 中找到 SIGN_SECRET 定义")
-        self.assertEqual(
-            m_py.group(1),
-            m_js.group(1),
-            "clients/media.py 与 app/ui/danmaku_overlay.js 的 SIGN_SECRET 不一致，请同步更新",
-        )
-
 
     def test_sync_patches_use_instance_worker_state(self) -> None:
         """EmbyPosterSync / LibraryCoverSync 后台线程与队列状态必须为实例级，禁止退回类级共享可变状态（PD-06）。"""
@@ -565,11 +550,11 @@ class ArchitectureGuardsTest(unittest.TestCase):
                     pass
 
     def test_injected_scripts_self_contained(self) -> None:
-        """外部注入脚本（music_enhancer.js / danmaku_overlay.js）必须保持单文件自包含、零外部模块依赖。"""
+        """外部注入脚本（music_enhancer.js）必须保持单文件自包含、零外部模块依赖。"""
         mod_re = re.compile(r"^\s*(?:import\s+.+\s+from\s+|export\s+(?:default|const|let|var|function|class)\b)", re.M)
         req_re = re.compile(r"\brequire\s*\(")
         violations: list[str] = []
-        for name in ("music_enhancer.js", "danmaku_overlay.js"):
+        for name in ("music_enhancer.js",):
             text = (UI_DIR / name).read_text(encoding="utf-8")
             if mod_re.search(text):
                 violations.append(f"app/ui/{name} 包含 ES 模块 import/export 语法（外部注入脚本必须自包含）")

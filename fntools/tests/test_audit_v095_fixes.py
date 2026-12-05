@@ -36,7 +36,6 @@ from core import docker_web_mount  # noqa: E402
 from core import env as env_mod  # noqa: E402
 from core import patch as patch_mod  # noqa: E402
 from core import store as store_mod  # noqa: E402
-from patches import danmaku as danmaku_mod  # noqa: E402
 from patches import docker_icon_manager as dim_mod  # noqa: E402
 from patches import emby_poster_sync as eps_mod  # noqa: E402
 from patches import music_artist_enhancer as mae_mod  # noqa: E402
@@ -250,7 +249,7 @@ class LyricsLockIsolationTests(unittest.TestCase):
         self.assertEqual(unlocked_during_backup, [True])
 
 
-class DanmakuMergeAndMarkerTests(unittest.TestCase):
+class MultiFileMergeAndMarkerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fntools-v095-dm-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -273,46 +272,57 @@ class DanmakuMergeAndMarkerTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_danmaku_enable_A_reapply_B_disable_does_not_resurrect_token_A(self):
+    def test_multifile_enable_A_reapply_B_disable_does_not_resurrect_A(self):
+        class MultiFileTestPatch(patch_mod.Patch):
+            meta = patch_mod.PatchMeta(id="test-multifile-merge", name="测试合并", mode="inject")
+
+            def apply(self, ctx):
+                cfg_file = Path(ctx.settings["cfg_file"])
+                js_file = Path(ctx.settings["js_file"])
+                html_file = Path(ctx.settings["media_web_html"])
+                ctx.write(js_file, "// test script\n")
+                ctx.write(cfg_file, json.dumps({"endpoint": ctx.settings["endpoint"]}))
+                html = html_file.read_text(encoding="utf-8")
+                ctx.write(html_file, html.replace("</body>", "<!-- m --></body>"))
+                return patch_mod.ApplyResult(ok=True, message="ok")
+
+            def revert(self, ctx):
+                html_file = Path(ctx.settings["media_web_html"])
+                html_file.write_text(html_file.read_text(encoding="utf-8").replace("<!-- m -->", ""), encoding="utf-8")
+                return patch_mod.ApplyResult(ok=True, message="ok")
+
+        cfg_file = self.web_dir / "static" / "test-cfg.json"
+        js_file = self.web_dir / "static" / "test-script.js"
         self.cfg_store.update({
             "media_web_html": str(self.html),
-            "danmaku_url": "https://misaka.test/api/v1/SECRET_TOKEN_A",
+            "cfg_file": str(cfg_file),
+            "js_file": str(js_file),
+            "endpoint": "https://service.test/api/v1/SECRET_TOKEN_A",
         })
-        dm = danmaku_mod.DanmakuPatch()
-        r1 = patch_mod.enable(dm)
+        tp = MultiFileTestPatch()
+        r1 = patch_mod.enable(tp)
         self.assertTrue(r1.ok, r1.message)
-        cfg_file = self.web_dir / "static" / danmaku_mod.CONFIG_NAME
-        js_file = self.web_dir / "static" / danmaku_mod.SCRIPT_NAME
         self.assertIn("SECRET_TOKEN_A", cfg_file.read_text(encoding="utf-8"))
 
-        self.cfg_store.set("danmaku_url", "https://misaka.test/api/v1/SECRET_TOKEN_B")
-        r2 = patch_mod.enable(dm)
+        self.cfg_store.set("endpoint", "https://service.test/api/v1/SECRET_TOKEN_B")
+        r2 = patch_mod.enable(tp)
         self.assertTrue(r2.ok, r2.message)
         self.assertIn("SECRET_TOKEN_B", cfg_file.read_text(encoding="utf-8"))
 
-        r3 = patch_mod.disable(dm)
+        r3 = patch_mod.disable(tp)
         self.assertTrue(r3.ok, r3.message)
         self.assertFalse(cfg_file.exists(), "停用后不得复活含旧 token A 的静态 JSON 配置文件")
         self.assertFalse(js_file.exists(), "停用后静态脚本应已移除")
         self.assertEqual(self.html.read_text(encoding="utf-8"), "<html><body>ok</body></html>")
 
     def test_truncated_markers_flagged_unhealthy_and_rejected_on_apply(self):
-        self.html.write_text("<html><body>" + danmaku_mod.HTML_MARKER_START + "broken</body></html>", encoding="utf-8")
-        dm = danmaku_mod.DanmakuPatch()
-        ctx = patch_mod.PatchContext(settings={
-            "media_web_html": str(self.html),
-            "danmaku_url": "https://misaka.test/api/v1/TOK",
-        })
-        with patch.object(danmaku_mod._store, "patch_state", return_value={"enabled": True}):
-            st = dm.check(ctx)
-        self.assertFalse(st.healthy)
-        res = dm.apply(ctx)
-        self.assertFalse(res.ok)
-
         mae = mae_mod.MusicArtistEnhancer()
         mhtml = self.tmp / "music.html"
         mhtml.write_text("<html><body>" + mae_mod.HTML_MARKER_START + "broken</body></html>", encoding="utf-8")
         mctx = patch_mod.PatchContext(settings={"web_html": str(mhtml)})
+        with patch.object(mae_mod._store, "patch_state", return_value={"enabled": True}):
+            st = mae.check(mctx)
+        self.assertFalse(st.healthy)
         self.assertFalse(mae.apply(mctx).ok)
 
 

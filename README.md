@@ -39,7 +39,7 @@ fntools/
 │   ├── server/                 # 后端（Python 3.11+，仅标准库 + requests）
 │   │   ├── core/               # ★ 核心底座：补丁框架 / 备份回滚 / 安全 I/O(fs) / 只读挂载 / JS 包读写 / 配置与日志
 │   │   ├── clients/            # ★ 外部客户端：飞牛影视 / Emby / TMDB / Fanart / Docker / 图标库与容器探测
-│   │   ├── patches/            # ★ 补丁目录（13 个补丁）+ 内部协作者包 patches/_{icons,media_sync,music}/
+│   │   ├── patches/            # ★ 补丁目录（12 个补丁）+ 内部协作者包 patches/_{icons,media_sync,music}/
 │   │   ├── bin/fntools         # 命令行工具
 │   │   ├── server.py           # HTTP 服务外壳与生命周期管理
 │   │   ├── server_auth.py      # 会话、管理员令牌与 CSRF 防护
@@ -50,7 +50,7 @@ fntools/
 │   ├── deploy.sh               # 一键：同步 → NAS 全量测试 → 打包校验 → 下载（加 --install 自动升级安装）
 │   ├── test_local.py           # 本地并行运行全部 Python 测试套件
 │   └── sync_wizard_changelog.py # 以 CHANGELOG.md 为单源自动同步 manifest 与向导文案
-└── tests/                      # 57 套 Python 回归（含架构防回归守卫）+ 生命周期 Shell + Node 前端校验
+└── tests/                      # 56 套 Python 回归（含架构防回归守卫）+ 生命周期 Shell + Node 前端校验
 ```
 
 > 架构约束由 [test_architecture_guards.py](fntools/tests/test_architecture_guards.py) 自动守卫，外部系统实测边界见 [AGENTS.md](AGENTS.md)。  
@@ -122,7 +122,7 @@ POST /v/api/v2/user/loginByPassword
 ```
 ── 外部服务 ────────────────────────────
   ✓ Emby http://192.168.1.100:8096  MyEmby 4.10.0.22
-  ✓ 飞牛影视 http://127.0.0.1:5666  版本 0.9.8
+  ✓ 飞牛影视 http://127.0.0.1:5666  版本 0.9.9
   • 影视 Token 未配置
 ── 建议 ────────────────────────────────
   · 工具箱会自动尝试静默获取；失败时再手动填 token
@@ -269,31 +269,6 @@ fntools music-diagnose --json     # 输出 JSON，便于复制上报
 - **图标库规模与更新**：内置 **14,072 个在线图标**（HD-Icons + Selfh.st 8,027 + Dashboard Icons 4,960，含 431 条中文别名），支持每 7 天后台自动在线更新索引，同时支持「本地」自备 PNG 目录（`icon_local_dir`）、本地上传 PNG 与 https 直链。
 - **性能与安全**：内置图标缩略图经 `/api/docker-icon` 本机代理并长期缓存，直链下载强制 IPv4 + 公网 DNS 校验 + 固定 IP 连接 + 逐跳重定向复检 + 5 MB 上限 + PNG 有效块校验；支持「下载图标库到本地」全量本地化。
 - **可回滚与用户数据**：每次写入前自动保留首次原图恢复点；关闭「镜像与容器图标」不删除已替换图标，可在工作台逐项还原或通过备份页回滚。
-
-### 11. `danmaku` — 影视网页端弹幕（御坂弹幕服务）
-
-**解决什么**：飞牛影视没有弹幕。本补丁让网页播放页显示弹幕，弹幕来自你自己部署的
-[misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server)（御坂，弹弹play 兼容 API）。
-
-**怎么做**
-- 启用时往影视静态目录写两个文件：`/v/static/fntools-danmaku.js`（弹幕脚本）和
-  `/v/static/fntools-danmaku.json`（御坂地址），并在影视 `index.html` 里挂一个**同源** `<script>`。
-  同源静态文件意味着 HTTP、HTTPS、反向代理（Lucky 等）、FN Connect 都能加载，不依赖 18080 端口，
-  也不依赖 fnOS 统一网关的登录态。
-- 脚本在浏览器里用页面自己的登录凭据（`Trim-MC-token` cookie）与请求签名读取当前条目
-  （剧集按「剧名 S01E02」、电影按「片名 (年份)」匹配），直连御坂 match 并取弹幕，渲染在视频画面区域上。
-- 网页播放页的「弹幕」按钮可调开关、透明度与密度，按 **D** 键也可开关。设置保存在当前浏览器，换集自动加载弹幕。
-- 停用即删除这两个文件并精确移除入口标签；修改地址后在面板点「应用地址」。
-
-**使用前请知道**
-- 御坂地址含 API token，会写在**公开可读的静态配置**里（能访问你影视网页的人都能读到）。
-  请在御坂里为它单独建一个有每日调用上限的 token，不要用主 token。
-- HTTPS 页面要求御坂地址也是 HTTPS（浏览器会拦截混合内容）。
-- **仅支持网页端**：飞牛播放器 App 不加载网页里的脚本，实测没有弹幕。想在手机上看弹幕，
-  需要走 Emby + 原生支持御坂的客户端（Yamby / Hills / SenPlayer 等）。
-- 影视前端升级覆盖 `index.html` 后，重新启用即可恢复（面板会提示「网页脚本未挂载」）。
-
----
 
 ### 影视 NFO
 
@@ -451,15 +426,14 @@ python3 tools/sync_wizard_changelog.py --check  # 只校验一致性
 
 ## 测试
 
-当前（v0.10.0）全量自动化测试覆盖：**57 个 Python 测试套件（1,280+ 项测试/断言，含 11 项架构防回归守卫）、33 项 Shell 生命周期检查，以及 2 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
+当前（v0.10.1）全量自动化测试覆盖：**56 个 Python 测试套件（1,234 项测试/断言，含 17 项架构防回归守卫）、33 项 Shell 生命周期检查，以及 1 项 Node.js 前端脚本校验**；全部 Python 套件在独立临时数据目录并行执行，且每次 `tools/deploy.sh` 均会在真实 NAS 环境复跑全量门禁。
 
 ```bash
-# 从 fntools/ 目录一键并行运行全部 57 套 Python 测试
+# 从 fntools/ 目录一键并行运行全部 56 套 Python 测试
 python3 tools/test_local.py
 
 # Shell 生命周期测试与 Node 前端校验
 bash tests/test_lifecycle.sh
-node tests/danmaku_overlay_check.cjs
 node tests/docker_web_patch_check.cjs
 
 # 架构防回归守卫（分层依赖、零循环、唯一权威实现、行数棘轮、资源版本占位、deploy.sh 覆盖）
@@ -469,7 +443,7 @@ python3 tests/test_architecture_guards.py
 测试套件按职责分组：
 - **内核、事务与生命周期**：`test_core.py`、`test_patch_transaction.py`、`test_recovery_safety.py`、`test_backup_preview.py`、`test_bind_mount.py`、`test_lifecycle_isolation.py`、`test_lifecycle.sh`
 - **安全与 HTTP 服务**：`test_server_security.py`、`test_server_auth_http.py`、`test_server_hardening.py`、`test_secure_download.py`、`test_audit_server_core.py`、`test_audit_server_http.py`
-- **影视、海报与弹幕**：`test_poster_sync.py`、`test_sync_retry.py`、`test_poster_safety.py`、`test_poster_exceptions.py`、`test_library_cover_sync.py`、`test_media_contract.py`、`test_emby_probe_timeout.py`、`test_tmdb_poster.py`、`test_fanart_poster.py`、`test_native_poster_route.py`、`test_fn_cloud.py`、`test_poster_search.py`、`test_poster_cors.py`、`test_hide_no_avatar_actors.py`、`test_danmaku.py`
+- **影视与海报**：`test_poster_sync.py`、`test_sync_retry.py`、`test_poster_safety.py`、`test_poster_exceptions.py`、`test_library_cover_sync.py`、`test_media_contract.py`、`test_emby_probe_timeout.py`、`test_tmdb_poster.py`、`test_fanart_poster.py`、`test_native_poster_route.py`、`test_fn_cloud.py`、`test_poster_search.py`、`test_poster_cors.py`、`test_hide_no_avatar_actors.py`
 - **飞牛音乐**：`test_music_artist_enhancer.py`、`test_music_metadata_drift.py`、`test_music_lyrics_refresh.py`、`test_music_lyrics_integration.py`、`test_music_auto_refresh.py`、`test_music_auto_refresh_auth.py`、`test_music_features.py`、`test_audit_music_*.py`
 - **图标工作台与容器探测**：`test_docker_icons.py`、`test_container_icon_probe.py`、`test_app_icons.py`、`test_compose_icons.py`、`test_icon_recovery.py`、`test_compose_origin.py`、`test_audit_icons_hardening.py`
 - **前端面板、向导与架构守卫**：`test_ui_and_silent_auth.py`、`test_ui_boot_and_cache.py`、`test_wizard_and_restart.py`、`test_p0_p1_*.py`、`test_audit_v095_fixes.py`、`test_audit_v096_fixes.py`、`test_architecture_guards.py`
@@ -520,6 +494,6 @@ python3 tests/test_architecture_guards.py
   远端图片需在影视编辑页手动还原。
 - 补丁 2（海报搜索）与补丁 3（隐藏无头像）依赖影视前端压缩产物的具体写法。
   影视升级后若匹配不到，`check()` 会明确提示，且**不会**做任何改动；
-  当前已适配并审计官方影视 0.9.8。
+  当前已适配并审计官方影视 0.9.9。
 - 补丁 4（音乐封面增强）依赖官方音乐 `music.db` 表结构与 Web 前端产物。
   官方大版本改动后可能需要重新适配，匹配不到时同样会拒绝改动。

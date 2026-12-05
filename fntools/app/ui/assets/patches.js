@@ -12,7 +12,6 @@ const KNOWN_GROUPS = {
   'emby-poster-sync': 'media',
   'library-cover-sync': 'media',
   'poster-search-all-langs': 'media',
-  'danmaku': 'media',
   'music-artist-cover': 'music',
   'music-metadata-sync': 'music',
   'music-artist-align': 'music',
@@ -38,7 +37,7 @@ function groupItems(id) {
 /* ---------- 各功能的界面定义 ----------
    primary：栏上的常用操作；ops：展开区里的全部操作；settings：该功能自己的选项；
    needsEnabled：操作需要功能处于开启状态；confirmToggle：开关前需要确认（会改数据库）。 */
-const SECRET_FIELDS = new Set(['emby_token', 'media_token', 'tmdb_token', 'fanart_token', 'webhook_token', 'danmaku_url']);
+const SECRET_FIELDS = new Set(['emby_token', 'media_token', 'tmdb_token', 'fanart_token', 'webhook_token']);
 const CONFIG_PATCH_DEPS = {
   emby_url: ['emby-poster-sync', 'library-cover-sync'],
   emby_token: ['emby-poster-sync', 'library-cover-sync'],
@@ -53,7 +52,6 @@ const CONFIG_PATCH_DEPS = {
   fanart_token: ['poster-search-all-langs'],
   fanart_proxy_url: ['poster-search-all-langs'],
   poster_proxy_url: ['poster-search-all-langs'],
-  danmaku_url: ['danmaku'],
   inject_web_button: ['music-artist-cover'],
   save_local_artist_jpg: ['music-artist-cover'],
   music_auto_refresh_interval: ['music-auto-refresh'],
@@ -100,18 +98,6 @@ const FEATURE_UI = {
   'poster-search-all-langs': {
     icon: 'image',
     note: 'TMDB / Fanart 密钥与代理在「设置」中配置。',
-  },
-  'danmaku': {
-    icon: 'film',
-    ops: [
-      { act: 'danmaku-test', label: '测试连接' },
-      { act: 'danmaku-sync', label: '应用地址' },
-    ],
-    settings: [
-      { k: 'danmaku_url', label: '御坂弹幕地址（含 token）', type: 'text', secret: true,
-        placeholder: 'http://主机:7768/api/v1/<token>' },
-    ],
-    note: '地址含 Token 且写入静态配置，未登录访客亦可读，建议用独立限额 Token（HTTPS 页面需 HTTPS 地址）；改后点「应用地址」。',
   },
   'music-artist-cover': {
     icon: 'portrait',
@@ -196,7 +182,7 @@ const isExperimentalPatch = (p) => {
 };
 const patchEnabled = (p) => Boolean(p.state?.enabled || p.status?.enabled);
 const patchInactive = (p) => Boolean(p.state?.enabled && !p.status?.enabled);
-const REAPPLY_PATCHES = new Set(['hide-no-avatar-actors', 'poster-search-all-langs', 'danmaku',
+const REAPPLY_PATCHES = new Set(['hide-no-avatar-actors', 'poster-search-all-langs',
   'music-artist-cover', 'music-metadata-sync']);
 const canReapply = (p) => REAPPLY_PATCHES.has(p.meta.id) && p.status?.available &&
   (patchInactive(p) || (patchEnabled(p) && p.status?.healthy === false));

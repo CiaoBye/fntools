@@ -28,8 +28,9 @@ from clients.emby import EmbyClient
 from clients.fanart import FanartClient, FanartError
 from clients.media import MediaClient, discover_local_token
 from clients.tmdb import TmdbClient, TmdbError
-from patches.hide_no_avatar_actors import (BH_ANCHOR, MARKER, HideNoAvatarActors,
-                                           make_filter_code, prepare_hide_actors_transform,
+from patches.hide_no_avatar_actors import (BH_ANCHOR, MARKER, RU_ANCHOR, UH_ANCHOR,
+                                           HideNoAvatarActors, make_filter_code,
+                                           prepare_hide_actors_transform,
                                            restore_hide_actors_injection)
 from patches.poster_search_all_langs import PosterSearchAllLanguages
 from core.patch import PatchContext
@@ -405,8 +406,7 @@ class HideActorsRestoreTests(unittest.TestCase):
 
     def test_exact_restore_for_every_generated_variant(self):
         for crew in (False, True):
-            for react in ("q", "G"):
-                anchor = BH_ANCHOR if react == "q" else BH_ANCHOR.replace("BH=", "UH=")
+            for react, anchor in (("q", BH_ANCHOR), ("G", UH_ANCHOR), ("W", RU_ANCHOR)):
                 text = FIXTURE.replace(BH_ANCHOR, anchor)
                 injected = text.replace(anchor, anchor[:-1] + make_filter_code(crew, react))
                 self.assertEqual(restore_hide_actors_injection(injected), (text, 1))

@@ -13,5 +13,5 @@
 python3 tools/test_local.py
 python3 tests/test_architecture_guards.py
 bash tests/test_lifecycle.sh
-node tests/danmaku_overlay_check.cjs && node tests/docker_web_patch_check.cjs
+node tests/docker_web_patch_check.cjs
 ```

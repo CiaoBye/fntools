@@ -356,14 +356,14 @@ CONFIG_WHITELIST: frozenset[str] = frozenset({
     "filter_crew", "fanart_token", "fanart_proxy_url",
     "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year",
     "icon_cache_dir", "icon_local_dir", "library_cover_interval",
-    "music_auto_refresh_interval", "danmaku_url", "docker_auto_detect_icons",
+    "music_auto_refresh_interval", "docker_auto_detect_icons",
     "icon_index_auto_update",
 })
 
 #: 含凭据/令牌的敏感键（对外展示统一脱敏）
 SECRET_KEYS: frozenset[str] = frozenset({
     "emby_token", "media_token", "tmdb_token", "fanart_token",
-    "webhook_token", "danmaku_url",
+    "webhook_token",
 })
 
 #: 地址类配置 → 会随请求发往该地址的凭据；修改地址而未同次提供新凭据时自动清空旧凭据
@@ -383,8 +383,11 @@ def mask_secret(value: str) -> str:
 
 def public_config(cfg: dict | None = None) -> dict:
     source = CONFIG.all() if cfg is None else cfg
+    allowed = set(CONFIG.defaults) | CONFIG_WHITELIST | SECRET_KEYS
     out: dict[str, Any] = {}
     for k, v in source.items():
+        if k not in allowed:
+            continue
         if k in SECRET_KEYS and isinstance(v, str):
             out[k] = mask_secret(v)
             out[f"{k}_set"] = bool(v)
@@ -431,7 +434,7 @@ def update_config(values: dict[str, Any]) -> list[str]:
 #: 与 clients/emby.py 的 IMAGE_TYPES 保持一致（core 不反向依赖 clients）
 _IMAGE_TYPES = ("Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc", "Box")
 _URL_KEYS = {"emby_url", "media_base", "tmdb_proxy_url", "fanart_proxy_url",
-             "poster_proxy_url", "danmaku_url"}
+             "poster_proxy_url"}
 #: 出站代理只接受「协议://主机:端口」，与 TmdbClient/FanartClient 的约束一致
 _PROXY_KEYS = {"tmdb_proxy_url", "fanart_proxy_url"}
 _PATH_KEYS = {"assets_dir", "icon_cache_dir", "icon_local_dir"}
@@ -529,8 +532,6 @@ def coerce_config_value(key: str, value: Any) -> Any:
             raise ConfigValueError(f"{key} 不能包含账号密码、空格或 # 片段")
         if key in _PROXY_KEYS and (parsed.query or parsed.path not in {"", "/"}):
             raise ConfigValueError(f"{key} 只能是「协议://主机:端口」形式的代理地址")
-        if key == "danmaku_url" and parsed.query:
-            raise ConfigValueError("danmaku_url 不能包含查询参数")
         return text
 
     if key in _PATH_KEYS:

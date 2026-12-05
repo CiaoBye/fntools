@@ -88,14 +88,14 @@ ORIGINAL_STATE = '[a,o]=(0,q.useState)(null),{loading:s,data:c,error:u,run:d}=nr
 ORIGINAL_REFRESH = 'f=z(()=>{d(Tt(2,5)*100)})'
 ORIGINAL_CONTENT = 'children:[h&&(0,J.jsx)(yV,{photoType:n.photo_type}),'
 
-# 影视 0.9.8-1 重新压缩了同一个海报组件。逐项核对六个唯一锚点，
+# 影视 0.9.8-1 / 0.9.9 重新压缩了同一个海报组件。逐项核对六个唯一锚点，
 # 不按变量名做宽松正则，以免将刮削或其他图片弹窗误改。
 POSTER_VARIANTS = (
     {"source": ORIGINAL_SOURCE, "preview": ORIGINAL_PREVIEW,
      "confirm": ORIGINAL_CONFIRM, "state": ORIGINAL_STATE,
      "refresh": ORIGINAL_REFRESH, "content": ORIGINAL_CONTENT,
      "api": "B", "react": "q", "runner": "nr", "timer": "Tt",
-     "jsx": "J", "title": "yV", "toast": "Me", "preview_fn": "qE"},
+     "jsx": "J", "title": "yV", "toast": "Me", "preview_fn": "qE", "cb": "z"},
     {"source": '(await R.image.getFromCloud(n)).data):{images:[]}',
      "preview": 'src:QE(d),loader:',
      "confirm": 'm=z(()=>{if(p){Ne.info(i(`modals.searchImage.selectRequired`));return}r(a),e()})',
@@ -103,14 +103,27 @@ POSTER_VARIANTS = (
      "refresh": 'f=z(()=>{d(oee(2,5)*100)})',
      "content": 'children:[h&&(0,K.jsx)(SV,{photoType:n.photo_type}),',
      "api": "R", "react": "G", "runner": "gr", "timer": "oee",
-     "jsx": "K", "title": "SV", "toast": "Ne", "preview_fn": "QE"},
+     "jsx": "K", "title": "SV", "toast": "Ne", "preview_fn": "QE", "cb": "z"},
+    {"source": '(await R.image.getFromCloud(n)).data):{images:[]}',
+     "preview": 'src:JE(d),loader:',
+     "confirm": 'm=F(()=>{if(p){Fe.info(i(`modals.searchImage.selectRequired`));return}r(a),e()})',
+     "state": '[a,o]=(0,W.useState)(null),{loading:s,data:c,error:u,run:d}=Er(async e=>',
+     "refresh": 'f=F(()=>{d(fee(2,5)*100)})',
+     "content": 'children:[h&&(0,G.jsx)(jV,{photoType:n.photo_type}),',
+     "api": "R", "react": "W", "runner": "Er", "timer": "fee",
+     "jsx": "G", "title": "jV", "toast": "Fe", "preview_fn": "JE", "cb": "F"},
 )
 
 
 def _injected_variant(text: str) -> dict[str, str] | None:
-    """从仍保留在回退分支中的官方 API 确认注入资源版本。"""
-    matched = [v for v in POSTER_VARIANTS
-               if f'{v["api"]}.image.getFromCloud(n)' in text]
+    """从仍保留在回退分支与预览调用中的官方符号确认注入资源版本。"""
+    matched = [
+        v for v in POSTER_VARIANTS
+        if (f'{v["api"]}.image.getFromCloud(n)' in text
+            and f'{v["preview_fn"]}(d),loader:' in text
+            and f'(0,{v["react"]}.useState)(null)' in text
+            and f'{v["timer"]}(2,5)*100' in text)
+    ]
     return matched[0] if len(matched) == 1 else None
 
 
@@ -122,28 +135,18 @@ def restore_poster_search_injections(text: str) -> tuple[str, int]:
     if (IMAGE_MARKER in text or IMPORT_MARKER in text) and not variant:
         raise ValueError("无法确认影视海报注入所基于的官方版本，拒绝不完整还原")
 
-    # 1. 预览地址替换还原
+    # 1-3. 预览地址、刷新回调与状态定义还原
     for current in POSTER_VARIANTS:
-        preview = f'src:n.fntools_preview||{current["preview_fn"]}(d),loader:'
-        if preview in clean:
-            clean = clean.replace(preview, current["preview"])
-            count += 1
-
-    # 2. 刷新回调还原
-    for current in POSTER_VARIANTS:
-        refresh = f'f=z(()=>{{o(null);d({current["timer"]}(2,5)*100,FNT_source)}})'
-        if refresh in clean:
-            clean = clean.replace(refresh, current["refresh"])
-            count += 1
-
-    # 3. 状态与参数定义还原
-    for current in POSTER_VARIANTS:
-        state = (f'[a,o]=(0,{current["react"]}.useState)(null),'
-                 f'[FNT_source,FNT_setSource]=(0,{current["react"]}.useState)("native"),'
-                 f'{{loading:s,data:c,error:u,run:d}}={current["runner"]}(async(e,FNT_requested="native")=>')
-        if state in clean:
-            clean = clean.replace(state, current["state"])
-            count += 1
+        cb = current.get("cb", "z")
+        for injected, original in (
+            (f'src:n.fntools_preview||{current["preview_fn"]}(d),loader:', current["preview"]),
+            (f'f={cb}(()=>{{o(null);d({current["timer"]}(2,5)*100,FNT_source)}})', current["refresh"]),
+            (f'[a,o]=(0,{current["react"]}.useState)(null),[FNT_source,FNT_setSource]=(0,{current["react"]}.useState)("native"),'
+             f'{{loading:s,data:c,error:u,run:d}}={current["runner"]}(async(e,FNT_requested="native")=>', current["state"]),
+        ):
+            if injected in clean:
+                clean = clean.replace(injected, original)
+                count += 1
 
     # 4. 数据获取三源/双源切换逻辑还原为原生云端调用
     p_start = clean.find('(await (FNT_requested===')
@@ -167,7 +170,7 @@ def restore_poster_search_injections(text: str) -> tuple[str, int]:
         count += n_v7
 
     # 6. 确认选中图片导入回调还原
-    confirm_pat = r'm=z\(async\(\)=>\{/\*FnTools:poster-import:[^*]+\*/.*?r\(selected\),e\(\)\}\)'
+    confirm_pat = r'm=(?:z|F)\(async\(\)=>\{/\*FnTools:poster-import:[^*]+\*/.*?r\(selected\),e\(\)\}\)'
     clean, n = re.subn(confirm_pat,
                        variant["confirm"] if variant else ORIGINAL_CONFIRM,
                        clean, flags=re.DOTALL)
@@ -227,6 +230,7 @@ def prepare_image_transform(text: str, *, proxy_url: str = "", port: int = 18080
     if len(variants) != 1:
         raise ValueError("影视海报弹窗结构发生变化，拒绝不精确的替换")
     variant = variants[0]
+    cb = variant.get("cb", "z")
     result = clean.replace(variant["state"],
         f'[a,o]=(0,{variant["react"]}.useState)(null),[FNT_source,FNT_setSource]=(0,{variant["react"]}.useState)("native"),'
         f'{{loading:s,data:c,error:u,run:d}}={variant["runner"]}(async(e,FNT_requested="native")=>')
@@ -237,7 +241,7 @@ def prepare_image_transform(text: str, *, proxy_url: str = "", port: int = 18080
     tmdb_call = make_image_call('Object.assign({},n,{source:"tmdb"})', proxy_url=proxy_url, port=port)
     fanart_call = make_image_call('Object.assign({},n,{source:"fanart"})', proxy_url=proxy_url, port=port).replace(IMAGE_MARKER, "")
     result = result.replace(variant["source"], '(await (FNT_requested==="tmdb"?' + tmdb_call + ':(FNT_requested==="fanart"?' + fanart_call + ':' + native_call + '))).data):{images:[]}')
-    result = result.replace(variant["refresh"], f'f=z(()=>{{o(null);d({variant["timer"]}(2,5)*100,FNT_source)}})')
+    result = result.replace(variant["refresh"], f'f={cb}(()=>{{o(null);d({variant["timer"]}(2,5)*100,FNT_source)}})')
     jsx, title = variant["jsx"], variant["title"]
     bar = (f'(0,{jsx}.jsxs)("div",{{className:"fntools-poster-bar",children:['
            f'(0,{jsx}.jsx)("style",{{children:{json.dumps(SEGMENTED_CSS)}}}),'
@@ -257,7 +261,7 @@ def prepare_image_transform(text: str, *, proxy_url: str = "", port: int = 18080
                          'Object.assign({},n,{path:a.fntools_cloud_path||a.fntools_tmdb_path||a.fntools_fanart_path,'
                          'source:a.fntools_cloud_path?"native":(a.fntools_fanart_path?"fanart":"tmdb")})',
                          proxy_url=proxy_url, port=port)
-    replacement = ('m=z(async()=>{' + IMPORT_MARKER +
+    replacement = (f'm={cb}(async()=>{{' + IMPORT_MARKER +
                    f'if(p){{(typeof {variant["toast"]}!=="undefined"&&{variant["toast"]}.info)&&{variant["toast"]}.info(i(`modals.searchImage.selectRequired`));return}}'
                    'let selected=a;if(a.fntools_tmdb_path||a.fntools_cloud_path||a.fntools_fanart_path){o(null);try{'
                    f'let j=await {upload};'
@@ -323,6 +327,11 @@ class PosterSearchAllLanguages(Patch):
         has_current = all(m in body for m in (IMAGE_MARKER, IMPORT_MARKER, PREVIEW_MARKER))
         has_old = any(m in body for m in (OLD_IMAGE_MARKER, PREVIOUS_IMAGE_MARKER, V4_IMAGE_MARKER, V5_IMAGE_MARKER, V6_IMAGE_MARKER))
         enabled = has_current or has_old
+        if not enabled:
+            variants = [v for v in POSTER_VARIANTS if all(body.count(v[k]) == 1
+                        for k in ("source", "preview", "confirm", "state", "refresh", "content"))]
+            if len(variants) != 1:
+                return PatchStatus(available=False, message="影视海报弹窗结构已更新，当前版本暂不支持")
         configured_tmdb = bool(ctx.settings.get("tmdb_token"))
         configured_fanart = bool(ctx.settings.get("fanart_token"))
         cloud_compat = FnCloudClient().check_compatibility()
@@ -620,12 +629,9 @@ class PosterSearchAllLanguages(Patch):
             if not image_format.detect_raster_mime(image):
                 raise ValueError("下载的内容不是有效 JPEG / PNG / WebP 图片，已拒绝导入")
             raw_type = str(body.get("photo_type") or "posters").lower()
-            kind_map = {
-                "posters": "poster", "poster": "poster", "primary": "poster",
-                "backdrops": "backdrop", "backdrop": "backdrop",
-                "logos": "logo", "logo": "logo",
-                "profiles": "poster", "profile": "poster",
-            }
+            kind_map = {"posters": "poster", "poster": "poster", "primary": "poster",
+                        "backdrops": "backdrop", "backdrop": "backdrop", "logos": "logo",
+                        "logo": "logo", "profiles": "poster", "profile": "poster"}
             kind = kind_map.get(raw_type, "poster")
             result = upload_image_bytes(media, image, image_type=kind, prefix="fntools-poster-")
             uploaded = result.data.get("data") if isinstance(result.data, dict) else None

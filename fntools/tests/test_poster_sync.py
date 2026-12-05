@@ -1060,7 +1060,7 @@ def _run_client_headers_sent() -> tuple[int, int]:
     for i, h in enumerate(seen, 1):
         ck(f"请求{i} 带 X-Trim-Client", h.get("x-trim-client") == "web", str(h.keys()))
         ck(f"请求{i} 带 X-Trim-Client-Version",
-           h.get("x-trim-client-version") == "629", str(h.get("x-trim-client-version")))
+           h.get("x-trim-client-version") == "640", str(h.get("x-trim-client-version")))
     return lp, lf
 
 

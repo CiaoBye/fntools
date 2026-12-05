@@ -203,7 +203,9 @@ class CloudTests(unittest.TestCase):
         from clients.fn_cloud import AUDITED_SHA256S
         self.assertIn('0.8.41', AUDITED_SHA256S)
         self.assertIn('0.9.8', AUDITED_SHA256S)
+        self.assertIn('0.9.9', AUDITED_SHA256S)
         self.assertEqual(AUDITED_SHA256S['0.9.8'], '534e3a46ea3b163ac308b3593a33555df22537ffb0ac9820baeedebcdbf18d1d')
+        self.assertEqual(AUDITED_SHA256S['0.9.9'], '4fa41e5bec6d8d694ba2cfd718d5ac3717610ec9af62b54e5337a77f4f3f1001')
 
     def test_check_compatibility_reads_installed_manifest_version(self):
         from clients.fn_cloud import get_installed_media_version

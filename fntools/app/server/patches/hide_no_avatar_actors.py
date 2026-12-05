@@ -11,7 +11,8 @@ from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus,
 MARKER = "/*FnTools:hide-no-avatar-actors:v2*/"
 BH_ANCHOR = "BH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
 UH_ANCHOR = "UH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
-ACTOR_ANCHORS = ((BH_ANCHOR, "q"), (UH_ANCHOR, "G"))
+RU_ANCHOR = "rU=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
+ACTOR_ANCHORS = ((BH_ANCHOR, "q"), (UH_ANCHOR, "G"), (RU_ANCHOR, "W"))
 MEDIA_ASSETS_DEFAULT = js_bundle.MEDIA_ASSETS_DEFAULT
 
 
@@ -23,14 +24,14 @@ def make_filter_code(filter_crew: bool, react: str = "q") -> str:
         f"{{let s=String(p?.profilePath||p?.profile_path||\"\").trim();"
         f"let f=s.includes(\"13aMSYBX\")||s.includes(\"Aqon0a2\");"
         f"let h=Boolean(s&&!f);"
-        f"let d=(p?.job===\"Director\"||p?.job===\"导演\"||(typeof ln!==\"undefined\"&&p?.job===ln?.Director)||String(p?.job||\"\").toLowerCase()===\"director\");"
+        f"let d=(p?.job===\"Director\"||p?.job===\"导演\"||(typeof ln!==\"undefined\"&&p?.job===ln?.Director)||(typeof ze!==\"undefined\"&&p?.job===ze?.Director)||String(p?.job||\"\").toLowerCase()===\"director\");"
         f"return h||(!c&&d)}})"
         f"}},[n]);let "
     )
 
 
 _LEGACY_INJECTION = re.compile(
-    r";/\*FnTools:hide-no-avatar-actors:[^*]+\*/n=\(0,(?:q|G)\.useMemo\)\(\(\)=>\{let c=(?:true|false);return\(n\|\|\[\]\)\.filter\(p=>\{.*?\}\)\},\[n\]\);let ",
+    r";/\*FnTools:hide-no-avatar-actors:[^*]+\*/n=\(0,(?:q|G|W)\.useMemo\)\(\(\)=>\{let c=(?:true|false);return\(n\|\|\[\]\)\.filter\(p=>\{.*?\}\)\},\[n\]\);let ",
     re.DOTALL,
 )
 

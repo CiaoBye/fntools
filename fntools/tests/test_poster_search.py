@@ -85,19 +85,23 @@ class PosterSearchRestoreAndUpgradeTests(unittest.TestCase):
         self.assertEqual(rcount, 6)
         self.assertEqual(restored, self.fixture)
 
-    def test_film_098_1_anchor_variant_roundtrip(self):
-        old, current = POSTER_VARIANTS
-        fixture = self.fixture
-        for key in ("source", "preview", "confirm", "state", "refresh", "content"):
-            self.assertEqual(fixture.count(old[key]), 1)
-            fixture = fixture.replace(old[key], current[key])
-        transformed, count = prepare_image_transform(fixture)
-        self.assertEqual(count, 6)
-        self.assertIn("R.image.getFromCloud(n)", transformed)
-        self.assertIn("(0,K.jsx)", transformed)
-        restored, restored_count = restore_poster_search_injections(transformed)
-        self.assertEqual(restored_count, 6)
-        self.assertEqual(restored, fixture)
+    def test_film_098_1_and_099_anchor_variants_roundtrip(self):
+        old, v0981, v099 = POSTER_VARIANTS
+        for current in (v0981, v099):
+            with self.subTest(react=current["react"], cb=current["cb"]):
+                fixture = self.fixture
+                for key in ("source", "preview", "confirm", "state", "refresh", "content"):
+                    self.assertEqual(fixture.count(old[key]), 1)
+                    fixture = fixture.replace(old[key], current[key])
+                transformed, count = prepare_image_transform(fixture)
+                self.assertEqual(count, 6)
+                self.assertIn(f'{current["api"]}.image.getFromCloud(n)', transformed)
+                self.assertIn(f'(0,{current["jsx"]}.jsx)', transformed)
+                self.assertIn(f'm={current["cb"]}(async()=>', transformed)
+                self.assertIn(f'f={current["cb"]}(()=>{{o(null);', transformed)
+                restored, restored_count = restore_poster_search_injections(transformed)
+                self.assertEqual(restored_count, 6)
+                self.assertEqual(restored, fixture)
 
     def test_seamless_upgrade_from_v4_injection(self):
         v4_text = self.fixture.replace(
@@ -395,6 +399,16 @@ class PosterSearchRestoreAndUpgradeTests(unittest.TestCase):
                     res = self.patch.revert(ctx)
                     self.assertTrue(res.ok)
                     self.assertNotIn(V4_IMAGE_MARKER, tmppath.read_text(encoding="utf-8"))
+
+    def test_check_reports_unavailable_when_structure_does_not_match_any_variant(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir) / "test_bundle.js"
+            tmppath.write_text("export function modal(){return null}\n", encoding="utf-8")
+            ctx = PatchContext(dry_run=False, settings={"assets_dir": tmpdir})
+            st = self.patch.check(ctx)
+            self.assertFalse(st.available)
+            self.assertFalse(st.enabled)
+            self.assertIn("无法唯一定位", st.message)
 
     def test_images_uses_library_only_if_item_details_need_completion(self):
         body = {"guid": "g", "photo_type": "poster"}

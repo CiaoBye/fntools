@@ -541,28 +541,6 @@ document.addEventListener('click', async (e) => {
     } finally {
       actBtn.disabled = false;
     }
-  } else if (act === 'danmaku-sync') {
-    actBtn.disabled = true;
-    try {
-      const r = await api('/api/patches/danmaku/enable', { method: 'POST', body: {} });
-      toast(r.ok ? (r.message || '已应用') : ('应用失败：' + (r.message || '未知原因')), r.ok ? 'ok' : 'err');
-      (r.warnings || []).forEach(w => toast('! ' + w, 'err'));
-    } catch (err) {
-      toast('应用失败：' + err.message, 'err');
-    } finally {
-      actBtn.disabled = false;
-    }
-  } else if (act === 'danmaku-test') {
-    actBtn.disabled = true;
-    try {
-      const r = await api('/api/patch-custom/danmaku/status');
-      toast(r.reachable ? `${r.message}（${r.server} ${r.version}）` : (r.message || '无法连接御坂'),
-            r.reachable ? 'ok' : 'err');
-    } catch (err) {
-      toast('测试失败：' + err.message, 'err');
-    } finally {
-      actBtn.disabled = false;
-    }
   } else if (act === 'libcover-plan' || act === 'libcover-sync' || act === 'libcover-restore') {
     const base = '/api/patch-custom/library-cover-sync';
     if (act === 'libcover-restore' && !await askConfirm({

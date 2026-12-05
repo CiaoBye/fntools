@@ -307,7 +307,7 @@ class P0P1BackendTests(unittest.TestCase):
 
     # 8. M8: symlink 漂移拒绝、copy_file_tracked 原子写、CODE_WATCH_FILES 与优雅重启
     def test_m8_symlink_drift_atomic_copy_and_code_watch(self):
-        for rel in ("patches/danmaku.py", "patches/library_cover_sync.py",
+        for rel in ("patches/poster_search_all_langs.py", "patches/library_cover_sync.py",
                     "clients/emby.py", "clients/media.py"):
             self.assertIn(rel, env.CODE_WATCH_FILES)
 
@@ -386,17 +386,17 @@ class P0P1BackendTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertTrue(r.ok)
 
-        # CLI config 脱敏 danmaku_url 及短密钥
+        # CLI config 脱敏长短密钥
         run_env = {**os.environ, "TRIM_PKGVAR": str(self.root / "cli_var"), "PYTHONDONTWRITEBYTECODE": "1"}
         (self.root / "cli_var").mkdir(parents=True, exist_ok=True)
         (self.root / "cli_var" / "config.json").write_text(json.dumps({
-            "danmaku_url": "https://misaka.example/secret-token-123",
+            "tmdb_token": "secret-tmdb-token-123",
             "emby_token": "123456",
         }))
         out = subprocess.run([sys.executable, str(SERVER / "bin" / "fntools"), "config"],
                              env=run_env, capture_output=True, text=True, timeout=15)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertNotIn("secret-token-123", out.stdout)
+        self.assertNotIn("secret-tmdb-token-123", out.stdout)
         self.assertNotIn("123456", out.stdout)
         self.assertIn("******", out.stdout)
 

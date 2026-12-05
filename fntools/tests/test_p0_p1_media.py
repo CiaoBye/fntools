@@ -1,4 +1,4 @@
-"""P0+P1 审计修复回归测试：客户端安全/并发、影视补丁、弹幕、音乐补丁与本地歌词待导入。"""
+"""P0+P1 审计修复回归测试：客户端安全/并发、影视补丁、音乐补丁与本地歌词待导入。"""
 from __future__ import annotations
 
 import atexit
@@ -32,7 +32,7 @@ from clients.media import MediaClient  # noqa: E402
 from clients.tmdb import TmdbClient, TmdbError  # noqa: E402
 from core import patch as _patch  # noqa: E402
 from core import store as _store  # noqa: E402
-from patches import danmaku, emby_poster_sync as eps, hide_no_avatar_actors as hide, library_cover_sync as lcs, music_artist_enhancer as mae, music_auto_refresh as mar, music_features as mf, poster_search_all_langs as psal  # noqa: E402
+from patches import emby_poster_sync as eps, hide_no_avatar_actors as hide, library_cover_sync as lcs, music_artist_enhancer as mae, music_auto_refresh as mar, music_features as mf, poster_search_all_langs as psal  # noqa: E402
 from patches.music_lyrics_refresh import LocalLyricsStore, LyricsRefreshError  # noqa: E402
 
 
@@ -232,19 +232,6 @@ class VideoAndMusicPatchHardeningTests(unittest.TestCase):
 
         actor_patch = hide.HideNoAvatarActors()
         self.assertEqual(actor_patch.handle_request("POST", "/test-filter", {"persons": "bad"})[0], 400)
-
-    def test_danmaku_revert_missing_html(self):
-        d = Path(tempfile.mkdtemp(dir=_TMP))
-        (d / "static").mkdir()
-        js = d / "static" / danmaku.SCRIPT_NAME
-        js.write_text(danmaku.script_source(), encoding="utf-8")
-        dp = danmaku.DanmakuPatch()
-        ctx = _patch.PatchContext(settings={"media_web_html": str(d / "missing.html")})
-        # Override _files to point to missing html + existing js
-        with patch.object(dp, "_files", return_value=(d / "missing.html", js, d / "static" / danmaku.CONFIG_NAME)):
-            res = dp.revert(ctx)
-        self.assertTrue(res.ok)
-        self.assertFalse(js.exists())
 
     def test_list_import_candidates_and_1119_lyric_path_and_symlinks(self):
         d = Path(tempfile.mkdtemp(dir=_TMP))
