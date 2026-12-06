@@ -44,11 +44,12 @@ fntools music-diagnose [--json]     # 音乐补丁环境体检
 ## 开发、测试与部署
 
 ```bash
-# 从 fntools/ 目录运行本地全套验证
+# 从 fntools/ 目录运行本地全套验证（含领域套件、属性测试、形式化不变量与架构守卫）
 python3 tools/test_local.py
 python3 tests/test_architecture_guards.py
 bash tests/test_lifecycle.sh
 node tests/docker_web_patch_check.cjs
+python3 tools/benchmark.py             # 核心热路径性能基准
 
 # 同步 CHANGELOG → 向导并部署打包
 python3 tools/sync_wizard_changelog.py --check

@@ -17,6 +17,8 @@
  12. 外部注入脚本单文件自包含（零 import/export/require）与仓库文档链接有效
  13. 禁止在全局锁或同步锁临界区内执行外部图片下载（防慢外网阻塞锁）
  14. server_routes 禁止在已有 list_records() 时无参重复调用 active_backup_owners()
+ 15. 模块总行数棘轮（按 server / ui / cmd / tests 四大区域封顶，防止代码整体回涨）
+ 16. 禁止按版本号或审计批次新建测试文件（如 test_audit_* / test_v096_* / test_p0_p1_*）
 """
 
 from __future__ import annotations
@@ -41,25 +43,36 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 
-# 单文件行数棘轮上限（新增或常规模块默认 <= 650 行；存量较大模块按当前基线封顶，只许减不许增）
+# 单文件行数棘轮上限（新增或常规模块默认 <= 650 行；存量较大模块按精简后基线封顶，只许减不许增）
 DEFAULT_SERVER_PY_LIMIT = 650
 SERVER_PY_CEILINGS: dict[str, int] = {
-    "patches/docker_icon_manager.py": 1620,
-    "patches/emby_poster_sync.py": 1430,
-    "patches/music_artist_enhancer.py": 1260,
-    "core/backup.py": 1040,
-    "clients/icon_library.py": 1040,
-    "clients/container_icon_probe.py": 1030,
-    "server.py": 860,
-    "core/patch.py": 780,
-    "clients/media.py": 680,
+    "patches/docker_icon_manager.py": 1150,
+    "patches/emby_poster_sync.py": 1100,
+    "patches/music_artist_enhancer.py": 920,
+    "core/backup.py": 880,
+    "clients/icon_library.py": 750,
 }
 
 DEFAULT_UI_ASSET_LIMIT = 650
 UI_ASSET_CEILINGS: dict[str, int] = {
-    "assets/icon-workbench.js": 1600,
-    "assets/views.js": 980,
+    "assets/icon-workbench.js": 850,
 }
+
+# 模块总行数棘轮上限（防止拆碎文件规避单文件限制、整体体积悄然回涨）
+MODULE_TOTAL_LINE_LIMITS: dict[str, int] = {
+    "app/server": 18500,
+    "app/ui": 4300,
+    "cmd": 700,
+    "tests": 4000,
+}
+
+# 禁止按版本号、审计轮次或优先级批次新建测试文件（测试须按领域套件 / 属性测试 / 形式化不变量归位）
+FORBIDDEN_TEST_FILE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^test_audit(?:_|$)"), "审计批次命名（请合并进对应领域套件、test_bug_properties.py 或 test_invariants_formal.py）"),
+    (re.compile(r"^test_p\d+(?:_p\d+)*(?:_|$)"), "优先级批次命名（请合并进对应领域套件）"),
+    (re.compile(r"^test_(?:.*_)?v\d+(?:[._]\d+)*(?:_|$)"), "版本号批次命名（请合并进对应领域套件或 test_bug_properties.py）"),
+    (re.compile(r"^test_(?:.*_)?(?:fix|fixes|bugfix|hotfix|regression)(?:_|$)"), "临时修补批次命名（请沉淀为领域用例或属性测试）"),
+)
 
 
 def _iter_server_py() -> list[tuple[str, Path]]:
@@ -408,11 +421,48 @@ class ArchitectureGuardsTest(unittest.TestCase):
                     f"app/ui/{rel} 达 {lines} 行，超过棘轮上限 {limit} 行（请按视图/领域继续拆分）"
                 )
 
-        for name, limit in (("music_enhancer.js", 2400),):
+        for name, limit in (("music_enhancer.js", 1100),):
             lines = len((UI_DIR / name).read_text(encoding="utf-8").splitlines())
             if lines > limit:
                 violations.append(f"app/ui/{name} 达 {lines} 行，超过棘轮上限 {limit} 行")
 
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_module_total_line_count_ratchet(self) -> None:
+        """模块总行数棘轮：对 app/server、app/ui、cmd、tests 分别设定总行数上限，防止拆文件绕过单文件上限导致体积回涨。"""
+        totals = {
+            "app/server": sum(len(p.read_text(encoding="utf-8").splitlines()) for _, p in _iter_server_py()),
+            "app/ui": sum(
+                len(p.read_text(encoding="utf-8").splitlines())
+                for p in sorted(UI_DIR.rglob("*"))
+                if p.is_file() and p.suffix in (".html", ".css", ".js")
+            ),
+            "cmd": sum(
+                len(p.read_text(encoding="utf-8").splitlines())
+                for p in sorted(CMD_DIR.iterdir())
+                if p.is_file() and not p.name.startswith(".")
+            ),
+            "tests": sum(
+                len(p.read_text(encoding="utf-8").splitlines())
+                for p in sorted(TESTS_DIR.glob("*.py"))
+            ),
+        }
+        violations = [
+            f"{mod} 总行数达 {totals[mod]} 行，超过模块总行数棘轮上限 {limit} 行（请先复用或精简旧代码再新增）"
+            for mod, limit in MODULE_TOTAL_LINE_LIMITS.items()
+            if totals[mod] > limit
+        ]
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_no_version_or_audit_batch_test_files(self) -> None:
+        """禁止按版本号、审计轮次或优先级批次新建测试文件，防止测试目录重复堆砌夹具与回归文件。"""
+        violations: list[str] = []
+        for path in sorted(TESTS_DIR.glob("test_*.py")):
+            stem = path.stem.lower()
+            for pat, reason in FORBIDDEN_TEST_FILE_PATTERNS:
+                if pat.search(stem):
+                    violations.append(f"tests/{path.name} 触发禁止规则：{reason}")
+                    break
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_ui_assets_integrity_and_js_syntax(self) -> None:
