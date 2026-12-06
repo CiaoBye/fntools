@@ -1,11 +1,10 @@
 #!/bin/bash
-# 升级后回调：保留数据目录，仅记录版本变化并自检
+# 升级后回调：保留数据目录，重应用补丁、重启并自检。
 
 APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
 DATA_DIR="${TRIM_PKGVAR:-/usr/local/apps/@appdata/fntools}"
-export TRIM_PKGVAR="${DATA_DIR}"
-export TRIM_APPDEST="${APP_DEST}"
+export TRIM_PKGVAR="${DATA_DIR}" TRIM_APPDEST="${APP_DEST}"
 LOG="${DATA_DIR}/logs/upgrade.log"
 _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_common.sh
@@ -13,83 +12,49 @@ _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 1
 mkdir -p "${DATA_DIR}/logs" || exit 1
-if [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ]; then
-    echo "！升级日志路径不安全，已中止回调" >&2
-    exit 1
-fi
+[ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && { echo "！升级日志路径不安全，已中止回调" >&2; exit 1; }
 fntools_bump_install_gen "${DATA_DIR}" "${LOG}" || exit 1
 
 SERVER_DIR="$(fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || printf '%s' "${APP_DEST}/server")"
 MAIN="$(fntools_resolve_main_script "${APP_NAME}" "${APP_DEST}" || true)"
 CRITICAL_RC=0
-
-record_upgrade_failure() {
-    CRITICAL_RC=1
-    echo "！$1"
-    echo "！$1" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
-}
+record_upgrade_failure() { CRITICAL_RC=1; echo "！$1"; echo "！$1" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true; }
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 升级 ====="
-    echo "旧版本: ${TRIM_OLD_APPVER}  →  新版本: ${TRIM_APPVER}"
-    # 记录平台给出的状态值：卸载回滚依赖它区分「真卸载」与「升级」（升级时的取值待实机确认）
-    echo "TRIM_APP_STATUS: ${TRIM_APP_STATUS:-（未设置）}"
-    echo "数据与备份目录保持原样：${DATA_DIR}"
-    echo "代码目录: ${SERVER_DIR}"
-    echo "生命周期脚本: ${MAIN:-（未找到）}"
-
-    # 升级后自动对所有已启用的补丁执行重新应用（以注入最新版补丁代码并清理历史旧版）
+    echo "旧版本: ${TRIM_OLD_APPVER}  →  新版本: ${TRIM_APPVER} | TRIM_APP_STATUS: ${TRIM_APP_STATUS:-（未设置）}"
+    echo "数据目录: ${DATA_DIR} | 代码目录: ${SERVER_DIR} | 生命周期脚本: ${MAIN:-（未找到）}"
     chmod +x "${SERVER_DIR}/bin/fntools" "${SERVER_DIR}/server.py" 2>/dev/null
     PY="$(command -v python3 || echo /usr/bin/python3)"
     if [ -f "${SERVER_DIR}/bin/fntools" ] && [ -x "${PY}" ]; then
         echo "── 重新应用已启用的补丁 ──"
-        if ! (cd "${SERVER_DIR}" && "${PY}" bin/fntools reapply-all); then
-            record_upgrade_failure "部分补丁重新应用失败，详见升级日志"
-        fi
+        (cd "${SERVER_DIR}" && "${PY}" bin/fntools reapply-all) || record_upgrade_failure "部分补丁重新应用失败，详见升级日志"
     else
         record_upgrade_failure "缺少 FnTools 程序或 python3，无法重新应用补丁"
     fi
 
-    # ── 重启服务以加载新代码 ──
-    # 必须走 restart 而不是 start：start_process 发现「已在运行」会直接跳过，
-    # 结果服务继续跑旧代码，用户必须自己停用再启用才生效（历史问题）。
-    # 安装回调在升级流程中已先行重启过一次；运行版本已是期望版本时不再重复重启。
-    PORT="${TRIM_SERVICE_PORT:-18080}"
-    EXPECTED="${TRIM_APPVER:-}"
-    running_version() {
-        curl --noproxy '*' -fsS -m 5 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null \
-            | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
-    }
+    PORT="${TRIM_SERVICE_PORT:-18080}"; EXPECTED="${TRIM_APPVER:-}"
+    running_version() { curl --noproxy '*' -fsS -m 5 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'; }
     RUNNING="$(running_version)"
     if [ -n "${EXPECTED}" ] && [ "${RUNNING}" = "${EXPECTED}" ]; then
         echo "── 服务已运行新版本 ${RUNNING}，跳过重复重启 ──"
     elif [ -n "${MAIN}" ]; then
         echo "── 重启服务以应用新版本 ──"
-        if ! TRIM_APPDEST="${SERVER_DIR%/server}" bash "${MAIN}" restart; then
-            record_upgrade_failure "服务重启失败，请查看生命周期日志"
-        fi
+        TRIM_APPDEST="${SERVER_DIR%/server}" bash "${MAIN}" restart || record_upgrade_failure "服务重启失败，请查看生命周期日志"
     else
         record_upgrade_failure "未找到生命周期脚本 cmd/main，无法重启"
     fi
 
-    # ── 校验运行版本是否已切换 ──
     RUNNING="$(running_version)"
     echo "运行版本：${RUNNING:-（未响应）}${EXPECTED:+  期望版本：${EXPECTED}}"
-    if [ -z "${RUNNING}" ]; then
-        record_upgrade_failure "服务未响应健康检查，请到应用中心手动启动一次"
-    elif [ -n "${EXPECTED}" ] && [ "${RUNNING}" != "${EXPECTED}" ]; then
-        record_upgrade_failure "运行版本 ${RUNNING} 与期望 ${EXPECTED} 不一致"
-    fi
+    if [ -z "${RUNNING}" ]; then record_upgrade_failure "服务未响应健康检查，请到应用中心手动启动一次"
+    elif [ -n "${EXPECTED}" ] && [ "${RUNNING}" != "${EXPECTED}" ]; then record_upgrade_failure "运行版本 ${RUNNING} 与期望 ${EXPECTED} 不一致"; fi
 
     if [ -f "${SERVER_DIR}/bin/fntools" ] && [ -x "${PY}" ]; then
         echo "── 升级后状态检查 ──"
         (cd "${SERVER_DIR}" && "${PY}" bin/fntools status) || echo "！状态巡检失败，详见以上日志"
     fi
-    if [ "${CRITICAL_RC}" -eq 0 ]; then
-        echo "===== 升级完成 ====="
-    else
-        echo "===== 升级回调存在未完成项 ====="
-    fi
+    [ "${CRITICAL_RC}" -eq 0 ] && echo "===== 升级完成 =====" || echo "===== 升级回调存在未完成项 ====="
 } >> "${LOG}" 2>&1 || exit 1
 
 exit "${CRITICAL_RC}"

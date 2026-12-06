@@ -1,24 +1,11 @@
 #!/bin/bash
-# 卸载前回调：安排回滚所有已应用的补丁。
-#
-# 实机确认（fnOS 1.2.0800）：
-#   · uninstall_init 执行时程序目录 TRIM_APPDEST 仍在，uninstall_callback 执行时已被删除，
-#     回滚放在 callback 里永远会被跳过（历史 uninstall.log 76 条全部「跳过自动回滚」）。
-#   · 升级同样会先执行 uninstall_init / uninstall_callback，且 TRIM_APP_STATUS 也是 UNINSTALL，
-#     环境变量与真正卸载完全一致（appcenter-cli install-local 升级时连 upgrade_* 回调都不执行）。
-#     所以在这里无法判断「之后会不会装回来」，不能立即回滚，否则每次升级都会撤掉全部补丁。
-#
-# 做法：把回滚所需的程序复制进数据目录（卸载后保留），再起一个脱离的后台进程，
-# 等待一段时间：期间应用被重新装上 → 是升级，保留补丁；始终没有装回 → 是卸载，执行回滚。
+# 卸载前回调：复制回滚程序进数据目录并延迟判定（非升级时执行回滚）。
 
 APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/${APP_NAME}}"
 DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
 LOG="${DATA_DIR}/logs/uninstall.log"
-# 告知 uninstall_callback：回滚已由本脚本安排，不要再兜底执行
 MARKER="${DATA_DIR}/.uninstall_rollback_done"
-RUNNER="${DATA_DIR}/.uninstall-runner"
-# 以下四项仅供测试覆盖：等待秒数、判断「已重新安装」的清单文件、前台同步执行、等待旧清单消失秒数
 WAIT="${FNTOOLS_UNINSTALL_WAIT:-120}"
 DISAPPEAR_WAIT="${FNTOOLS_UNINSTALL_DISAPPEAR_WAIT:-60}"
 MANIFEST="${FNTOOLS_APP_MANIFEST:-/var/apps/${APP_NAME}/manifest}"
@@ -31,9 +18,7 @@ _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 0
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
-if [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ]; then
-    exit 0
-fi
+[ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && exit 0
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 卸载前处理（uninstall_init）====="
@@ -50,58 +35,40 @@ fi
         elif [ ! -x "${PY}" ]; then
             echo "！未找到 python3，无法自动回滚"
         else
-            # 程序目录马上会被删除，回滚用的是复制到数据目录的这一份（使用随机临时目录防路径预占）
             rm -rf "${DATA_DIR}/.uninstall-runner" 2>/dev/null || true
             RUNNER="$(mktemp -d "${DATA_DIR}/.uninstall-runner.XXXXXX" 2>/dev/null || true)"
             if [ -z "${RUNNER}" ] || [ ! -d "${RUNNER}" ] || [ -L "${RUNNER}" ]; then
                 echo "！创建回滚临时目录失败，无法自动回滚"
-            else
-                cp -a "${SERVER_DIR}" "${RUNNER}/server" && cp "${_CMD_DIR}/_common.sh" "${RUNNER}/_common.sh" && \
-                    find "${RUNNER}" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null
-            fi
-            if [ -z "${RUNNER}" ] || [ ! -f "${RUNNER}/server/bin/fntools" ] || [ ! -f "${RUNNER}/_common.sh" ]; then
-                echo "！复制回滚程序失败，无法自动回滚"
-                [ -n "${RUNNER}" ] && rm -rf "${RUNNER}" 2>/dev/null || true
-            else
-                HAD_MANIFEST=0
-                MANIFEST_STAMP=""
+            elif cp -a "${SERVER_DIR}" "${RUNNER}/server" && cp "${_CMD_DIR}/_common.sh" "${RUNNER}/_common.sh" &&
+                find "${RUNNER}" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null &&
+                [ -f "${RUNNER}/server/bin/fntools" ] && [ -f "${RUNNER}/_common.sh" ]; then
+                HAD_MANIFEST=0; MANIFEST_STAMP=""
                 if [ -f "${MANIFEST}" ]; then
                     HAD_MANIFEST=1
                     MANIFEST_STAMP="$(stat -c '%i:%Y' "${MANIFEST}" 2>/dev/null || stat -f '%i:%m' "${MANIFEST}" 2>/dev/null || echo '')"
                 fi
-                GEN_FILE="${DATA_DIR}/.install_gen"
-                LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
+                GEN_FILE="${DATA_DIR}/.install_gen"; LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
                 GEN_AT_UNINSTALL="$(cat "${GEN_FILE}" 2>/dev/null || echo '')"
                 echo "rc=scheduled $(date '+%Y-%m-%d %H:%M:%S')" > "${MARKER}" 2>/dev/null
                 echo "已安排回滚：先等待旧清单移除，再在 ${WAIT} 秒内确认未被重新安装（即不是升级）后执行"
                 # shellcheck disable=SC2016
                 JOB='
                     log() { echo "$(date "+%Y-%m-%d %H:%M:%S") $*" >> "$LOG"; }
-                    if ! . "$RUNNER/_common.sh"; then
-                        log "！无法加载生命周期锁函数，已中止回滚"
-                        rm -rf "$RUNNER"; exit 1
-                    fi
-                    manifest_stamp() {
-                        stat -c "%i:%Y" "$1" 2>/dev/null || stat -f "%i:%m" "$1" 2>/dev/null || echo ""
-                    }
-                    gen_changed() {
-                        local cur_gen
-                        cur_gen="$(cat "$GEN_FILE" 2>/dev/null || echo "")"
-                        [ -n "$cur_gen" ] && [ "$cur_gen" != "$GEN_AT_UNINSTALL" ]
-                    }
+                    . "$RUNNER/_common.sh" || { log "！无法加载生命周期锁函数，已中止回滚"; rm -rf "$RUNNER"; exit 1; }
+                    mstamp() { stat -c "%i:%Y" "$1" 2>/dev/null || stat -f "%i:%m" "$1" 2>/dev/null || echo ""; }
+                    gen_changed() { local g; g="$(cat "$GEN_FILE" 2>/dev/null || echo "")"; [ -n "$g" ] && [ "$g" != "$GEN_AT_UNINSTALL" ]; }
                     if [ "$HAD_MANIFEST" = "1" ]; then
-                        d_waited=0
-                        while [ "$d_waited" -lt "$DISAPPEAR_WAIT" ] && [ -f "$MANIFEST" ]; do
-                            cur_stamp="$(manifest_stamp "$MANIFEST")"
-                            if gen_changed || { [ -n "$MANIFEST_STAMP" ] && [ -n "$cur_stamp" ] && [ "$cur_stamp" != "$MANIFEST_STAMP" ]; }; then
-                                log "检测到应用清单或安装代次已更新（升级），保留已应用的补丁，不回滚"
-                                rm -rf "$RUNNER"; exit 0
+                        dw=0
+                        while [ "$dw" -lt "$DISAPPEAR_WAIT" ] && [ -f "$MANIFEST" ]; do
+                            cs="$(mstamp "$MANIFEST")"
+                            if gen_changed || { [ -n "$MANIFEST_STAMP" ] && [ -n "$cs" ] && [ "$cs" != "$MANIFEST_STAMP" ]; }; then
+                                log "检测到应用清单或安装代次已更新（升级），保留已应用的补丁，不回滚"; rm -rf "$RUNNER"; exit 0
                             fi
-                            sleep 1; d_waited=$((d_waited + 1))
+                            sleep 1; dw=$((dw + 1))
                         done
                         if [ -f "$MANIFEST" ]; then
-                            cur_stamp="$(manifest_stamp "$MANIFEST")"
-                            if gen_changed || { [ -n "$MANIFEST_STAMP" ] && [ -n "$cur_stamp" ] && [ "$cur_stamp" != "$MANIFEST_STAMP" ]; }; then
+                            cs="$(mstamp "$MANIFEST")"
+                            if gen_changed || { [ -n "$MANIFEST_STAMP" ] && [ -n "$cs" ] && [ "$cs" != "$MANIFEST_STAMP" ]; }; then
                                 log "检测到应用清单或安装代次已更新（升级），保留已应用的补丁，不回滚"
                             else
                                 log "原应用清单在 ${DISAPPEAR_WAIT} 秒内未移除（卸载中止或原地重装），保留已应用的补丁，不回滚"
@@ -109,46 +76,30 @@ fi
                             rm -rf "$RUNNER"; exit 0
                         fi
                     fi
-                    waited=0
-                    while [ "$waited" -lt "$WAIT" ]; do
-                        step=5
-                        if [ $((WAIT - waited)) -lt 5 ]; then step=$((WAIT - waited)); fi
-                        sleep "$step"; waited=$((waited + step))
+                    w=0
+                    while [ "$w" -lt "$WAIT" ]; do
+                        step=$((WAIT - w < 5 ? WAIT - w : 5)); sleep "$step"; w=$((w + step))
                         if [ -f "$MANIFEST" ] || gen_changed; then
-                            log "检测到应用已重新安装（升级），保留已应用的补丁，不回滚"
-                            rm -rf "$RUNNER"; exit 0
+                            log "检测到应用已重新安装（升级），保留已应用的补丁，不回滚"; rm -rf "$RUNNER"; exit 0
                         fi
                     done
                     do_rollback() {
-                        if [ -f "$MANIFEST" ] || gen_changed; then
-                            log "检测到应用已重新安装（升级），保留已应用的补丁，不回滚"
-                            return 0
-                        fi
-                        # 不使用 --force：被「跳过」的文件在补丁应用后被系统或其他程序改过
-                        # （典型是系统/应用升级换了新版文件），强制还原会用旧备份覆盖新文件。
+                        [ -f "$MANIFEST" ] || gen_changed && { log "检测到应用已重新安装（升级），保留已应用的补丁，不回滚"; return 0; }
                         log "--- 应用已卸载，回滚所有已应用补丁（不强制覆盖外部改动）---"
-                        (cd "$RUNNER/server" && TRIM_PKGVAR="$DATA_DIR" "$PY" bin/fntools rollback-all) >> "$LOG" 2>&1
-                        rc=$?
+                        (cd "$RUNNER/server" && TRIM_PKGVAR="$DATA_DIR" "$PY" bin/fntools rollback-all) >> "$LOG" 2>&1; rc=$?
                         log "--- 回滚结束（退出码 ${rc}）---"
-                        if [ "$rc" -ne 0 ]; then
-                            log "！以上标为「跳过 / 错误」的条目未回滚，保留现状以免覆盖较新的系统文件"
-                            log "  确认需要还原：重新安装本应用后执行 fntools rollback-all --force"
-                        fi
+                        [ "$rc" -ne 0 ] && { log "！以上标为「跳过 / 错误」的条目未回滚，保留现状以免覆盖较新的系统文件"; log "  确认需要还原：重新安装本应用后执行 fntools rollback-all --force"; }
                     }
-                    if ! fntools_with_lifecycle_lock "$LOCK_FILE" do_rollback 2>>"$LOG"; then
-                        log "！无法在生命周期锁内完成回滚，已中止"
-                        rm -rf "$RUNNER"; exit 1
-                    fi
+                    fntools_with_lifecycle_lock "$LOCK_FILE" do_rollback 2>>"$LOG" || { log "！无法在生命周期锁内完成回滚，已中止"; rm -rf "$RUNNER"; exit 1; }
                     rm -rf "$RUNNER"
                 '
                 export LOG WAIT DISAPPEAR_WAIT MANIFEST HAD_MANIFEST MANIFEST_STAMP RUNNER DATA_DIR PY GEN_FILE LOCK_FILE GEN_AT_UNINSTALL
-                if [ "${FOREGROUND}" = "1" ]; then
-                    bash -c "${JOB}" || JOB_RC=$?
-                elif command -v setsid >/dev/null 2>&1; then
-                    setsid nohup bash -c "${JOB}" </dev/null >/dev/null 2>&1 &
-                else
-                    nohup bash -c "${JOB}" </dev/null >/dev/null 2>&1 &
-                fi
+                if [ "${FOREGROUND}" = "1" ]; then bash -c "${JOB}" || JOB_RC=$?
+                elif command -v setsid >/dev/null 2>&1; then setsid nohup bash -c "${JOB}" </dev/null >/dev/null 2>&1 &
+                else nohup bash -c "${JOB}" </dev/null >/dev/null 2>&1 & fi
+            else
+                echo "！复制回滚程序失败，无法自动回滚"
+                rm -rf "${RUNNER}" 2>/dev/null || true
             fi
         fi
     fi

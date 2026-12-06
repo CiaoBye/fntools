@@ -22,26 +22,22 @@ def read_bundle_text(path: Path) -> str:
 
 
 def encode_bundle_like(path: Path, text: str) -> bytes:
-    raw = path.read_bytes()
     data = text.encode("utf-8")
-    if raw[:2] == GZIP_MAGIC:
-        data = gzip.compress(data, mtime=0)
-    return data
+    return gzip.compress(data, mtime=0) if path.read_bytes()[:2] == GZIP_MAGIC else data
 
 
 def write_bundle_text(ctx: PatchContext, path: Path, text: str) -> None:
     ctx.write(path, encode_bundle_like(path, text))
 
 
-def find_bundle_candidates(directory: Path, predicate: Callable[[str], bool],
-                           *, reader: Callable[[Path], str] = read_bundle_text) -> list[Path]:
+def find_bundle_candidates(directory: Path, predicate: Callable[[str], bool], *, reader: Callable[[Path], str] = read_bundle_text) -> list[Path]:
     if not directory.is_dir():
         return []
-    matched: list[Path] = []
-    for path in sorted(directory.glob("*.js")):
+    out = []
+    for p in sorted(directory.glob("*.js")):
         try:
-            if predicate(reader(path)):
-                matched.append(path)
+            if predicate(reader(p)):
+                out.append(p)
         except (OSError, UnicodeDecodeError, gzip.BadGzipFile, EOFError):
             continue
-    return matched
+    return out

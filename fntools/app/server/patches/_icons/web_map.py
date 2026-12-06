@@ -1,5 +1,4 @@
-"""Docker Web 图标映射聚合与 Compose 镜像继承计算（补丁层协作者）。
-"""
+"""Docker Web 图标映射聚合与 Compose 镜像继承计算（补丁层协作者）。"""
 
 from __future__ import annotations
 
@@ -14,8 +13,9 @@ from core import patch as _patch
 from core import store as _store
 
 _COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
-_COMPOSE_IMAGE_RE = re.compile(r"""^\s*(?:-\s*)?image\s*:\s*(.+?)\s*$""")
-_COMPOSE_ENV_DEFAULT_RE = re.compile(r"""\$\{[^}:]+:-([^}]*)\}""")
+_COMPOSE_KEY_RE = re.compile(r"^([ \t]*)([A-Za-z0-9_.-]+)\s*:(.*)$")
+_COMPOSE_IMAGE_RE = re.compile(r"^\s*(?:-\s*)?image\s*:\s*(.+?)\s*$")
+_COMPOSE_ENV_DEFAULT_RE = re.compile(r"\$\{[^}:]+:-([^}]*)\}")
 _MAX_COMPOSE_YAML_BYTES = 256 * 1024
 
 norm_key = _docker_web.norm_key
@@ -23,10 +23,8 @@ norm_key = _docker_web.norm_key
 
 def _images_dir() -> Path:
     manager = _patch.get("docker-icon-manager")
-    if manager is not None:
-        icons_dir = manager._icons_dir()
-        if icons_dir != _docker_web._DEFAULT_IMAGES_DIR:
-            return icons_dir
+    if manager is not None and (icons_dir := manager._icons_dir()) != _docker_web._DEFAULT_IMAGES_DIR:
+        return icons_dir
     if _docker_web.STATIC_DIR != _docker_web._DEFAULT_STATIC_DIR:
         return _docker_web.STATIC_DIR.parent
     return _docker_web._DEFAULT_IMAGES_DIR
@@ -47,33 +45,22 @@ _list_containers = list_containers
 
 
 def list_compose_projects() -> list[dict[str, str]]:
-    """读取飞牛 dockermgr.conf 里的 Compose 项目列表（含 folder，用于无容器项目的 yaml 继承）。"""
     compose = _patch.get("compose-icons")
     conf_path = compose._project_config_path() if compose is not None else Path("/usr/trim/etc/dockermgr.conf")
     try:
-        raw = json.loads(conf_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        projects = json.loads(conf_path.read_text(encoding="utf-8")).get("projects")
+    except (OSError, ValueError, AttributeError):
         return []
-    projects = raw.get("projects")
     if not isinstance(projects, list):
         return []
     out: list[dict[str, str]] = []
     for item in projects:
-        if not isinstance(item, dict):
-            continue
-        raw_name = str(item.get("name") or "").strip()
-        if not raw_name:
-            continue
-        out.append({
-            "name": raw_name.lower(),
-            "raw_name": raw_name,
-            "folder": str(item.get("folder") or "").strip(),
-        })
+        if isinstance(item, dict) and (raw_name := str(item.get("name") or "").strip()):
+            out.append({"name": raw_name.lower(), "raw_name": raw_name, "folder": str(item.get("folder") or "").strip()})
     return out
 
 
 def compose_yaml_images(folder: str | Path) -> list[str]:
-    """从 Compose 项目目录的 compose yaml 中只读提取顶层 services 下的 `image:` 列表。"""
     folder_str = str(folder or "").strip()
     if not folder_str:
         return []
@@ -83,8 +70,7 @@ def compose_yaml_images(folder: str | Path) -> list[str]:
             return []
     except OSError:
         return []
-
-    yaml_path: Path | None = None
+    yaml_path = None
     for fname in _COMPOSE_FILENAMES:
         cand = base / fname
         try:
@@ -95,19 +81,14 @@ def compose_yaml_images(folder: str | Path) -> list[str]:
             continue
     if yaml_path is None:
         return []
-
     try:
         text = yaml_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
 
     images: list[str] = []
-    in_services = False
-    svc_indent: int | None = None
-    in_valid_service = False
-    prop_indent: int | None = None
-    key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_.-]+)\s*:(.*)$")
-
+    in_services = in_valid_service = False
+    svc_indent = prop_indent = None
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -115,41 +96,25 @@ def compose_yaml_images(folder: str | Path) -> list[str]:
         if "\t" in line[:len(line) - len(line.lstrip(" \t"))]:
             continue
         indent = len(line) - len(line.lstrip(" "))
-        m_key = key_re.match(line)
+        m_key = _COMPOSE_KEY_RE.match(line)
         if indent == 0:
-            if m_key:
-                top_key = m_key.group(2)
-                rest = m_key.group(3).strip()
-                in_services = (top_key == "services" and (not rest or rest.startswith("#")))
-            else:
-                in_services = False
-            svc_indent = None
+            in_services = bool(m_key and m_key.group(2) == "services" and (not m_key.group(3).strip() or m_key.group(3).strip().startswith("#")))
+            svc_indent = prop_indent = None
             in_valid_service = False
-            prop_indent = None
             continue
         if not in_services:
             continue
         if svc_indent is None or indent < svc_indent:
-            svc_indent = indent
-            in_valid_service = False
-            prop_indent = None
+            svc_indent, in_valid_service, prop_indent = indent, False, None
         if indent == svc_indent:
-            if m_key:
-                svc_name = m_key.group(2)
-                rest = m_key.group(3).strip()
-                in_valid_service = (not svc_name.startswith("x-") and (not rest or rest.startswith("#")))
-            else:
-                in_valid_service = False
+            in_valid_service = bool(m_key and not m_key.group(2).startswith("x-") and (not m_key.group(3).strip() or m_key.group(3).strip().startswith("#")))
             prop_indent = None
             continue
         if not in_valid_service:
             continue
         if prop_indent is None or indent < prop_indent:
             prop_indent = indent
-        if indent != prop_indent:
-            continue
-        m = _COMPOSE_IMAGE_RE.match(line)
-        if not m:
+        if indent != prop_indent or not (m := _COMPOSE_IMAGE_RE.match(line)):
             continue
         val = m.group(1).strip()
         if val and val[0] in ("'", '"') and val.endswith(val[0]) and len(val) >= 2:
@@ -157,9 +122,7 @@ def compose_yaml_images(folder: str | Path) -> list[str]:
         else:
             val = val.split(" #", 1)[0].strip().strip("'\"")
         val = _COMPOSE_ENV_DEFAULT_RE.sub(r"\1", val).strip()
-        if not val or "$" in val:
-            continue
-        if val not in images:
+        if val and "$" not in val and val not in images:
             images.append(val)
     return images
 
@@ -168,162 +131,84 @@ _compose_yaml_images = compose_yaml_images
 
 
 def resolve_compose_inherited(
-    projects: list[dict[str, str]] | None = None,
-    *,
-    containers: list[Any] | None = None,
-    docker_state: dict[str, Any] | None = None,
+    projects: list[dict[str, str]] | None = None, *,
+    containers: list[Any] | None = None, docker_state: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """按 com.docker.compose.project 为未单独设图的 Compose 项目解析可继承的镜像图标。"""
     if docker_state is None:
         docker_state = _store.patch_state("docker-icon-manager")
     if not bool(docker_state.get("enabled")):
         return {}
-
-    docker_assignments = docker_state.get("assignments")
-    if not isinstance(docker_assignments, dict):
-        docker_assignments = {}
-    fallback_assignments = docker_state.get("fallback_image_assignments")
-    if not isinstance(fallback_assignments, dict):
-        fallback_assignments = {}
-
-    images_dir = _images_dir()
-    static_dir = _docker_web.STATIC_DIR
-    public_prefix = _docker_web.PUBLIC_PREFIX
-    if containers is None:
-        containers = _list_containers()
-    if projects is None:
-        projects = list_compose_projects()
+    docker_assignments = docker_state.get("assignments") if isinstance(docker_state.get("assignments"), dict) else {}
+    fallback_assignments = docker_state.get("fallback_image_assignments") if isinstance(docker_state.get("fallback_image_assignments"), dict) else {}
+    images_dir, static_dir, public_prefix = _images_dir(), _docker_web.STATIC_DIR, _docker_web.PUBLIC_PREFIX
+    containers = _list_containers() if containers is None else containers
+    projects = list_compose_projects() if projects is None else projects
     if not containers and not projects:
         return {}
 
     fallback_by_key: dict[str, tuple[str, dict[str, Any]]] = {}
     for stem, entry in fallback_assignments.items():
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not (static_dir / "images" / f"{stem}.png").is_file():
             continue
-        if not (static_dir / "images" / f"{stem}.png").is_file():
-            continue
-        for key in (entry.get("keys") or []):
-            nk = norm_key(str(key))
-            if nk:
+        for key in list(entry.get("keys") or []) + ([entry["image"]] if entry.get("image") else []):
+            if nk := norm_key(str(key)):
                 fallback_by_key.setdefault(nk, (stem, entry))
-        if entry.get("image"):
-            fallback_by_key.setdefault(norm_key(str(entry["image"])), (stem, entry))
 
     by_project: dict[str, list[Any]] = {}
     proj_names: dict[str, str] = {}
     proj_folders: dict[str, str] = {}
     for c in containers:
-        raw_proj = str(getattr(c, "compose_project", "") or "").strip()
-        if not raw_proj:
-            continue
-        nk = norm_key(raw_proj)
-        if nk:
-            by_project.setdefault(nk, []).append(c)
-            proj_names.setdefault(nk, raw_proj)
-
-    if projects:
-        for p in projects:
-            raw_p = str(p.get("raw_name") or p.get("name") or "").strip()
-            name_p = str(p.get("name") or "").strip()
-            folder_p = str(p.get("folder") or "").strip()
-            for k in (norm_key(raw_p), norm_key(name_p)):
-                if k:
-                    proj_names.setdefault(k, raw_p or name_p)
-                    if folder_p:
-                        proj_folders.setdefault(k, folder_p)
+        if raw_proj := str(getattr(c, "compose_project", "") or "").strip():
+            if nk := norm_key(raw_proj):
+                by_project.setdefault(nk, []).append(c)
+                proj_names.setdefault(nk, raw_proj)
+    for p in (projects or []):
+        raw_p, name_p, folder_p = str(p.get("raw_name") or p.get("name") or "").strip(), str(p.get("name") or "").strip(), str(p.get("folder") or "").strip()
+        for k in (norm_key(raw_p), norm_key(name_p)):
+            if k:
+                proj_names.setdefault(k, raw_p or name_p)
+                if folder_p:
+                    proj_folders.setdefault(k, folder_p)
 
     def _icon_for_slug(slug: str, *, image: str = "", container: str = "") -> dict[str, Any] | None:
         if slug:
-            entry = docker_assignments.get(slug)
-            icon_file = images_dir / f"{slug}.png"
+            entry, icon_file = docker_assignments.get(slug), images_dir / f"{slug}.png"
             if isinstance(entry, dict) and entry and icon_file.is_file():
                 at = int(entry.get("at") or 0)
-                return {
-                    "slug": slug,
-                    "url": f"/docker/images/{slug}.png?v={at}",
-                    "source": str(entry.get("source") or "docker"),
-                    "name": str(entry.get("name") or slug),
-                    "at": at,
-                    "image": image,
-                    "container": container,
-                    "assigned": True,
-                    "fallback": False,
-                }
+                return {"slug": slug, "url": f"/docker/images/{slug}.png?v={at}", "source": str(entry.get("source") or "docker"),
+                        "name": str(entry.get("name") or slug), "at": at, "image": image, "container": container, "assigned": True, "fallback": False}
             if icon_file.is_file():
                 try:
                     mtime = int(icon_file.stat().st_mtime)
                 except OSError:
                     mtime = 0
-                return {
-                    "slug": slug,
-                    "url": f"/docker/images/{slug}.png?v={mtime}",
-                    "source": "docker",
-                    "name": slug,
-                    "at": mtime,
-                    "image": image,
-                    "container": container,
-                    "assigned": False,
-                    "fallback": False,
-                }
-        img_key = norm_key(image)
-        if img_key and img_key in fallback_by_key:
+                return {"slug": slug, "url": f"/docker/images/{slug}.png?v={mtime}", "source": "docker",
+                        "name": slug, "at": mtime, "image": image, "container": container, "assigned": False, "fallback": False}
+        if (img_key := norm_key(image)) and img_key in fallback_by_key:
             stem, entry = fallback_by_key[img_key]
             at = int(entry.get("at") or 0)
-            return {
-                "slug": stem,
-                "url": f"{public_prefix}/images/{stem}.png?v={at}",
-                "source": "image-fallback",
-                "name": str(entry.get("name") or stem),
-                "at": at,
-                "image": image,
-                "container": container,
-                "assigned": True,
-                "fallback": True,
-            }
+            return {"slug": stem, "url": f"{public_prefix}/images/{stem}.png?v={at}", "source": "image-fallback",
+                    "name": str(entry.get("name") or stem), "at": at, "image": image, "container": container, "assigned": True, "fallback": True}
         return None
-
-    def _icon_for_container(c: Any) -> dict[str, Any] | None:
-        return _icon_for_slug(
-            str(getattr(c, "slug", "") or "").strip(),
-            image=str(getattr(c, "image", "") or ""),
-            container=str(getattr(c, "name", "") or ""),
-        )
 
     resolved: dict[str, dict[str, Any]] = {}
     for nk, raw_proj in proj_names.items():
-        cands = by_project.get(nk) or []
-        ranked: list[tuple[tuple[int, int, int, int, str], dict[str, Any]]] = []
-        for c in cands:
-            info = _icon_for_container(c)
+        ranked: list[tuple[tuple, dict[str, Any]]] = []
+        for c in (by_project.get(nk) or []):
+            info = _icon_for_slug(str(getattr(c, "slug", "") or "").strip(), image=str(getattr(c, "image", "") or ""), container=str(getattr(c, "name", "") or ""))
             if info is None:
                 continue
             cname = norm_key(str(getattr(c, "name", "") or ""), container=True)
             svc = norm_key(str(getattr(c, "compose_service", "") or ""))
-            name_exact = 0 if (cname == nk or svc == nk) else 1
-            has_assigned = 0 if info["assigned"] else 1
-            running = 0 if str(getattr(c, "state", "") or "").lower() == "running" else 1
-            ranked.append(((0, name_exact, has_assigned, running, cname), {
-                **info,
-                "raw_project": raw_proj,
-            }))
+            ranked.append(((0, 0 if (cname == nk or svc == nk) else 1, 0 if info["assigned"] else 1, 0 if str(getattr(c, "state", "") or "").lower() == "running" else 1, cname), {**info, "raw_project": raw_proj}))
         if ranked:
             ranked.sort(key=lambda item: item[0])
             resolved[nk] = ranked[0][1]
             continue
-
-        folder = proj_folders.get(nk, "")
-        if folder:
-            yaml_ranked: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
-            for idx, img in enumerate(compose_yaml_images(folder)):
-                slug = image_slug(img)
-                info = _icon_for_slug(slug, image=img, container="")
-                if info is None:
-                    continue
-                has_assigned = 0 if info["assigned"] else 1
-                yaml_ranked.append(((has_assigned, idx, slug), {
-                    **info,
-                    "raw_project": raw_proj,
-                }))
+        if folder := proj_folders.get(nk, ""):
+            yaml_ranked = [((0 if info["assigned"] else 1, idx, slug), {**info, "raw_project": raw_proj})
+                           for idx, img in enumerate(compose_yaml_images(folder))
+                           if (info := _icon_for_slug(slug := image_slug(img), image=img, container="")) is not None]
             if yaml_ranked:
                 yaml_ranked.sort(key=lambda item: item[0])
                 resolved[nk] = yaml_ranked[0][1]
@@ -331,53 +216,33 @@ def resolve_compose_inherited(
 
 
 def build_map(*, docker_enabled: bool | None = None) -> tuple[dict[str, dict[str, str]], bool]:
-    """汇总 docker-icon-manager 与 compose-icons 的同源映射与是否需要挂载。"""
-    static_dir = _docker_web.STATIC_DIR
-    public_prefix = _docker_web.PUBLIC_PREFIX
+    static_dir, public_prefix = _docker_web.STATIC_DIR, _docker_web.PUBLIC_PREFIX
     docker_state = _store.patch_state("docker-icon-manager")
     compose_state = _store.patch_state("compose-icons")
-    if docker_enabled is None:
-        docker_enabled = bool(docker_state.get("enabled"))
+    docker_enabled = bool(docker_state.get("enabled")) if docker_enabled is None else docker_enabled
     docker_state = {**docker_state, "enabled": docker_enabled}
     compose_enabled = bool(compose_state.get("enabled"))
-
     images_map: dict[str, str] = {}
     containers_map: dict[str, str] = {}
     compose_map: dict[str, str] = {}
 
     if docker_enabled:
-        fallback = docker_state.get("fallback_image_assignments") or {}
-        if isinstance(fallback, dict):
+        if isinstance(fallback := docker_state.get("fallback_image_assignments"), dict):
             for stem, entry in fallback.items():
-                if not isinstance(entry, dict):
-                    continue
-                if not (static_dir / "images" / f"{stem}.png").is_file():
-                    continue
-                url = f"{public_prefix}/images/{stem}.png?v={entry.get('at', 0)}"
-                for key in (entry.get("keys") or []):
-                    nk = norm_key(str(key))
-                    if nk:
-                        images_map[nk] = url
-                if entry.get("image"):
-                    images_map[norm_key(str(entry["image"]))] = url
-
-        containers = docker_state.get("container_assignments") or {}
-        if isinstance(containers, dict):
+                if isinstance(entry, dict) and (static_dir / "images" / f"{stem}.png").is_file():
+                    url = f"{public_prefix}/images/{stem}.png?v={entry.get('at', 0)}"
+                    for key in list(entry.get("keys") or []) + ([entry["image"]] if entry.get("image") else []):
+                        if nk := norm_key(str(key)):
+                            images_map[nk] = url
+        if isinstance(containers := docker_state.get("container_assignments"), dict):
             for cname, entry in containers.items():
-                if not isinstance(entry, dict):
-                    continue
-                stem = str(entry.get("stem") or "")
-                if not stem or not (static_dir / "containers" / f"{stem}.png").is_file():
-                    continue
-                url = f"{public_prefix}/containers/{stem}.png?v={entry.get('at', 0)}"
-                nk = norm_key(str(entry.get("container") or cname), container=True)
-                if nk:
-                    containers_map[nk] = url
+                if isinstance(entry, dict) and (stem := str(entry.get("stem") or "")) and (static_dir / "containers" / f"{stem}.png").is_file():
+                    if nk := norm_key(str(entry.get("container") or cname), container=True):
+                        containers_map[nk] = f"{public_prefix}/containers/{stem}.png?v={entry.get('at', 0)}"
 
     if compose_enabled:
         explicit_keys: set[str] = set()
-        projects = compose_state.get("assignments") or {}
-        if isinstance(projects, dict):
+        if isinstance(projects := compose_state.get("assignments"), dict):
             for proj, entry in projects.items():
                 if not isinstance(entry, dict):
                     continue
@@ -385,43 +250,24 @@ def build_map(*, docker_enabled: bool | None = None) -> tuple[dict[str, dict[str
                 if not stem or not (static_dir / "compose" / f"{stem}.png").is_file():
                     continue
                 url = f"{public_prefix}/compose/{stem}.png?v={entry.get('at', 0)}"
-                nk = norm_key(str(entry.get("raw_name") or proj))
-                if nk:
-                    compose_map[nk] = url
-                    explicit_keys.add(nk)
-                nk_proj = norm_key(stem)
-                if nk_proj:
-                    compose_map[nk_proj] = url
-                    explicit_keys.add(nk_proj)
-
+                for nk in (norm_key(str(entry.get("raw_name") or proj)), norm_key(stem)):
+                    if nk:
+                        compose_map[nk] = url
+                        explicit_keys.add(nk)
         try:
-            containers_live = _list_containers(raise_on_error=True)
-            inherited = resolve_compose_inherited(containers=containers_live, docker_state=docker_state)
-            for nk, info in inherited.items():
-                if nk in explicit_keys:
-                    continue
-                compose_map[nk] = info["url"]
+            for nk, info in resolve_compose_inherited(containers=_list_containers(raise_on_error=True), docker_state=docker_state).items():
+                if nk not in explicit_keys:
+                    compose_map[nk] = info["url"]
         except DockerUnavailable:
             try:
-                prev_map = json.loads((static_dir / "map.json").read_text(encoding="utf-8"))
-                prev_compose = prev_map.get("compose") if isinstance(prev_map, dict) else None
+                prev = json.loads((static_dir / "map.json").read_text(encoding="utf-8")).get("compose")
                 explicit_prefix = f"{public_prefix}/compose/"
-                if isinstance(prev_compose, dict):
-                    for nk, url in prev_compose.items():
-                        if (nk not in explicit_keys
-                                and isinstance(url, str) and url
-                                and not url.startswith(explicit_prefix)):
+                if isinstance(prev, dict):
+                    for nk, url in prev.items():
+                        if nk not in explicit_keys and isinstance(url, str) and url and not url.startswith(explicit_prefix):
                             compose_map[nk] = url
-            except (OSError, ValueError):
+            except (OSError, ValueError, AttributeError):
                 pass
 
-    has_docker_web = docker_enabled and bool(
-        (docker_state.get("container_assignments") or {})
-        or (docker_state.get("fallback_image_assignments") or {})
-    )
-    needed = compose_enabled or has_docker_web
-    return {
-        "images": images_map,
-        "containers": containers_map,
-        "compose": compose_map,
-    }, needed
+    has_docker_web = docker_enabled and bool((docker_state.get("container_assignments") or {}) or (docker_state.get("fallback_image_assignments") or {}))
+    return {"images": images_map, "containers": containers_map, "compose": compose_map}, (compose_enabled or has_docker_web)

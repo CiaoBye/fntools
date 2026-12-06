@@ -1,8 +1,5 @@
 #!/bin/bash
-# FnTools 应用生命周期管理
-#   start  : 启动 Web 服务（成功 exit 0，失败 exit 1）
-#   stop   : 停止服务
-#   status : 运行中 exit 0，未运行 exit 3
+# FnTools 应用生命周期管理：start | stop | restart | status
 
 APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
@@ -17,29 +14,14 @@ _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_common.sh
 . "${_CMD_DIR}/_common.sh"
 
-resolve_server_dir() {
-    fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" && return 0
-    printf "%s" "${APP_DEST}/server"
-    return 1
-}
-
+resolve_server_dir() { fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || { printf "%s" "${APP_DEST}/server"; return 1; }; }
 SERVER_DIR="$(resolve_server_dir)"
 mkdir -p "${DATA_DIR}/logs" 2>/dev/null
 
-log_msg() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null
-}
-
-fail() {
-    # 写入飞牛系统日志文件，前端会以弹窗展示
-    echo "$1" > "${ERR_FILE}" 2>/dev/null
-    log_msg "ERROR: $1"
-    exit 1
-}
-
-check_process() {
-    kill -0 "$1" 2>/dev/null
-}
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null; }
+fail() { echo "$1" > "${ERR_FILE}" 2>/dev/null; log_msg "ERROR: $1"; exit 1; }
+check_process() { kill -0 "$1" 2>/dev/null; }
+read_pid() { [ -r "${PID_FILE}" ] && head -n 1 "${PID_FILE}" | tr -d '[:space:]'; }
 
 is_our_pid() {
     "$PYTHON" - "$1" "$SERVER_DIR/server.py" "$PORT" <<'PYEOF' 2>/dev/null
@@ -47,258 +29,126 @@ import os, shlex, subprocess, sys
 pid, script, port = int(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3]
 if os.path.isdir(f"/proc/{pid}"):
     try:
-        args = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
-        paths = [os.path.realpath(a.decode(errors="ignore")) for a in args if a]
-        if script not in paths:
-            sys.exit(1)
-        raw = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
-        values = dict(x.decode(errors="ignore").split("=", 1) for x in raw if b"=" in x)
-        sys.exit(0 if values.get("TRIM_SERVICE_PORT", "18080") == port else 1)
-    except (OSError, ValueError):
-        sys.exit(1)
-try:
-    command = subprocess.check_output(
-        ["ps", "-p", str(pid), "-o", "command="], stderr=subprocess.DEVNULL
-    ).decode(errors="ignore").strip()
-except (OSError, subprocess.CalledProcessError):
-    sys.exit(1)
-try:
-    args = shlex.split(command)
-except ValueError:
-    args = command.split()
-sys.exit(0 if args and "python" in os.path.basename(args[0]).lower()
-         and script in (os.path.realpath(arg) for arg in args[1:]) else 1)
+        args = [os.path.realpath(a.decode(errors="ignore")) for a in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0") if a]
+        if script not in args: sys.exit(1)
+        env = dict(x.decode(errors="ignore").split("=", 1) for x in open(f"/proc/{pid}/environ", "rb").read().split(b"\0") if b"=" in x)
+        sys.exit(0 if env.get("TRIM_SERVICE_PORT", "18080") == port else 1)
+    except (OSError, ValueError): sys.exit(1)
+try: cmd = subprocess.check_output(["ps", "-p", str(pid), "-o", "command="], stderr=subprocess.DEVNULL).decode(errors="ignore").strip()
+except (OSError, subprocess.CalledProcessError): sys.exit(1)
+try: args = shlex.split(cmd)
+except ValueError: args = cmd.split()
+sys.exit(0 if args and "python" in os.path.basename(args[0]).lower() and script in (os.path.realpath(a) for a in args[1:]) else 1)
 PYEOF
 }
 
-read_pid() {
-    [ -r "${PID_FILE}" ] || return 1
-    head -n 1 "${PID_FILE}" | tr -d '[:space:]'
-}
-
-# 端口是否已被占用
-# 注意：ss / netstat 在不同系统上的可用性与参数差异很大（macOS 的 netstat 不支持 -t，
-# 精简系统可能没有 ss），因此统一用 Python 探测，行为一致且可靠。
 port_in_use() {
-    "${PYTHON}" - "$PORT" <<'PYEOF' 2>/dev/null
+    "$PYTHON" - "$PORT" <<'PYEOF' 2>/dev/null
 import socket, sys
-port = int(sys.argv[1])
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.settimeout(0.5)
-try:
-    # connect_ex 返回 0 表示端口已被监听
-    sys.exit(0 if s.connect_ex(("127.0.0.1", port)) == 0 else 1)
-finally:
-    s.close()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(0.5)
+try: sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
+finally: s.close()
 PYEOF
 }
 
 service_ready() {
-    if command -v curl >/dev/null 2>&1; then
-        curl --noproxy '*' -fsS -m 1 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1
-    else
-        port_in_use
-    fi
+    if command -v curl >/dev/null 2>&1; then curl --noproxy '*' -fsS -m 1 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1
+    else port_in_use; fi
 }
 
 find_running_server_pid() {
     "$PYTHON" - "$SERVER_DIR/server.py" "$PORT" <<'PYEOF' 2>/dev/null
-import os, shlex, sys, subprocess
-script = os.path.realpath(sys.argv[1])
-port = sys.argv[2]
-my_pid = os.getpid()
-if os.path.exists('/proc'):
-    for entry in os.listdir('/proc'):
-        if not entry.isdigit() or int(entry) == my_pid:
-            continue
+import os, shlex, subprocess, sys
+script, port, me = os.path.realpath(sys.argv[1]), sys.argv[2], os.getpid()
+if os.path.exists("/proc"):
+    for e in os.listdir("/proc"):
+        if not e.isdigit() or int(e) == me: continue
         try:
-            with open(f'/proc/{entry}/cmdline', 'rb') as f:
-                args = [os.path.realpath(a.decode(errors='ignore'))
-                        for a in f.read().split(b'\0') if a]
-                raw = open(f'/proc/{entry}/environ', 'rb').read().split(b'\0')
-                values = dict(x.decode(errors='ignore').split('=', 1)
-                              for x in raw if b'=' in x)
-                if script in args and values.get('TRIM_SERVICE_PORT', '18080') == port:
-                    print(entry)
-                    sys.exit(0)
-        except Exception:
-            pass
-    # Linux 上 /proc 精确扫描未命中时绝不回退到不校验端口的 ps -ax，防止误杀同源码不同端口实例
+            args = [os.path.realpath(a.decode(errors="ignore")) for a in open(f"/proc/{e}/cmdline", "rb").read().split(b"\0") if a]
+            env = dict(x.decode(errors="ignore").split("=", 1) for x in open(f"/proc/{e}/environ", "rb").read().split(b"\0") if b"=" in x)
+            if script in args and env.get("TRIM_SERVICE_PORT", "18080") == port: print(e); sys.exit(0)
+        except Exception: pass
     sys.exit(1)
-
 try:
-    out = subprocess.check_output(['ps', '-ax', '-o', 'pid,command'], stderr=subprocess.DEVNULL).decode('utf-8', errors='ignore')
-    for line in out.splitlines():
+    for line in subprocess.check_output(["ps", "-ax", "-o", "pid,command"], stderr=subprocess.DEVNULL).decode(errors="ignore").splitlines():
         parts = line.strip().split(None, 1)
-        if len(parts) == 2:
-            pid, cmd = parts
-            try:
-                args = shlex.split(cmd)
-            except ValueError:
-                args = cmd.split()
-            if (pid.isdigit() and int(pid) != my_pid and args
-                    and 'python' in os.path.basename(args[0]).lower()
-                    and script in (os.path.realpath(arg) for arg in args[1:])):
-                print(pid)
-                sys.exit(0)
-except Exception:
-    pass
+        if len(parts) != 2: continue
+        pid, cmd = parts
+        try: args = shlex.split(cmd)
+        except ValueError: args = cmd.split()
+        if pid.isdigit() and int(pid) != me and args and "python" in os.path.basename(args[0]).lower() and script in (os.path.realpath(a) for a in args[1:]):
+            print(pid); sys.exit(0)
+except Exception: pass
 sys.exit(1)
 PYEOF
 }
 
 status() {
-    local pid
+    local pid active_pid
     pid="$(read_pid)"
-    if [ -n "${pid}" ] && check_process "${pid}" && is_our_pid "${pid}" && port_in_use; then
-        return 0
-    fi
-    local active_pid
+    [ -n "${pid}" ] && check_process "${pid}" && is_our_pid "${pid}" && port_in_use && return 0
     active_pid="$(find_running_server_pid)"
     if [ -n "${active_pid}" ] && check_process "${active_pid}" && port_in_use; then
-        log_msg "恢复运行中进程 PID: ${active_pid}"
-        printf "%s" "${active_pid}" > "${PID_FILE}"
-        return 0
+        log_msg "恢复运行中进程 PID: ${active_pid}"; printf "%s" "${active_pid}" > "${PID_FILE}"; return 0
     fi
-    rm -f "${PID_FILE}"
-    return 1
+    rm -f "${PID_FILE}"; return 1
 }
 
-# 确保 fntools 命令在 PATH 中可用。
-# config/resource 的 usr-local-linker 由平台维护，但实测升级后链接可能缺失，
-# 因此只在正式安装位置、以 root 运行时自行补上；不会覆盖指向其他程序的同名文件。
 ensure_cli_link() {
     local link="/usr/local/bin/fntools" target="${SERVER_DIR}/bin/fntools"
-    [ "$(id -u)" = "0" ] || return 0
-    [ -d /usr/local/bin ] && [ -f "${target}" ] || return 0
-    case "${SERVER_DIR}" in
-        /usr/local/apps/*|/var/apps/*) ;;
-        *) return 0 ;;
-    esac
+    [ "$(id -u)" = "0" ] && [ -d /usr/local/bin ] && [ -f "${target}" ] || return 0
+    case "${SERVER_DIR}" in /usr/local/apps/*|/var/apps/*) ;; *) return 0 ;; esac
     if [ -L "${link}" ]; then
-        case "$(readlink "${link}")" in
-            *"/${APP_NAME}/"*) ;;
-            *) [ -e "${link}" ] && return 0 ;;
-        esac
-    elif [ -e "${link}" ]; then
-        return 0
-    fi
+        case "$(readlink "${link}")" in *"/${APP_NAME}/"*) ;; *) [ -e "${link}" ] && return 0 ;; esac
+    elif [ -e "${link}" ]; then return 0; fi
     ln -sfn "${target}" "${link}" 2>/dev/null && log_msg "已链接命令行工具：${link} -> ${target}"
 }
 
 start_process() {
     ensure_cli_link
-    if status; then
-        log_msg "已在运行 (pid=$(read_pid))，跳过启动"
-        return 0
-    fi
-    if port_in_use; then
-        fail "端口 ${PORT} 已被占用，FnTools 无法启动。请检查是否有其他程序占用该端口。"
-    fi
-
+    if status; then log_msg "已在运行 (pid=$(read_pid))，跳过启动"; return 0; fi
+    port_in_use && fail "端口 ${PORT} 已被占用，FnTools 无法启动。请检查是否有其他程序占用该端口。"
     [ -d "${SERVER_DIR}" ] || fail "程序目录不存在：${SERVER_DIR}"
     [ -x "${PYTHON}" ] || fail "未找到 python3，无法启动 FnTools。"
-
     log_msg "启动服务: ${PYTHON} server.py (port=${PORT})"
     cd "${SERVER_DIR}" || fail "无法进入目录 ${SERVER_DIR}"
-
-    nohup "${PYTHON}" "${SERVER_DIR}/server.py" 9>&- \
-        >> "${DATA_DIR}/logs/stdout.log" 2>&1 &
-    local pid=$!
+    nohup "${PYTHON}" "${SERVER_DIR}/server.py" 9>&- >> "${DATA_DIR}/logs/stdout.log" 2>&1 &
+    local pid=$! i=0
     printf "%s" "${pid}" > "${PID_FILE}"
-
-    # Python 会先绑定端口，待健康检查响应后才记录启动成功。
-    local i=0
     while [ $i -lt 15 ]; do
-        if ! check_process "${pid}"; then
-            rm -f "${PID_FILE}"
-            fail "FnTools 启动失败，详情见 ${DATA_DIR}/logs/stdout.log"
-        fi
-        if service_ready; then
-            log_msg "启动成功 (pid=${pid}, port=${PORT})"
-            return 0
-        fi
-        sleep 1
-        i=$((i + 1))
+        check_process "${pid}" || { rm -f "${PID_FILE}"; fail "FnTools 启动失败，详情见 ${DATA_DIR}/logs/stdout.log"; }
+        service_ready && { log_msg "启动成功 (pid=${pid}, port=${PORT})"; return 0; }
+        sleep 1; i=$((i + 1))
     done
-
     log_msg "启动超时，但进程仍在 (pid=${pid})"
-    return 0
 }
 
 stop_process() {
-    local pid
+    local pid count=0
     pid="$(read_pid)"
-    if [ -z "${pid}" ] || ! is_our_pid "${pid}"; then
+    if [ -z "${pid}" ] || ! check_process "${pid}" || ! is_our_pid "${pid}"; then
         rm -f "${PID_FILE}"
-        local orphan_pid
-        orphan_pid="$(find_running_server_pid)"
-        if [ -n "${orphan_pid}" ]; then
-            log_msg "未找到 pidfile，但发现运行中的 server.py (${orphan_pid})，进行停止..."
-            pid="${orphan_pid}"
-        else
-            log_msg "未找到 pidfile 与运行进程，判定为未运行"
-            return 0
-        fi
-    fi
-    if ! check_process "${pid}" || ! is_our_pid "${pid}"; then
-        # pidfile 陈旧（服务被平台直接拉起过、或上次是 os._exit 退出没清 pidfile）时
-        # **不能直接返回**：端口上很可能还活着一个我们没记录的 server.py。
-        # 不杀掉它，紧接着的 start 会通过 find_running_server_pid 认领它并「跳过启动」，
-        # restart 就静默失效了 —— 正是「装完新版本要手动停用再启用才生效」的老毛病。
-        rm -f "${PID_FILE}"
-        log_msg "pidfile 中的进程 ${pid} 不存在，改为探测实际运行中的 server.py"
         pid="$(find_running_server_pid)"
-        if [ -z "${pid}" ]; then
-            log_msg "未发现运行中的 server.py，判定为已停止"
-            return 0
-        fi
+        [ -n "${pid}" ] || { log_msg "未发现运行中的 server.py，判定为已停止"; return 0; }
         log_msg "发现运行中的 server.py (${pid})，继续停止"
     fi
-
-    if ! is_our_pid "${pid}"; then
-        log_msg "进程 ${pid} 身份已变化，取消发送信号"
-        rm -f "${PID_FILE}"
-        return 0
-    fi
+    is_our_pid "${pid}" || { log_msg "进程 ${pid} 身份已变化，取消发送信号"; rm -f "${PID_FILE}"; return 0; }
     log_msg "停止进程 ${pid} ..."
     kill -TERM "${pid}" 2>/dev/null
-
-    local count=0
-    while check_process "${pid}" && is_our_pid "${pid}" && [ "$count" -lt 20 ]; do
-        sleep 1
-        count=$((count + 1))
-    done
-
-    if check_process "${pid}" && is_our_pid "${pid}"; then
-        fail "进程 ${pid} 收到 TERM 后仍未退出，等待在途操作完成后可重试停止。"
-    fi
-    rm -f "${PID_FILE}"
-    log_msg "已停止"
-    return 0
+    while check_process "${pid}" && is_our_pid "${pid}" && [ "$count" -lt 20 ]; do sleep 1; count=$((count + 1)); done
+    check_process "${pid}" && is_our_pid "${pid}" && fail "进程 ${pid} 收到 TERM 后仍未退出，等待在途操作完成后可重试停止。"
+    rm -f "${PID_FILE}"; log_msg "已停止"
 }
 
 case "$1" in
     start|stop|restart|status)
-        if ! { exec 9>>"${DATA_DIR}/.lifecycle.lock" && fntools_lock_fd 9; }; then
-            fail "无法获取生命周期锁：${DATA_DIR}/.lifecycle.lock"
-        fi
-        ;;
+        { exec 9>>"${DATA_DIR}/.lifecycle.lock" && fntools_lock_fd 9; } || fail "无法获取生命周期锁：${DATA_DIR}/.lifecycle.lock" ;;
 esac
 
 case "$1" in
-    start)
-        start_process
-        exit $?
-        ;;
-    stop)
-        stop_process
-        exit $?
-        ;;
+    start) start_process; exit $? ;;
+    stop) stop_process; exit $? ;;
     restart)
-        # 升级/安装回调专用：先把运行中的旧进程停掉再拉起，
-        # 否则 start_process 会因「已在运行」直接跳过，服务仍在跑旧代码 ——
-        # 这正是「装完新版本要手动停用再启用才生效」的原因。
         log_msg "重启服务（升级/安装后应用新代码）..."
         stop_process
         rc=$?
@@ -307,15 +157,6 @@ case "$1" in
         start_process
         exit $?
         ;;
-    status)
-        if status; then
-            exit 0
-        else
-            exit 3
-        fi
-        ;;
-    *)
-        echo "用法: $0 {start|stop|restart|status}"
-        exit 1
-        ;;
+    status) status && exit 0 || exit 3 ;;
+    *) echo "用法: $0 {start|stop|restart|status}"; exit 1 ;;
 esac

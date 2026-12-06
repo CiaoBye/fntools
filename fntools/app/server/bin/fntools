@@ -1,50 +1,28 @@
 #!/usr/bin/env python3
-"""fntools 命令行工具。
-
-安装后由 config/resource 的 usr-local-linker 软链到 /usr/local/bin/fntools。
-
-用法：
-    fntools status                 查看环境与所有补丁状态
-    fntools list                   列出补丁
-    fntools enable <id> [--dry-run]
-    fntools disable <id>
-    fntools logs [--type app|audit] [-n 100]
-    fntools backups                列出备份
-    fntools rollback <backup_id> [--force]
-    fntools rollback-all
-    fntools config [--set key=value]
-    fntools serve [--port 18080]
-"""
-
+"""fntools 命令行工具。"""
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 
-# 允许直接执行（非包内导入）
 SERVER_DIR = Path(__file__).resolve().parent.parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from core import backup as _backup   # noqa: E402
-from core import env                 # noqa: E402
-from core import log as _log         # noqa: E402
-from core import patch as _patch     # noqa: E402
-from core import store as _store     # noqa: E402
+from core import backup as _backup, env, log as _log, patch as _patch, store as _store  # noqa: E402
 
 
 def _c(text: str, code: str) -> str:
-    if not sys.stdout.isatty():
-        return text
-    colors = {"g": "\033[32m", "r": "\033[31m", "y": "\033[33m", "b": "\033[36m", "d": "\033[90m"}
-    return f"{colors.get(code, '')}{text}\033[0m"
+    if not sys.stdout.isatty(): return text
+    return f"{({'g': '\033[32m', 'r': '\033[31m', 'y': '\033[33m', 'b': '\033[36m', 'd': '\033[90m'}).get(code, '')}{text}\033[0m"
 
 
 def _load() -> None:
-    loaded = _patch.load_patches()
-    if not loaded:
+    if not _patch.load_patches():
         print(_c("警告：未加载到任何补丁", "y"))
 
 
@@ -52,39 +30,23 @@ def cmd_status(args) -> int:
     _load()
     info = env.describe()
     print(_c("── 运行环境 ─────────────────────────────", "b"))
-    print(f"  版本      : {info['app_version']}")
-    print(f"  运行身份  : {info['run_user']} (root={info['is_root']})")
-    print(f"  应用模式  : {'fnOS 应用' if info['is_package'] else '开发/CLI 模式'}")
-    print(f"  数据目录  : {info['data_root']}")
-    print(f"  备份目录  : {info['backup_dir']}")
-    print(f"  监听端口  : {info['port']}")
-    print()
-    print(_c("── 补丁状态 ─────────────────────────────", "b"))
+    for lbl, val in (("版本", info["app_version"]), ("运行身份", f"{info['run_user']} (root={info['is_root']})"),
+                     ("应用模式", "fnOS 应用" if info["is_package"] else "开发/CLI 模式"),
+                     ("数据目录", info["data_root"]), ("备份目录", info["backup_dir"]), ("监听端口", info["port"])):
+        print(f"  {lbl:<6}: {val}")
+    print("\n" + _c("── 补丁状态 ─────────────────────────────", "b"))
     for p in _patch.all_patches():
         st = _patch.status_of(p)
-        if not st.available:
-            mark, color = "不可用", "d"
-        elif st.enabled:
-            mark, color = "已启用", "g"
-        else:
-            mark, color = "未启用", "y"
-        health = ""
-        if st.healthy is True:
-            health = _c(" [健康]", "g")
-        elif st.healthy is False:
-            health = _c(" [异常]", "r")
+        mark, color = ("不可用", "d") if not st.available else (("已启用", "g") if st.enabled else ("未启用", "y"))
+        health = _c(" [健康]", "g") if st.healthy is True else (_c(" [异常]", "r") if st.healthy is False else "")
         print(f"  {_c(mark, color):<16} {p.meta.id:<26} {p.meta.name}{health}")
-        if st.message:
-            print(f"      {_c(st.message, 'd')}")
-    print()
-    print(_c("── 影视版本自检 ─────────────────────────", "b"))
+        if st.message: print(f"      {_c(st.message, 'd')}")
+    print("\n" + _c("── 影视版本自检 ─────────────────────────", "b"))
     try:
         from clients.fn_cloud import FnCloudClient
         compat = FnCloudClient().check_compatibility()
-        compat_mark = _c("兼容", "g") if compat["compatible"] else _c("异常", "r")
-        ver_text = compat.get("installed_version") or compat.get("known_version") or "未知"
-        print(f"  影视版本  : {ver_text}")
-        print(f"  自检状态  : {compat_mark} ({compat.get('message', '')})")
+        print(f"  影视版本  : {compat.get('installed_version') or compat.get('known_version') or '未知'}")
+        print(f"  自检状态  : {_c('兼容', 'g') if compat['compatible'] else _c('异常', 'r')} ({compat.get('message', '')})")
     except Exception as exc:
         print(f"  自检异常  : {_c(str(exc), 'r')}")
     return 0
@@ -94,140 +56,95 @@ def cmd_list(args) -> int:
     _load()
     for p in _patch.all_patches():
         m = p.meta
-        print(f"{m.id}")
-        print(f"  名称: {m.name}")
-        print(f"  说明: {m.desc}")
-        print(f"  模式: {m.mode}  风险: {m.risk}  需要root: {m.needs_root}  可回滚: {m.reversible}")
-        if m.docs:
-            print(f"  备注: {m.docs}")
+        print(f"{m.id}\n  名称: {m.name}\n  说明: {m.desc}\n  模式: {m.mode}  风险: {m.risk}  需要root: {m.needs_root}  可回滚: {m.reversible}")
+        if m.docs: print(f"  备注: {m.docs}")
         print()
     return 0
 
 
 def cmd_enable(args) -> int:
     _load()
-    p = _patch.get(args.patch_id)
-    if p is None:
-        print(_c(f"补丁不存在: {args.patch_id}", "r"))
-        return 1
+    if (p := _patch.get(args.patch_id)) is None:
+        print(_c(f"补丁不存在: {args.patch_id}", "r")); return 1
     res = _patch.enable(p, dry_run=args.dry_run)
-    tag = _c("成功", "g") if res.ok else _c("失败", "r")
-    print(f"[{tag}] {res.message}")
-    for a in res.actions:
-        print(f"  · {a}")
-    for w in res.warnings:
-        print(_c(f"  ! {w}", "y"))
-    if res.backup_id:
-        print(_c(f"  备份 ID: {res.backup_id}", "d"))
+    print(f"[{_c('成功', 'g') if res.ok else _c('失败', 'r')}] {res.message}")
+    for a in res.actions: print(f"  · {a}")
+    for w in res.warnings: print(_c(f"  ! {w}", "y"))
+    if res.backup_id: print(_c(f"  备份 ID: {res.backup_id}", "d"))
     return 0 if res.ok else 1
 
 
 def cmd_disable(args) -> int:
     _load()
-    p = _patch.get(args.patch_id)
-    if p is None:
-        print(_c(f"补丁不存在: {args.patch_id}", "r"))
-        return 1
+    if (p := _patch.get(args.patch_id)) is None:
+        print(_c(f"补丁不存在: {args.patch_id}", "r")); return 1
     res = _patch.disable(p, dry_run=args.dry_run)
-    tag = _c("成功", "g") if res.ok else _c("失败", "r")
-    print(f"[{tag}] {res.message}")
+    print(f"[{_c('成功', 'g') if res.ok else _c('失败', 'r')}] {res.message}")
     return 0 if res.ok else 1
 
 
 def cmd_reapply_all(args) -> int:
-    """重新应用所有已启用的补丁（应用升级后自动同步最新补丁代码）。"""
-    import os
-    # 只在本次重新应用期间标记延迟同步，首轮工作由常驻服务接手。
     previous = os.environ.get("FNTOOLS_DEFER_SYNC")
     os.environ["FNTOOLS_DEFER_SYNC"] = "1"
     try:
         _load()
         print(_c("── 重新应用所有已启用补丁 ────────────────────────", "b"))
-        count = 0
-        errors = 0
+        count = errors = 0
         for p in _patch.all_patches():
-            st = _patch.status_of(p)
-            sp = _store.patch_state(p.meta.id)
-            should_reapply = bool(st.enabled or sp.get("enabled"))
-            if should_reapply:
+            if _patch.status_of(p).enabled or _store.patch_state(p.meta.id).get("enabled"):
                 count += 1
                 print(f"正在重新应用: {p.meta.id} ({p.meta.name})...")
                 res = _patch.enable(p, dry_run=getattr(args, "dry_run", False))
-                tag = _c("成功", "g") if res.ok else _c("失败", "r")
-                print(f"  [{tag}] {res.message}")
-                if not res.ok:
-                    errors += 1
-                for a in res.actions:
-                    print(f"    · {a}")
-                for w in res.warnings:
-                    print(_c(f"    ! {w}", "y"))
-        if count == 0:
-            print("无需要重新应用的补丁。")
+                print(f"  [{_c('成功', 'g') if res.ok else _c('失败', 'r')}] {res.message}")
+                if not res.ok: errors += 1
+                for a in res.actions: print(f"    · {a}")
+                for w in res.warnings: print(_c(f"    ! {w}", "y"))
+        if not count: print("无需要重新应用的补丁。")
         return 1 if errors else 0
     finally:
-        if previous is None:
-            os.environ.pop("FNTOOLS_DEFER_SYNC", None)
-        else:
-            os.environ["FNTOOLS_DEFER_SYNC"] = previous
+        if previous is None: os.environ.pop("FNTOOLS_DEFER_SYNC", None)
+        else: os.environ["FNTOOLS_DEFER_SYNC"] = previous
 
 
 def cmd_logs(args) -> int:
     target = env.AUDIT_LOG if args.type == "audit" else env.APP_LOG
     lines = _log.tail(target, args.lines)
-    if not lines:
-        print(_c(f"（{target} 暂无内容）", "d"))
-        return 0
-    for ln in lines:
-        print(ln)
+    if not lines: print(_c(f"（{target} 暂无内容）", "d"))
+    else: print("\n".join(lines))
     return 0
 
 
 def cmd_backups(args) -> int:
     recs = _backup.list_records()
-    if not recs:
-        print(_c("暂无备份记录", "d"))
-        return 0
+    if not recs: print(_c("暂无备份记录", "d")); return 0
     for r in recs:
         state = _c("已回滚", "d") if r.reverted else (_c("已应用", "g") if r.applied else "未完成")
-        print(f"{r.backup_id}")
-        print(f"  补丁: {r.patch_id}  时间: {r.created_at}  条目: {len(r.items)}  {state}")
-        print(f"  原因: {r.reason}")
+        print(f"{r.backup_id}\n  补丁: {r.patch_id}  时间: {r.created_at}  条目: {len(r.items)}  {state}\n  原因: {r.reason}")
     return 0
 
 
 def _rollback_record(bid: str, force: bool) -> int:
     _load()
-    res = _patch.rollback_backup(bid, force=force)
-    if res is None:
-        print(_c(f"备份不存在: {bid}", "r"))
-        return 1
-    print(f"还原 {len(res['restored'])} 项，删除 {len(res['removed'])} 项，"
-          f"跳过 {len(res['skipped'])} 项，错误 {len(res['errors'])} 项")
-    for s in res["skipped"]:
-        print(_c(f"  跳过: {s['path']} —— {s['reason']}", "y"))
-    for e in res["errors"]:
-        print(_c(f"  错误: {e['path']} —— {e['error']}", "r"))
+    if (res := _patch.rollback_backup(bid, force=force)) is None:
+        print(_c(f"备份不存在: {bid}", "r")); return 1
+    print(f"还原 {len(res['restored'])} 项，删除 {len(res['removed'])} 项，跳过 {len(res['skipped'])} 项，错误 {len(res['errors'])} 项")
+    for s in res["skipped"]: print(_c(f"  跳过: {s['path']} —— {s['reason']}", "y"))
+    for e in res["errors"]: print(_c(f"  错误: {e['path']} —— {e['error']}", "r"))
     return 0 if not res["errors"] and not res["skipped"] else 1
 
 
-def cmd_rollback(args) -> int:
-    return _rollback_record(args.backup_id, args.force)
+def cmd_rollback(args) -> int: return _rollback_record(args.backup_id, args.force)
 
 
 def cmd_rollback_all(args) -> int:
-    # 与面板「全部还原」一致：先让各补丁执行自身 revert（含非文件改动），再回滚剩余备份。
     _load()
     outcome = _patch.rollback_everything(force=args.force)
     for d in outcome["disabled"]:
-        tag = _c("成功", "g") if d.get("ok") else _c("未完成", "y")
-        print(f"停用 {d['id']}: [{tag}] {d.get('message', '')}")
+        print(f"停用 {d['id']}: [{_c('成功', 'g') if d.get('ok') else _c('未完成', 'y')}] {d.get('message', '')}")
     for r in outcome["results"]:
-        print(f"{r['patch_id']} ({r['backup_id']}): 还原 {len(r['restored'])}，"
-              f"删除 {len(r['removed'])}，跳过 {len(r['skipped'])}，错误 {len(r['errors'])}")
-        for item in r["skipped"]:
-            print(_c(f"  跳过: {item['path']} —— {item['reason']}", "y"))
-        for item in r["errors"]:
-            print(_c(f"  错误: {item['path']} —— {item['error']}", "r"))
+        print(f"{r['patch_id']} ({r['backup_id']}): 还原 {len(r['restored'])}，删除 {len(r['removed'])}，跳过 {len(r['skipped'])}，错误 {len(r['errors'])}")
+        for it in r["skipped"]: print(_c(f"  跳过: {it['path']} —— {it['reason']}", "y"))
+        for it in r["errors"]: print(_c(f"  错误: {it['path']} —— {it['error']}", "r"))
     if not outcome["disabled"] and not outcome["results"]:
         print(_c("没有需要回滚的补丁", "d"))
     return 0 if outcome["ok"] else 1
@@ -237,50 +154,34 @@ def cmd_config(args) -> int:
     if args.set:
         updates = {}
         for pair in args.set:
-            if "=" not in pair:
-                print(_c(f"格式错误（应为 key=value）: {pair}", "r"))
-                return 1
-            k, v = pair.split("=", 1)
-            k = k.strip()
-            # 按默认配置的类型转换：否则 sync_enabled=false 会被存成字符串 "false"（仍为真）
-            try:
-                updates[k] = _store.coerce_config_value(k, v)
-            except _store.ConfigValueError as exc:
-                print(_c(f"配置值无效：{exc}", "r"))
-                return 1
+            if "=" not in pair: print(_c(f"格式错误（应为 key=value）: {pair}", "r")); return 1
+            k, v = pair.split("=", 1); k = k.strip()
+            try: updates[k] = _store.coerce_config_value(k, v)
+            except _store.ConfigValueError as exc: print(_c(f"配置值无效：{exc}", "r")); return 1
             if k not in _store.CONFIG.defaults and not isinstance(updates[k], (bool, int, list)):
                 print(_c(f"提示：{k} 不是内置配置项，将按字符串保存", "y"))
         cleared = _store.update_config(updates)
         _log.audit("config.update", detail=",".join([*updates, *cleared]))
-        if cleared:
-            _log.audit("config.credential_cleared", result="warn",
-                       detail="地址已变更：" + ",".join(cleared))
+        if cleared: _log.audit("config.credential_cleared", result="warn", detail="地址已变更：" + ",".join(cleared))
         print(f"已更新 {len(updates)} 项配置")
         if updates.get("require_admin_token") is True:
-            import threading as _threading
             import server_auth as _auth
-            token_path = env.DATA_ROOT / "admin_token"
-            _auth.read_or_create_admin_token(token_path, _threading.Lock())
-            print(f"管理员令牌已就绪（0600）：{token_path}")
+            tp = env.DATA_ROOT / "admin_token"
+            _auth.read_or_create_admin_token(tp, threading.Lock())
+            print(f"管理员令牌已就绪（0600）：{tp}")
     cfg = _store.CONFIG.all()
     for k in sorted(cfg):
-        v = cfg[k]
-        if k in _store.SECRET_KEYS and isinstance(v, str) and v:
-            v = _store.mask_secret(v)
+        v = _store.mask_secret(cfg[k]) if (k in _store.SECRET_KEYS and isinstance(cfg[k], str) and cfg[k]) else cfg[k]
         print(f"  {k} = {v}")
     return 0
 
 
 def cmd_serve(args) -> int:
-    import server as _server  # noqa: WPS433
-    _server.serve(args.port)
-    return 0
+    import server as _server
+    _server.serve(args.port); return 0
 
 
 def cmd_doctor(args) -> int:
-    """安装后自检：环境、依赖、连通性、补丁状态，并给出修复建议。"""
-    from pathlib import Path
-
     _load()
     problems: list[str] = []
     hints: list[str] = []
@@ -291,255 +192,142 @@ def cmd_doctor(args) -> int:
 
     print(_c("── 运行环境 ─────────────────────────────", "b"))
     info = env.describe()
-    if info["is_package"]:
-        line(True, "作为 fnOS 应用运行")
-    elif info.get("installed"):
-        line(True, "应用已安装（当前为命令行方式，将读写应用的数据目录）")
-    else:
-        line(None, "开发者模式（未检测到已安装的应用）")
-    line(bool(info["is_root"]),
-         f"运行身份 {info['run_user']}" + ("" if info["is_root"] else "（部分补丁需要 root）"))
-    if not info["is_root"]:
-        hints.append("非 root 运行时，注入型补丁可能无法写入系统文件")
-    line(True, f"数据目录 {info['data_root']}")
-    line(True, f"备份目录 {info['backup_dir']}")
+    line(True if (info["is_package"] or info.get("installed")) else None,
+         "作为 fnOS 应用运行" if info["is_package"] else ("应用已安装（当前为命令行方式，将读写应用的数据目录）" if info.get("installed") else "开发者模式（未检测到已安装的应用）"))
+    line(bool(info["is_root"]), f"运行身份 {info['run_user']}" + ("" if info["is_root"] else "（部分补丁需要 root）"))
+    if not info["is_root"]: hints.append("非 root 运行时，注入型补丁可能无法写入系统文件")
+    line(True, f"数据目录 {info['data_root']}"); line(True, f"备份目录 {info['backup_dir']}")
 
-    print()
-    print(_c("── Python 依赖 ─────────────────────────", "b"))
+    print("\n" + _c("── Python 依赖 ─────────────────────────", "b"))
     try:
         import requests
         line(True, f"requests {getattr(requests, '__version__', '?')}")
     except ImportError:
-        line(False, "requests 未安装", "海报同步补丁需要")
-        hints.append("安装 requests：python3 -m pip install requests")
+        line(False, "requests 未安装", "海报同步补丁需要"); hints.append("安装 requests：python3 -m pip install requests")
 
-    print()
-    print(_c("── 外部服务 ────────────────────────────", "b"))
+    print("\n" + _c("── 外部服务 ────────────────────────────", "b"))
     cfg = _store.CONFIG.all()
-
     from clients.emby import EmbyClient
-    emby_url = (cfg.get("emby_url") or "").strip()
-    emby_token = (cfg.get("emby_token") or "").strip()
-    if not emby_url:
-        line(None, "Emby 未配置地址")
-        hints.append("在面板「配置」页填写 Emby 地址与 API Key")
-    elif not emby_token:
-        line(None, f"Emby 地址 {emby_url}（未配置 API Key）")
-        hints.append("Emby 后台 → 高级 → API 密钥 → 新建，然后填入面板")
+    eu, et = (cfg.get("emby_url") or "").strip(), (cfg.get("emby_token") or "").strip()
+    if not eu: line(None, "Emby 未配置地址"); hints.append("在面板「配置」页填写 Emby 地址与 API Key")
+    elif not et: line(None, f"Emby 地址 {eu}（未配置 API Key）"); hints.append("Emby 后台 → 高级 → API 密钥 → 新建，然后填入面板")
     else:
-        ok, msg = EmbyClient(emby_url, emby_token).test()
-        line(ok, f"Emby {emby_url}", msg)
-        if not ok:
-            problems.append(f"Emby 连接失败：{msg}")
+        ok, msg = EmbyClient(eu, et).test(); line(ok, f"Emby {eu}", msg)
+        if not ok: problems.append(f"Emby 连接失败：{msg}")
 
     from clients.media import MediaClient
-    media_base = (cfg.get("media_base") or "").strip() or "http://127.0.0.1:5666"
-    media_token = (cfg.get("media_token") or "").strip()
-    client = MediaClient(media_base, media_token)
-    ver = client.version()
+    mb, mt = (cfg.get("media_base") or "").strip() or "http://127.0.0.1:5666", (cfg.get("media_token") or "").strip()
+    client = MediaClient(mb, mt); ver = client.version()
     if not ver.ok:
-        line(False, f"飞牛影视 {media_base}", ver.error or "无法连接")
-        problems.append(f"飞牛影视不可达：{ver.error}")
+        line(False, f"飞牛影视 {mb}", ver.error or "无法连接"); problems.append(f"飞牛影视不可达：{ver.error}")
         hints.append("确认飞牛影视已安装，且其服务可访问")
     else:
-        v = (ver.data or {}).get("data", {}).get("version", "?")
-        line(True, f"飞牛影视 {media_base}", f"版本 {v}")
-        if not media_token:
-            line(None, "影视凭据未配置")
-            hints.append("登录飞牛影视后，在浏览器控制台取 localStorage 的 "
-                         "Trim-MC-token；或从 Network 里复制 Authorization / Cookie 头")
+        line(True, f"飞牛影视 {mb}", f"版本 {(ver.data or {}).get('data', {}).get('version', '?')}")
+        if not mt:
+            line(None, "影视凭据未配置"); hints.append("登录飞牛影视后，在浏览器控制台取 localStorage 的 Trim-MC-token；或从 Network 里复制 Authorization / Cookie 头")
         else:
-            kind = client.credential_kind()
-            kind_label = {"token": "Authorization token", "cookie": "Cookie"}.get(kind, kind)
+            kind = {"token": "Authorization token", "cookie": "Cookie"}.get(client.credential_kind(), client.credential_kind())
             tok_ok, tok_msg = client.check_token()
-            line(tok_ok, f"影视凭据有效性（{kind_label}）", tok_msg)
+            line(tok_ok, f"影视凭据有效性（{kind}）", tok_msg)
             if not tok_ok:
                 problems.append(f"影视凭据无效：{tok_msg}")
-                hints.append("凭据可能已过期。重新取：控制台运行 localStorage"
-                             "['Trim-MC-token']，或从 Network 复制 Authorization 头")
+                hints.append("凭据可能已过期。重新取：控制台运行 localStorage['Trim-MC-token']，或从 Network 复制 Authorization 头")
 
-    print()
-    print(_c("── 影视前端（补丁 2 依赖）──────────────", "b"))
+    print("\n" + _c("── 影视前端（补丁 2 依赖）──────────────", "b"))
     from patches.poster_search_all_langs import MEDIA_ASSETS_DEFAULT
     d = Path(cfg.get("assets_dir") or MEDIA_ASSETS_DEFAULT)
-    line(d.is_dir(), f"前端资源目录 {d}",
-         "" if d.is_dir() else "不存在（影视未安装或版本已变化）")
+    line(d.is_dir(), f"前端资源目录 {d}", "" if d.is_dir() else "不存在（影视未安装或版本已变化）")
 
-    print()
-    print(_c("── 补丁状态 ────────────────────────────", "b"))
+    print("\n" + _c("── 补丁状态 ────────────────────────────", "b"))
     for p in _patch.all_patches():
         st = _patch.status_of(p)
-        # 用语义化符号：已启用 ✓ / 可用但未启用 ○ / 不可用 ✗
-        if not st.available:
-            mark, color = "✗", "r"
-        elif st.enabled:
-            mark, color = "✓", "g"
-        else:
-            mark, color = "○", "y"
+        mark, color = ("✗", "r") if not st.available else (("✓", "g") if st.enabled else ("○", "y"))
         state = "已启用" if st.enabled else ("不可用" if not st.available else "未启用")
-        detail = state + (f" — {st.message}" if st.message else "")
-        print(f"  {_c(mark, color)} {p.meta.name}  {_c(detail, 'd')}")
+        print(f"  {_c(mark, color)} {p.meta.name}  {_c(state + (f' — {st.message}' if st.message else ''), 'd')}")
 
-    print()
-    print(_c("── 管理鉴权 ────────────────────────────", "b"))
+    print("\n" + _c("── 管理鉴权 ────────────────────────────", "b"))
     import server_auth as _auth
-    auth_on = _auth.admin_auth_required()
-    token_file = env.DATA_ROOT / "admin_token"
-    sentinel_file = env.DATA_ROOT / ".auth_required"
-    if auth_on:
+    tf, sf = env.DATA_ROOT / "admin_token", env.DATA_ROOT / ".auth_required"
+    if _auth.admin_auth_required():
         line(True, "管理员令牌鉴权：已启用（fail-closed）")
-        if token_file.is_file() and not token_file.is_symlink():
-            mode = token_file.stat().st_mode & 0o777
-            line(mode == 0o600, f"令牌文件 {token_file}",
-                 f"权限 {oct(mode)}" + ("" if mode == 0o600 else "（应为 0o600）"))
-            if mode != 0o600:
-                problems.append(f"admin_token 权限过于宽松：{oct(mode)}")
+        if tf.is_file() and not tf.is_symlink():
+            mode = tf.stat().st_mode & 0o777
+            line(mode == 0o600, f"令牌文件 {tf}", f"权限 {oct(mode)}" + ("" if mode == 0o600 else "（应为 0o600）"))
+            if mode != 0o600: problems.append(f"admin_token 权限过于宽松：{oct(mode)}")
         else:
-            line(None, f"令牌文件 {token_file}", "将在服务启动或首次登录校验时自动以 0600 权限生成")
-        line(sentinel_file.is_file(), f"鉴权哨兵 {sentinel_file}",
-             "已落盘" if sentinel_file.is_file() else "未生成（服务启动或启用令牌时会自动写入）")
+            line(None, f"令牌文件 {tf}", "将在服务启动或首次登录校验时自动以 0600 权限生成")
+        line(sf.is_file(), f"鉴权哨兵 {sf}", "已落盘" if sf.is_file() else "未生成（服务启动或启用令牌时会自动写入）")
     else:
         line(False, "管理员令牌鉴权：已显式关闭（不建议用于开放局域网或穿透环境）")
         hints.append("建议执行 fntools config --set require_admin_token=true 开启管理鉴权")
 
-    print()
-    print(_c("── 备份 ────────────────────────────────", "b"))
+    print("\n" + _c("── 备份 ────────────────────────────────", "b"))
     recs = _backup.list_records()
-    pending = [r for r in recs if r.applied and not r.reverted]
-    line(True, f"备份记录 {len(recs)} 条，其中待回滚 {len(pending)} 条")
-    interrupted = _backup.interrupted_records()
-    if interrupted:
+    line(True, f"备份记录 {len(recs)} 条，其中待回滚 {sum(1 for r in recs if r.applied and not r.reverted)} 条")
+    if interrupted := _backup.interrupted_records():
         line(False, f"未完成的备份事务 {len(interrupted)} 条（上次操作可能被中断）")
-        for r in interrupted:
-            print(f"      {_c(f'{r.backup_id}  补丁 {r.patch_id}  阶段 {r.phase}  {len(r.items)} 项', 'd')}")
+        for r in interrupted: print(f"      {_c(f'{r.backup_id}  补丁 {r.patch_id}  阶段 {r.phase}  {len(r.items)} 项', 'd')}")
         problems.append(f"存在 {len(interrupted)} 条未完成的备份事务")
-        hints.append("在面板「备份」页核对这些记录后回滚，或执行 fntools rollback <backup_id>"
-                     "（文件被外部改过时需 --force）")
-    for label, store_obj in (("配置文件", _store.CONFIG), ("状态文件", _store.STATE)):
-        store_obj.all()
-        if store_obj.read_error:
-            line(False, f"{label}不可读，已拒绝覆盖写入", store_obj.read_error)
-            problems.append(f"{label}不可读：{store_obj.read_error}")
-            hints.append(f"检查磁盘，或用 {store_obj.path}.bak 手动恢复{label}")
+        hints.append("在面板「备份」页核对这些记录后回滚，或执行 fntools rollback <backup_id>（文件被外部改过时需 --force）")
+    for lbl, sobj in (("配置文件", _store.CONFIG), ("状态文件", _store.STATE)):
+        sobj.all()
+        if sobj.read_error:
+            line(False, f"{lbl}不可读，已拒绝覆盖写入", sobj.read_error)
+            problems.append(f"{lbl}不可读：{sobj.read_error}"); hints.append(f"检查磁盘，或用 {sobj.path}.bak 手动恢复{lbl}")
 
     print()
     if hints:
         print(_c("── 建议 ────────────────────────────────", "y"))
-        for h in hints:
-            print(f"  · {h}")
+        for h in hints: print(f"  · {h}")
         print()
     if problems:
-        print(_c(f"发现 {len(problems)} 个问题需要处理", "r"))
-        return 1
-    print(_c("自检通过，环境就绪", "g"))
-    return 0
+        print(_c(f"发现 {len(problems)} 个问题需要处理", "r")); return 1
+    print(_c("自检通过，环境就绪", "g")); return 0
 
 
 def cmd_music_diagnose(args) -> int:
-    """音乐补丁环境体检。
-
-    场景：某些环境（虚拟机里的飞牛、非标准安装、非 root）音乐功能不可用，
-    而面板只显示「不可用」，看不出卡在哪一步。本命令逐一探测路径、权限、
-    数据库结构、封面库与前端资源，便于直接贴出来定位。
-    """
-    import json as _json
-
     _load()
-    patch = _patch.get("music-artist-enhancer")
-    if patch is None:
-        print(_c("✗ 未找到音乐补丁模块（安装不完整？）", "r"))
-        return 1
-
-    try:
-        report = patch.diagnose(None)
-    except Exception as exc:
-        print(_c(f"✗ 诊断执行失败：{type(exc).__name__}: {exc}", "r"))
-        return 1
-
+    if (patch := _patch.get("music-artist-enhancer")) is None:
+        print(_c("✗ 未找到音乐补丁模块（安装不完整？）", "r")); return 1
+    try: report = patch.diagnose(None)
+    except Exception as exc: print(_c(f"✗ 诊断执行失败：{type(exc).__name__}: {exc}", "r")); return 1
     if args.json:
-        print(_json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get("ok") else 1
-
+        print(json.dumps(report, ensure_ascii=False, indent=2)); return 0 if report.get("ok") else 1
     print(_c("── 音乐补丁环境体检 ─────────────────────", "b"))
     fp = report.get("fingerprint") or {}
-    print(f"  Python {fp.get('python', '?')} · {fp.get('platform', '?')}")
-    print(f"  运行身份 {'root' if fp.get('is_root') else '非 root'}"
-          f" · 工作目录 {fp.get('cwd', '?')}")
-    for key, label in (("db_path", "数据库"), ("cover_root", "封面库"),
-                       ("web_html", "音乐前端"), ("sample_audio", "样例音频")):
-        if fp.get(key):
-            print(f"  {label}: {fp[key]}")
+    print(f"  Python {fp.get('python', '?')} · {fp.get('platform', '?')}\n  运行身份 {'root' if fp.get('is_root') else '非 root'} · 工作目录 {fp.get('cwd', '?')}")
+    for k, lbl in (("db_path", "数据库"), ("cover_root", "封面库"), ("web_html", "音乐前端"), ("sample_audio", "样例音频")):
+        if fp.get(k): print(f"  {lbl}: {fp[k]}")
     print()
-    for check in report.get("checks", []):
-        mark = {True: _c("✓", "g"), False: _c("✗", "r"), None: _c("•", "d")}.get(check.get("ok"), "•")
-        print(f"  {mark} {check['name']}  {_c(check.get('detail', ''), 'd')}")
-        if check.get("hint"):
-            print(f"      {_c('→ ' + check['hint'], 'd')}")
-    print()
-    print(report.get("conclusion", ""))
-    if not report.get("ok"):
-        print(_c("提示：把以上完整输出（或加 --json）提供给开发者即可定位。", "y"))
+    for ch in report.get("checks", []):
+        mark = {True: _c("✓", "g"), False: _c("✗", "r"), None: _c("•", "d")}.get(ch.get("ok"), "•")
+        print(f"  {mark} {ch['name']}  {_c(ch.get('detail', ''), 'd')}")
+        if ch.get("hint"): print(f"      {_c('→ ' + ch['hint'], 'd')}")
+    print("\n" + report.get("conclusion", ""))
+    if not report.get("ok"): print(_c("提示：把以上完整输出（或加 --json）提供给开发者即可定位。", "y"))
     return 0 if report.get("ok") else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fntools", description="飞牛工具箱命令行")
     sub = parser.add_subparsers(dest="cmd")
-
     sub.add_parser("status", help="查看环境与补丁状态").set_defaults(func=cmd_status)
     sub.add_parser("list", help="列出所有补丁").set_defaults(func=cmd_list)
-
-    p_md = sub.add_parser("music-diagnose", help="音乐补丁环境体检（路径/权限/数据库结构）")
-    p_md.add_argument("--json", action="store_true", help="输出 JSON，便于复制上报")
-    p_md.set_defaults(func=cmd_music_diagnose)
-
-    p_enable = sub.add_parser("enable", help="启用补丁")
-    p_enable.add_argument("patch_id")
-    p_enable.add_argument("--dry-run", action="store_true", help="只预演不实际修改")
-    p_enable.set_defaults(func=cmd_enable)
-
-    p_disable = sub.add_parser("disable", help="停用补丁")
-    p_disable.add_argument("patch_id")
-    p_disable.add_argument("--dry-run", action="store_true")
-    p_disable.set_defaults(func=cmd_disable)
-
-    p_reapply = sub.add_parser("reapply-all", help="重新应用所有已启用补丁")
-    p_reapply.add_argument("--dry-run", action="store_true", help="只预演不实际修改")
-    p_reapply.set_defaults(func=cmd_reapply_all)
-
-    p_logs = sub.add_parser("logs", help="查看日志")
-    p_logs.add_argument("--type", choices=["app", "audit"], default="app")
-    p_logs.add_argument("-n", "--lines", type=int, default=100)
-    p_logs.set_defaults(func=cmd_logs)
-
+    p = sub.add_parser("music-diagnose", help="音乐补丁环境体检（路径/权限/数据库结构）"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_music_diagnose)
+    p = sub.add_parser("enable", help="启用补丁"); p.add_argument("patch_id"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(func=cmd_enable)
+    p = sub.add_parser("disable", help="停用补丁"); p.add_argument("patch_id"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(func=cmd_disable)
+    p = sub.add_parser("reapply-all", help="重新应用所有已启用补丁"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(func=cmd_reapply_all)
+    p = sub.add_parser("logs", help="查看日志"); p.add_argument("--type", choices=["app", "audit"], default="app"); p.add_argument("-n", "--lines", type=int, default=100); p.set_defaults(func=cmd_logs)
     sub.add_parser("backups", help="列出备份").set_defaults(func=cmd_backups)
-
-    p_rb = sub.add_parser("rollback", help="回滚指定备份")
-    p_rb.add_argument("backup_id")
-    p_rb.add_argument("--force", action="store_true", help="即使文件被外部改过也强制还原")
-    p_rb.set_defaults(func=cmd_rollback)
-
-    p_rba = sub.add_parser("rollback-all", help="回滚全部已应用补丁")
-    p_rba.add_argument("--force", action="store_true")
-    p_rba.set_defaults(func=cmd_rollback_all)
-
-    p_cfg = sub.add_parser("config", help="查看/修改配置")
-    p_cfg.add_argument("--set", action="append", metavar="key=value")
-    p_cfg.set_defaults(func=cmd_config)
-
-    p_serve = sub.add_parser("serve", help="启动 Web 服务")
-    p_serve.add_argument("--port", type=int, default=None)
-    p_serve.set_defaults(func=cmd_serve)
-
-    sub.add_parser("doctor", help="安装后自检（环境/依赖/连通性/补丁状态）"
-                   ).set_defaults(func=cmd_doctor)
-
+    p = sub.add_parser("rollback", help="回滚指定备份"); p.add_argument("backup_id"); p.add_argument("--force", action="store_true"); p.set_defaults(func=cmd_rollback)
+    p = sub.add_parser("rollback-all", help="回滚全部已应用补丁"); p.add_argument("--force", action="store_true"); p.set_defaults(func=cmd_rollback_all)
+    p = sub.add_parser("config", help="查看/修改配置"); p.add_argument("--set", action="append", metavar="key=value"); p.set_defaults(func=cmd_config)
+    p = sub.add_parser("serve", help="启动 Web 服务"); p.add_argument("--port", type=int, default=None); p.set_defaults(func=cmd_serve)
+    sub.add_parser("doctor", help="安装后自检（环境/依赖/连通性/补丁状态）").set_defaults(func=cmd_doctor)
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
-        parser.print_help()
-        return 0
-    if args.func is not cmd_serve:
-        env.ensure_dirs()
+        parser.print_help(); return 0
+    if args.func is not cmd_serve: env.ensure_dirs()
     return args.func(args)
 
 

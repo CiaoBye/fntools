@@ -1,18 +1,6 @@
-"""Emby 客户端。
-
-职责：
-* 查询媒体项（含图片版本标记 ImageTags —— 这是"海报是否变了"的可靠依据）
-* 下载指定类型、指定尺寸的图片
-* 解析 Emby Webhooks 插件推送的事件
-
-Emby 的图片 URL 形如：
-    {base}/Items/{id}/Images/{Type}?maxWidth=2000&tag={tag}
-带 tag 可以精确命中某个版本，避免拿到旧缓存。
-"""
-
+"""Emby 客户端：媒体项查询、图片下载与 Webhook 解析。"""
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import urllib.error
@@ -24,8 +12,6 @@ from typing import Any, Callable
 from clients import http_ipv4, image_format
 
 IMAGE_TYPES = ("Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc", "Box")
-
-# 单张图片下载上限：Emby 海报/背景按 maxWidth 缩放后通常只有几百 KB，25 MB 足够宽松。
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_JSON_BYTES = 32 * 1024 * 1024
 _READ_CHUNK = 256 * 1024
@@ -35,13 +21,17 @@ _is_loopback_url = http_ipv4.is_loopback_url
 _sanitize_error = http_ipv4.sanitize_error_text
 is_raster_image = image_format.is_raster_image
 
+EVENT_ALIASES = {
+    "item.updated": "ItemUpdated", "itemupdated": "ItemUpdated",
+    "library.new": "ItemAdded", "item.added": "ItemAdded", "itemadded": "ItemAdded",
+}
+
 
 def is_safe_emby_path_segment(value: str | int) -> bool:
-    """仅接受可原样置于 Emby 路径中的单段标识。"""
     if isinstance(value, bool):
         return False
-    segment = str(value) if isinstance(value, (str, int)) else ""
-    return segment not in {".", ".."} and bool(re.fullmatch(r"[A-Za-z0-9_.~-]+", segment))
+    seg = str(value) if isinstance(value, (str, int)) else ""
+    return seg not in {".", ".."} and bool(re.fullmatch(r"[A-Za-z0-9_.~-]+", seg))
 
 
 def is_oversize_error(msg: str) -> bool:
@@ -50,18 +40,13 @@ def is_oversize_error(msg: str) -> bool:
 
 
 def shrink_to_limit(emby: Any, item_id: str, image_type: str, data: bytes | None, ctype: str, *,
-                    tag: str, max_width: int, limit: int,
-                    max_bytes: int | None = None) -> tuple[bytes, str]:
-    """图片超过 limit（或初次下载触发限流 data=None）时让 Emby 转码重取（分辨率不变）。"""
+                    tag: str, max_width: int, limit: int, max_bytes: int | None = None) -> tuple[bytes, str]:
     if data is not None and len(data) <= limit:
         return data, ctype
-    fmt = "webp" if image_type == "Logo" else "jpg"   # Logo 需要保留透明通道，不能转 JPG
-    best: bytes = data or b""
-    best_type: str = ctype
+    fmt, best, best_type = ("webp" if image_type == "Logo" else "jpg"), data or b"", ctype
     extra = {"max_bytes": max_bytes} if max_bytes is not None else {}
     for quality in OVERSIZE_RETRY_QUALITIES:
-        smaller, kind = emby.download_image(item_id, image_type, tag=tag, max_width=max_width,
-                                            quality=quality, fmt=fmt, **extra)
+        smaller, kind = emby.download_image(item_id, image_type, tag=tag, max_width=max_width, quality=quality, fmt=fmt, **extra)
         if not smaller or not is_raster_image(smaller):
             continue
         if not best or len(smaller) < len(best):
@@ -70,18 +55,9 @@ def shrink_to_limit(emby: Any, item_id: str, image_type: str, data: bytes | None
             break
     return best, best_type
 
-# Emby Webhooks 插件可能推送的事件名（不同版本大小写不一）
-EVENT_ALIASES = {
-    "item.updated": "ItemUpdated",
-    "itemupdated": "ItemUpdated",
-    "library.new": "ItemAdded",
-    "item.added": "ItemAdded",
-    "itemadded": "ItemAdded",
-}
-
 
 class EmbyFetchError(RuntimeError):
-    """An Emby library request failed; callers must retain their old baseline."""
+    pass
 
 
 @dataclass
@@ -102,29 +78,19 @@ class EmbyItem:
     @classmethod
     def from_api(cls, raw: dict) -> "EmbyItem":
         return cls(
-            id=str(raw.get("Id", "")),
-            name=raw.get("Name", "") or "",
-            item_type=raw.get("Type", "") or "",
-            path=raw.get("Path", "") or "",
-            image_tags=raw.get("ImageTags") or {},
-            backdrop_tags=raw.get("BackdropImageTags") or [],
-            provider_ids=raw.get("ProviderIds") or {},
-            series_id=str(raw.get("SeriesId", "") or ""),
-            series_name=raw.get("SeriesName", "") or "",
-            parent_id=str(raw.get("ParentId", "") or ""),
-            index_number=raw.get("IndexNumber"),
+            id=str(raw.get("Id", "")), name=raw.get("Name", "") or "", item_type=raw.get("Type", "") or "",
+            path=raw.get("Path", "") or "", image_tags=raw.get("ImageTags") or {},
+            backdrop_tags=raw.get("BackdropImageTags") or [], provider_ids=raw.get("ProviderIds") or {},
+            series_id=str(raw.get("SeriesId", "") or ""), series_name=raw.get("SeriesName", "") or "",
+            parent_id=str(raw.get("ParentId", "") or ""), index_number=raw.get("IndexNumber"),
             parent_index_number=raw.get("ParentIndexNumber"),
         )
 
     def has_image(self, image_type: str = "Primary") -> bool:
-        if image_type == "Backdrop":
-            return bool(self.backdrop_tags)
-        return bool(self.image_tags.get(image_type))
+        return bool(self.backdrop_tags if image_type == "Backdrop" else self.image_tags.get(image_type))
 
     def tag_of(self, image_type: str = "Primary") -> str:
-        if image_type == "Backdrop":
-            return self.backdrop_tags[0] if self.backdrop_tags else ""
-        return self.image_tags.get(image_type, "")
+        return (self.backdrop_tags[0] if self.backdrop_tags else "") if image_type == "Backdrop" else self.image_tags.get(image_type, "")
 
     def to_dict(self) -> dict:
         return {
@@ -132,8 +98,7 @@ class EmbyItem:
             "image_tags": self.image_tags, "backdrop_tags": self.backdrop_tags,
             "providers": self.provider_ids, "series_id": self.series_id,
             "series_name": self.series_name, "parent_id": self.parent_id,
-            "index_number": self.index_number,
-            "parent_index_number": self.parent_index_number,
+            "index_number": self.index_number, "parent_index_number": self.parent_index_number,
         }
 
 
@@ -148,80 +113,49 @@ class WebhookEvent:
 
     @property
     def affected_types(self) -> list[str]:
-        """该事件涉及哪些图片类型（用于决定同步范围）。"""
         if self.item_type in ("Movie", "Series", "BoxSet", "Season"):
             return ["Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc"]
         return ["Primary", "Backdrop", "Thumb"]
 
 
 def parse_webhook(payload: dict) -> WebhookEvent | None:
-    """解析 Emby Webhooks 推送体，兼容几种常见结构。"""
     if not isinstance(payload, dict):
         return None
-
-    event = str(payload.get("Event") or payload.get("event")
-                or payload.get("NotificationType") or payload.get("type") or "")
-    normalized = EVENT_ALIASES.get(event.lower(), event)
-
-    item = payload.get("Item") or payload.get("item") or {}
-    if not isinstance(item, dict):
-        item = {}
-
+    event = str(payload.get("Event") or payload.get("event") or payload.get("NotificationType") or payload.get("type") or "")
+    item = payload.get("Item") or payload.get("item")
+    item = item if isinstance(item, dict) else {}
     item_id = str(item.get("Id") or payload.get("ItemId") or payload.get("item_id") or "")
-    item_type = str(item.get("Type") or payload.get("ItemType") or payload.get("type") or "")
-    name = str(item.get("Name") or payload.get("Name") or "")
-    path = str(item.get("Path") or payload.get("Path") or "")
-
     if not item_id and not event:
         return None
-    return WebhookEvent(event=normalized, item_id=item_id, item_type=item_type,
-                        name=name, path=path, raw=payload)
+    return WebhookEvent(
+        event=EVENT_ALIASES.get(event.lower(), event), item_id=item_id,
+        item_type=str(item.get("Type") or payload.get("ItemType") or payload.get("type") or ""),
+        name=str(item.get("Name") or payload.get("Name") or ""),
+        path=str(item.get("Path") or payload.get("Path") or ""), raw=payload,
+    )
 
 
 class EmbyClient:
-    #: 连通性探测的超时。刻意远小于 `timeout`：
-    #: 补丁的 `check()` 会在**服务启动路径**上同步执行，若 Emby 离线或地址不可达，
-    #: 30 秒的连接超时会让服务整整 30 秒不监听端口 ——
-    #: 前端 iframe 表现为打不开或白屏，用户以为应用坏了。
-    #: 探测只回答「能不能连上」，3 秒足够；真正同步图片仍走完整的 `timeout`。
     PROBE_TIMEOUT = 3
 
-    def __init__(self, base: str, token: str = "", *, timeout: int = 30,
-                 user_id: str = "", probe_timeout: int | None = None):
-        self.base = base.rstrip("/")
-        self.token = token
-        self.timeout = timeout
+    def __init__(self, base: str, token: str = "", *, timeout: int = 30, user_id: str = "", probe_timeout: int | None = None):
+        self.base, self.token, self.timeout, self.user_id = base.rstrip("/"), token, timeout, user_id
         self.probe_timeout = self.PROBE_TIMEOUT if probe_timeout is None else probe_timeout
-        self.user_id = user_id
 
-    # ---- 基础请求 -----------------------------------------------------------
     def _headers(self) -> dict[str, str]:
-        h = {"Accept": "application/json"}
-        if self.token:
-            h["X-Emby-Token"] = self.token
-        return h
+        return {"Accept": "application/json", **({"X-Emby-Token": self.token} if self.token else {})}
 
     def _open(self, req: urllib.request.Request, *, timeout: float | None = None):
-        effective = self.timeout if timeout is None else timeout
         return http_ipv4.open_same_origin_request(
-            req,
-            timeout=effective,
-            loopback_no_proxy=_is_loopback_url(self.base),
-            err_cls=EmbyFetchError,
-            err_msg="Emby 请求被跨源重定向，已拒绝",
+            req, timeout=self.timeout if timeout is None else timeout,
+            loopback_no_proxy=_is_loopback_url(self.base), err_cls=EmbyFetchError, err_msg="Emby 请求被跨源重定向，已拒绝",
         )
 
-    def api(self, path: str, params: dict | None = None,
-            timeout: float | None = None) -> tuple[bool, Any, str]:
-        q = dict(params or {})
-        if self.token:
-            q["api_key"] = self.token
-        url = f"{self.base}{path}"
-        if q:
-            url += "?" + urllib.parse.urlencode(q)
-        req = urllib.request.Request(url, headers=self._headers())
+    def api(self, path: str, params: dict | None = None, timeout: float | None = None) -> tuple[bool, Any, str]:
+        q = {**(params or {}), **({"api_key": self.token} if self.token else {})}
+        url = f"{self.base}{path}" + (f"?{urllib.parse.urlencode(q)}" if q else "")
         try:
-            with self._open(req, timeout=timeout) as resp:
+            with self._open(urllib.request.Request(url, headers=self._headers()), timeout=timeout) as resp:
                 raw = resp.read(_MAX_JSON_BYTES + 1)
                 if len(raw) > _MAX_JSON_BYTES:
                     return False, None, "Emby 响应体超过上限"
@@ -232,50 +166,32 @@ class EmbyClient:
         except Exception as exc:
             return False, None, _sanitize_error(exc, self.token)
 
-    # ---- 查询 ---------------------------------------------------------------
-    def system_info(self) -> tuple[bool, dict, str]:
-        return self.api("/System/Info")
+    def system_info(self) -> tuple[bool, dict, str]: return self.api("/System/Info")
 
     def server_name(self) -> str:
         ok, data, _ = self.api("/System/Info/Public")
-        if ok and isinstance(data, dict):
-            return data.get("ServerName", "")
-        return ""
+        return data.get("ServerName", "") if ok and isinstance(data, dict) else ""
 
-    def item(self, item_id: str, *, fields: str = "Path,ImageTags,ProviderIds,SeriesId,"
-                                                  "SeriesName,ParentId,IndexNumber,"
-                                                  "ParentIndexNumber,BackdropImageTags") -> EmbyItem | None:
-        if not is_safe_emby_path_segment(item_id) or (
-                self.user_id and not is_safe_emby_path_segment(self.user_id)):
+    def item(self, item_id: str, *, fields: str = "Path,ImageTags,ProviderIds,SeriesId,SeriesName,ParentId,IndexNumber,ParentIndexNumber,BackdropImageTags") -> EmbyItem | None:
+        if not is_safe_emby_path_segment(item_id) or (self.user_id and not is_safe_emby_path_segment(self.user_id)):
             return None
-        path = f"/Items/{item_id}"
-        params = {"Fields": fields}
+        path, params = f"/Items/{item_id}", {"Fields": fields}
         ok, data, _ = self.api(f"/Users/{self.user_id}{path}" if self.user_id else path, params)
         if not ok or not isinstance(data, dict):
             ok, data, _ = self.api(path, params)
         if ok and isinstance(data, dict):
             return EmbyItem.from_api(data)
-        # 部分 Emby 实例允许列表查询，却对单条 /Items/<id> 返回 404。
-        # Webhook 和单条同步仍需按 ID 定位，沿用轮询已验证可用的完整列表。
         try:
-            return next((item for item in self.items(
-                item_types="Movie,Series,BoxSet", limit=2000,
-                fields=fields, strict=True)
-                if item.id == str(item_id)), None)
+            return next((it for it in self.items(item_types="Movie,Series,BoxSet", limit=2000, fields=fields, strict=True) if it.id == str(item_id)), None)
         except EmbyFetchError:
-            pass
-        return None
+            return None
 
-    def items(self, *, recursive: bool = True, item_types: str = "",
-              limit: int = 500, fields: str = "Path,ImageTags,ProviderIds",
-              strict: bool = False) -> list[EmbyItem]:
-        params: dict[str, Any] = {"Recursive": str(recursive).lower(), "Limit": limit,
-                                  "Fields": fields}
+    def items(self, *, recursive: bool = True, item_types: str = "", limit: int = 500,
+              fields: str = "Path,ImageTags,ProviderIds", strict: bool = False) -> list[EmbyItem]:
+        params: dict[str, Any] = {"Recursive": str(recursive).lower(), "Limit": limit, "Fields": fields}
         if item_types:
             params["IncludeItemTypes"] = item_types
-        collected: list[EmbyItem] = []
-        seen_ids: set[str] = set()
-        total: int | None = None
+        collected, seen_ids, total = [], set(), None
         for _ in range(1000 if strict else 1):
             if strict:
                 params["StartIndex"] = len(collected)
@@ -310,12 +226,9 @@ class EmbyClient:
                 if len(collected) > total:
                     raise EmbyFetchError("Emby 媒体总数与返回条目不一致")
                 return collected
-            # total 缺失时不能仅因单页短于 limit 就判定末页（上游服务端可能有更小的页长上限）；
-            # 继续按 StartIndex 翻页直至收到空页（已由 seen_ids 与最大页数保护防死循环）。
         raise EmbyFetchError("Emby 媒体列表分页过多，已保留原同步基线")
 
     def virtual_folders(self) -> list[dict]:
-        """媒体库（虚拟文件夹）及其目录：[{name, locations}]。"""
         ok, folders, err = self.api("/Library/VirtualFolders")
         if not ok or not isinstance(folders, list):
             raise EmbyFetchError(f"读取 Emby 媒体库失败：{err or '响应格式异常'}")
@@ -323,83 +236,57 @@ class EmbyClient:
         for f in folders:
             if not isinstance(f, dict):
                 raise EmbyFetchError("Emby 媒体库列表包含非对象条目")
-            raw_name = f.get("Name")
-            if not isinstance(raw_name, str) or not raw_name.strip():
+            if not isinstance(raw_name := f.get("Name"), str) or not raw_name.strip():
                 raise EmbyFetchError("Emby 媒体库列表条目缺少有效 Name")
             raw_locs = f.get("Locations")
             if raw_locs is None:
                 locs: list[str] = []
             elif isinstance(raw_locs, list):
-                locs = []
-                for x in raw_locs:
-                    if not isinstance(x, str) or not x.strip():
-                        raise EmbyFetchError("Emby 媒体库 Locations 包含无效路径")
-                    locs.append(x)
+                if any(not isinstance(x, str) or not x.strip() for x in raw_locs):
+                    raise EmbyFetchError("Emby 媒体库 Locations 包含无效路径")
+                locs = list(raw_locs)
             else:
                 raise EmbyFetchError("Emby 媒体库 Locations 字段格式异常")
             out.append({"name": raw_name.strip(), "locations": locs})
         return out
 
     def library_covers(self) -> list[dict]:
-        """媒体库（虚拟文件夹）及其 Primary 封面标记：[{name, id, tag}]；tag 为空表示无封面。"""
         ok, folders, err = self.api("/Library/VirtualFolders")
         if not ok or not isinstance(folders, list):
             raise EmbyFetchError(f"读取 Emby 媒体库失败：{err or '响应格式异常'}")
-        libs = [{"name": str(f.get("Name") or ""), "id": str(f.get("ItemId") or "")}
-                for f in folders if isinstance(f, dict) and f.get("Name") and f.get("ItemId")]
+        libs = [{"name": str(f["Name"]), "id": str(f["ItemId"])} for f in folders if isinstance(f, dict) and f.get("Name") and f.get("ItemId")]
         if not libs:
             return []
-        ok, data, err = self.api("/Items", {"Ids": ",".join(x["id"] for x in libs),
-                                            "Fields": "ImageTags"})
+        ok, data, err = self.api("/Items", {"Ids": ",".join(x["id"] for x in libs), "Fields": "ImageTags"})
         if not ok or not isinstance(data, dict) or not isinstance(data.get("Items"), list):
             raise EmbyFetchError(f"读取 Emby 媒体库封面失败：{err or '响应格式异常'}")
-        tags = {str(i.get("Id")): str((i.get("ImageTags") or {}).get("Primary") or "")
-                for i in data["Items"] if isinstance(i, dict)}
+        tags = {str(i.get("Id")): str((i.get("ImageTags") or {}).get("Primary") or "") for i in data["Items"] if isinstance(i, dict)}
         for lib in libs:
             lib["tag"] = tags.get(lib["id"], "")
         return libs
 
-    def image_url(self, item_id: str, image_type: str = "Primary", *,
-                  tag: str = "", max_width: int = 2000, quality: int = 90,
-                  fmt: str = "") -> str:
+    def image_url(self, item_id: str, image_type: str = "Primary", *, tag: str = "", max_width: int = 2000, quality: int = 90, fmt: str = "") -> str:
         if not is_safe_emby_path_segment(item_id) or not is_safe_emby_path_segment(image_type):
             raise ValueError("无效的 Emby 条目 ID 或图片类型")
         q: dict[str, Any] = {"maxWidth": max_width, "quality": quality}
-        if tag:
-            q["tag"] = tag
-        if fmt:
-            q["format"] = fmt
-        if self.token:
-            q["api_key"] = self.token
-        return f"{self.base}/Items/{item_id}/Images/{image_type}?" + urllib.parse.urlencode(q)
+        if tag: q["tag"] = tag
+        if fmt: q["format"] = fmt
+        if self.token: q["api_key"] = self.token
+        return f"{self.base}/Items/{item_id}/Images/{image_type}?{urllib.parse.urlencode(q)}"
 
-    def download_image(self, item_id: str, image_type: str = "Primary", *,
-                       tag: str = "", max_width: int = 2000,
-                       quality: int = 90,
-                       max_bytes: int = MAX_IMAGE_BYTES,
-                       fmt: str = "") -> tuple[bytes | None, str]:
-        """下载图片；失败时返回 (None, 原因)。fmt 指定时由 Emby 转码（jpg/webp）。
-
-        流式读取并在超过 max_bytes 时立即中止，避免异常响应把整个文件读进内存；
-        Content-Type 必须是 image/*（SVG 等是否可用由调用方按魔数再判断）。
-        """
+    def download_image(self, item_id: str, image_type: str = "Primary", *, tag: str = "", max_width: int = 2000,
+                       quality: int = 90, max_bytes: int = MAX_IMAGE_BYTES, fmt: str = "") -> tuple[bytes | None, str]:
         try:
-            url = self.image_url(item_id, image_type, tag=tag, max_width=max_width,
-                                 quality=quality, fmt=fmt)
-            req = urllib.request.Request(url, headers=self._headers())
-            with self._open(req) as resp:
+            url = self.image_url(item_id, image_type, tag=tag, max_width=max_width, quality=quality, fmt=fmt)
+            with self._open(urllib.request.Request(url, headers=self._headers())) as resp:
                 ctype = resp.headers.get("Content-Type", "") or ""
                 if not ctype.split(";", 1)[0].strip().lower().startswith("image/"):
                     return None, f"Emby 返回的不是图片（{ctype or '未知类型'}）"
                 length = resp.headers.get("Content-Length")
                 if length and str(length).isdigit() and int(length) > max_bytes:
                     return None, f"图片超过 {max_bytes // (1024 * 1024)}MB，已跳过"
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = resp.read(min(_READ_CHUNK, max_bytes + 1 - total))
-                    if not chunk:
-                        break
+                chunks, total = [], 0
+                while chunk := resp.read(min(_READ_CHUNK, max_bytes + 1 - total)):
                     chunks.append(chunk)
                     total += len(chunk)
                     if total > max_bytes:
@@ -409,29 +296,23 @@ class EmbyClient:
             return None, _sanitize_error(exc, self.token)
 
     def test(self) -> tuple[bool, str]:
-        """连通性探测：使用短超时，避免拖慢服务启动与补丁状态检查。"""
         ok, data, err = self.api("/System/Info", timeout=self.probe_timeout)
         if not ok:
             return False, err or "连接失败"
-        name = (data or {}).get("ServerName", "")
-        ver = (data or {}).get("Version", "")
-        return True, f"{name} {ver}".strip()
+        return True, f"{(data or {}).get('ServerName', '')} {(data or {}).get('Version', '')}".strip()
 
     def api_post(self, path: str, body: dict | None = None) -> tuple[bool, Any, str]:
         url = f"{self.base}{path}"
         if self.token:
             url += ("&" if "?" in url else "?") + "api_key=" + urllib.parse.quote(self.token, safe="")
-        data = json.dumps(body or {}).encode("utf-8")
-        headers = self._headers()
-        headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        req = urllib.request.Request(url, data=json.dumps(body or {}).encode("utf-8"), headers=headers, method="POST")
         try:
             with self._open(req) as resp:
-                res_bytes = resp.read(_MAX_JSON_BYTES + 1)
-                if len(res_bytes) > _MAX_JSON_BYTES:
+                raw = resp.read(_MAX_JSON_BYTES + 1)
+                if len(raw) > _MAX_JSON_BYTES:
                     return False, None, "Emby 响应体超过上限"
-                data_out = json.loads(res_bytes.decode("utf-8")) if res_bytes else {}
-                return True, data_out, ""
+                return True, json.loads(raw.decode("utf-8")) if raw else {}, ""
         except urllib.error.HTTPError as exc:
             exc.close()
             return False, None, f"HTTP {exc.code}"
@@ -440,21 +321,13 @@ class EmbyClient:
 
     @staticmethod
     def _hook_token_suffix(webhook_url: str) -> str:
-        """取回调地址里的 /hook/emby/<token> 部分，用来识别 FnTools 自己注册过的旧地址。"""
-        path = urllib.parse.urlsplit(webhook_url).path
-        marker = "/hook/emby/"
+        path, marker = urllib.parse.urlsplit(webhook_url).path, "/hook/emby/"
         if marker not in path:
             return ""
-        token = path.split(marker, 1)[1].strip("/")
-        return f"{marker}{token}" if token else ""
+        tok = path.split(marker, 1)[1].strip("/")
+        return f"{marker}{tok}" if tok else ""
 
     def ensure_webhook(self, webhook_url: str, *, can_write: Callable[[], bool] | None = None) -> tuple[bool, str]:
-        """尝试静默在 Emby Webhooks 插件中注册/核对当前回调地址。
-
-        同一 webhook token 的旧地址（例如改过 NAS 地址或端口后遗留的）会先移除，
-        避免 Emby 继续往失效地址推送。插件配置结构沿用 {Hooks: [{Url, Events}]}
-        的兼容读取方式；不同插件版本未逐一实机验证。
-        """
         if not self.base or not self.token or not webhook_url:
             return False, "Emby 连接参数未就绪"
         try:
@@ -464,20 +337,11 @@ class EmbyClient:
                 if not isinstance(hooks, list):
                     return False, "Emby Webhooks 插件配置结构无法识别，已使用定时轮询自动对齐"
                 suffix = self._hook_token_suffix(webhook_url)
-
-                def stale(h) -> bool:
-                    url = str(h.get("Url") or "") if isinstance(h, dict) else ""
-                    if not suffix or url == webhook_url:
-                        return False
-                    return urllib.parse.urlsplit(url).path.rstrip("/") == suffix
-                kept = [h for h in hooks if not stale(h)]
+                kept = [h for h in hooks if not (isinstance(h, dict) and suffix and (u := str(h.get("Url") or "")) != webhook_url and urllib.parse.urlsplit(u).path.rstrip("/") == suffix)]
                 removed = len(hooks) - len(kept)
                 exists = any(isinstance(h, dict) and h.get("Url") == webhook_url for h in kept)
                 if not exists:
-                    kept.append({
-                        "Url": webhook_url,
-                        "Events": ["item.updated", "library.new", "item.added"],
-                    })
+                    kept.append({"Url": webhook_url, "Events": ["item.updated", "library.new", "item.added"]})
                 if removed or not exists:
                     if can_write is not None and not can_write():
                         return False, "Webhook 注册已取消"
@@ -486,8 +350,7 @@ class EmbyClient:
                     if not p_ok:
                         return False, err
                     note = f"（已移除 {removed} 个旧地址）" if removed else ""
-                    return True, ("已自动注册 Webhook 到 Emby" if not exists
-                                  else "Emby Webhook 已就绪") + note
+                    return True, ("已自动注册 Webhook 到 Emby" if not exists else "Emby Webhook 已就绪") + note
                 return True, "Emby Webhook 已就绪"
         except Exception as exc:
             return False, str(exc)

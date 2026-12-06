@@ -1,11 +1,4 @@
-"""三大图标补丁共用的基础能力（单一权威来源）。
-
-收敛原先在 docker_icon_manager / compose_icons / fnos_app_icons 三处重复实现的：
-  * 缓存目录、自备图标目录、在线覆盖索引路径解析与 IconLibrary 构造；
-  * PNG 体积与结构统一校验；
-  * base64 / URL / 跨目标复用（含 reuse_sha256 防漂移校验）/ 图标库条目解析；
-  * 静态副本补偿同步与跨补丁「已用图标」聚合。
-"""
+"""三大图标补丁共用的基础能力（单一权威来源）。"""
 
 from __future__ import annotations
 
@@ -22,35 +15,31 @@ from core import backup as _backup
 from core import env as _env
 from core import patch as _patch
 from core import store as _store
-from core.fs import sha256_bytes
+from core.fs import read_regular_nofollow, sha256_bytes
 
 LIBRARY_INDEX = Path(__file__).resolve().parents[2] / "data" / "docker_icons.json"
 MAX_ICON_BYTES = 5 * 1024 * 1024
 DEFAULT_SOURCE = "hd"
 
 
-def cache_dir() -> Path:
-    """图标缓存目录：可在「设置」里改；留空则用数据目录下的 icon-cache。"""
-    configured = str(_store.CONFIG.get("icon_cache_dir") or "").strip()
+def _cfg_dir(key: str, default_name: str) -> Path:
+    configured = str(_store.CONFIG.get(key) or "").strip()
     if configured:
         candidate = Path(configured).expanduser()
         if candidate.is_absolute():
             return candidate
-    return Path(_env.DATA_ROOT) / "icon-cache"
+    return Path(_env.DATA_ROOT) / default_name
+
+
+def cache_dir() -> Path:
+    return _cfg_dir("icon_cache_dir", "icon-cache")
 
 
 def local_dir() -> Path:
-    """用户自行下载图标的目录：把 `<图标名>.png` 放进去即可被直接使用。"""
-    configured = str(_store.CONFIG.get("icon_local_dir") or "").strip()
-    if configured:
-        candidate = Path(configured).expanduser()
-        if candidate.is_absolute():
-            return candidate
-    return Path(_env.DATA_ROOT) / "icons-local"
+    return _cfg_dir("icon_local_dir", "icons-local")
 
 
 def overlay_index_path() -> Path:
-    """在线自动刷新后的图标库覆盖索引路径（存于数据目录，不触碰只读包文件）。"""
     return Path(_env.DATA_ROOT) / "icon-index-overlay.json"
 
 
@@ -66,14 +55,9 @@ def outbound_proxy_url(proxy_url: str | None = None) -> str:
     return ""
 
 
-def build_library(
-    *,
-    cache: Path | None = None,
-    local: Path | None = None,
-    overlay: Path | None = None,
-    index_path: Path | None = None,
-    proxy_url: str | None = None,
-) -> IconLibrary:
+def build_library(*, cache: Path | None = None, local: Path | None = None,
+                  overlay: Path | None = None, index_path: Path | None = None,
+                  proxy_url: str | None = None) -> IconLibrary:
     return IconLibrary(
         cache if cache is not None else cache_dir(),
         index_path if index_path is not None else LIBRARY_INDEX,
@@ -84,38 +68,62 @@ def build_library(
 
 
 def validate_png_icon(data: bytes, *, max_bytes: int = MAX_ICON_BYTES) -> None:
-    """统一校验图标大小上限与 PNG 结构完整性；不合格抛 ValueError。"""
     if len(data) > max_bytes:
         raise ValueError("图标不能超过 5 MB")
-    problem = png_problem(data)
-    if problem:
+    if problem := png_problem(data):
         raise ValueError(f"图标内容不合格：{problem}")
 
 
+def write_mounted_icon(
+    stored: Path, static: Path, data: bytes,
+    save: Callable[[dict[str, Any] | None], None], sync: Callable[..., Any],
+    previous: dict[str, Any] | None, entry: dict[str, Any],
+) -> None:
+    paths = (stored, static)
+    snapshots: list[bytes | None] = []
+    for path in paths:
+        snapshot = read_regular_nofollow(path, max_bytes=MAX_ICON_BYTES)
+        if snapshot is None:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("现有图标无法安全备份，已拒绝覆盖")
+        snapshots.append(snapshot)
+    written = 0
+    try:
+        for path in paths:
+            _backup.atomic_write(str(path), data, mode=0o644)
+            written += 1
+        save(entry)
+        sync(required=True)
+    except Exception:
+        try:
+            for path, snapshot in zip(paths[:written], snapshots):
+                if snapshot is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _backup.atomic_write(str(path), snapshot, mode=0o644)
+        finally:
+            if written == len(paths):
+                save(previous)
+        raise
+
+
 def read_existing_icon_bytes(reuse_source: str, reuse_name: str) -> bytes | None:
-    """从本机已保存的图标中按 source/name 安全读取 PNG 字节（跨目标一键复用）。"""
-    src = str(reuse_source or "").strip()
-    name = str(reuse_name or "").strip()
+    src, name = str(reuse_source or "").strip(), str(reuse_name or "").strip()
     if src not in {"docker", "container", "image-fallback", "compose", "app"} or not name:
         return None
-    pid = {"compose": "compose-icons", "app": "fnos-app-icons"}.get(src, "docker-icon-manager")
-    p = _patch.get(pid)
-    if p is None or not hasattr(p, "icon_bytes"):
-        return None
-    return p.icon_bytes(src, name)
+    p = _patch.get({"compose": "compose-icons", "app": "fnos-app-icons"}.get(src, "docker-icon-manager"))
+    return p.icon_bytes(src, name) if p is not None and hasattr(p, "icon_bytes") else None
 
 
-def resolve_icon_payload(
-    body: dict,
-    *,
-    library_fn: Callable[[], IconLibrary],
-    fallback_name: str = "",
-) -> tuple[bytes, str, str]:
-    """解析图标写入请求体：支持 base64 上传 / https 直链 / 跨目标本地复用（带 sha256 校验）/ 图标库条目。"""
+def resolve_icon_payload(body: dict, *, library_fn: Callable[[], IconLibrary],
+                         fallback_name: str = "") -> tuple[bytes, str, str]:
     source = str(body.get("source") or "").strip()
     name = str(body.get("name") or body.get("filename") or "").strip()
-    b64_raw = body.get("data_base64") or body.get("image_base64")
-    if b64_raw:
+    if b64_raw := (body.get("data_base64") or body.get("image_base64")):
         raw = str(b64_raw)
         if raw.startswith("data:"):
             _, _, raw = raw.partition(",")
@@ -144,7 +152,6 @@ def resolve_icon_payload(
 
 
 def sync_static_copy(stored: Path, static: Path) -> None:
-    """若持久化副本存在而静态副本缺失，原子补齐静态副本。"""
     if stored.is_file() and not static.is_file():
         try:
             static.parent.mkdir(parents=True, exist_ok=True)
@@ -154,33 +161,22 @@ def sync_static_copy(stored: Path, static: Path) -> None:
 
 
 def collect_used_icons(docker_mgr: Any) -> list[dict[str, Any]]:
-    """汇总全部已使用的自定义图标（按内容去重），供工作台跨目标零下载一键复用。"""
     seen: dict[str, dict[str, Any]] = {}
 
     def _add(reuse_source: str, reuse_name: str, entry: dict[str, Any], target_label: str) -> None:
         if not isinstance(entry, dict) or not entry or not reuse_name:
             return
-        sha = str(entry.get("sha256") or "")
-        src = str(entry.get("source") or "")
-        name = str(entry.get("name") or reuse_name)
-        at = int(entry.get("at") or 0)
+        sha, src, name, at = str(entry.get("sha256") or ""), str(entry.get("source") or ""), str(entry.get("name") or reuse_name), int(entry.get("at") or 0)
         key = sha or f"{reuse_source}:{reuse_name}"
-        existing = seen.get(key)
-        if existing:
+        if existing := seen.get(key):
             if target_label and target_label not in existing["used_in"]:
                 existing["used_in"].append(target_label)
-            if at > existing["at"]:
-                existing["at"] = at
+            existing["at"] = max(existing["at"], at)
             return
         seen[key] = {
-            "reuse_source": reuse_source,
-            "reuse_name": reuse_name,
-            "source": src,
-            "name": name,
-            "label": name or target_label or reuse_name,
-            "sha256": sha,
-            "at": at,
-            "used_in": [target_label] if target_label else [],
+            "reuse_source": reuse_source, "reuse_name": reuse_name, "source": src,
+            "name": name, "label": name or target_label or reuse_name,
+            "sha256": sha, "at": at, "used_in": [target_label] if target_label else [],
         }
 
     for slug, entry in docker_mgr._assignments().items():
@@ -193,21 +189,16 @@ def collect_used_icons(docker_mgr: Any) -> list[dict[str, Any]]:
         stem = str(entry.get("stem") or "") if isinstance(entry, dict) else ""
         if stem and (docker_mgr._container_static_path(stem).is_file() or docker_mgr._container_stored_path(stem).is_file()):
             _add("container", stem, entry, cname)
-
-    compose_assigns = _store.patch_state("compose-icons").get("assignments") or {}
-    if isinstance(compose_assigns, dict):
-        compose_dir = Path(_env.DATA_ROOT) / "compose-icons"
-        for proj, entry in compose_assigns.items():
-            stem = str(entry.get("project") or proj) if isinstance(entry, dict) else proj
-            if (compose_dir / f"{stem}.png").is_file():
-                _add("compose", stem, entry, str(entry.get("raw_name") or proj) if isinstance(entry, dict) else proj)
-
-    app_assigns = _store.patch_state("fnos-app-icons").get("assignments") or {}
-    if isinstance(app_assigns, dict):
-        app_dir = Path(_env.DATA_ROOT) / "app-icons"
-        for appid, entry in app_assigns.items():
-            if (app_dir / f"{appid}.png").is_file():
-                _add("app", appid, entry, appid)
-
-    items = sorted(seen.values(), key=lambda x: (-x["at"], x["label"].lower()))
-    return items[:32]
+    for pid, subdir, rsrc, stem_key, label_key in (
+        ("compose-icons", "compose-icons", "compose", "project", "raw_name"),
+        ("fnos-app-icons", "app-icons", "app", "", ""),
+    ):
+        assigns = _store.patch_state(pid).get("assignments") or {}
+        if isinstance(assigns, dict):
+            base_dir = Path(_env.DATA_ROOT) / subdir
+            for k, entry in assigns.items():
+                stem = str(entry.get(stem_key) or k) if (stem_key and isinstance(entry, dict)) else k
+                label = str(entry.get(label_key) or k) if (label_key and isinstance(entry, dict)) else k
+                if (base_dir / f"{stem}.png").is_file():
+                    _add(rsrc, stem, entry, label)
+    return sorted(seen.values(), key=lambda x: (-x["at"], x["label"].lower()))[:32]

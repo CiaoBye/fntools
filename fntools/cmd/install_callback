@@ -1,5 +1,5 @@
 #!/bin/bash
-# 安装后回调：初始化数据目录与环境自检
+# 安装后回调：初始化数据目录、环境自检并重启服务。
 
 APP_NAME="fntools"
 APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/fntools}"
@@ -11,10 +11,7 @@ _CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fntools_guard_tmp_data_dir "${DATA_DIR}" || exit 1
 mkdir -p "${DATA_DIR}/logs" "${DATA_DIR}/backups" || exit 1
-if [ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ]; then
-    echo "！安装日志路径不安全，已中止回调" >&2
-    exit 1
-fi
+[ -L "${DATA_DIR}/logs" ] || [ -L "${LOG}" ] && { echo "！安装日志路径不安全，已中止回调" >&2; exit 1; }
 fntools_bump_install_gen "${DATA_DIR}" "${LOG}" || exit 1
 
 SERVER_DIR="$(fntools_resolve_server_dir "${APP_NAME}" "${APP_DEST}" || printf '%s' "${APP_DEST}/server")"
@@ -22,49 +19,18 @@ MAIN="$(fntools_resolve_main_script "${APP_NAME}" "${APP_DEST}" || true)"
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 安装 ====="
-    echo "版本       : ${TRIM_APPVER}"
-    echo "APP_STATUS : ${TRIM_APP_STATUS:-（未设置）}"
-    echo "运行身份   : ${TRIM_RUN_USERNAME}"
-    echo "程序目录   : ${TRIM_APPDEST}"
-    echo "代码目录   : ${SERVER_DIR}"
-    echo "数据目录   : ${DATA_DIR}"
-    echo "服务端口   : ${TRIM_SERVICE_PORT}"
-    echo "生命周期   : ${MAIN:-（未找到）}"
-
+    echo "版本: ${TRIM_APPVER} | APP_STATUS: ${TRIM_APP_STATUS:-（未设置）} | 用户: ${TRIM_RUN_USERNAME} | 端口: ${TRIM_SERVICE_PORT}"
+    echo "程序目录: ${TRIM_APPDEST} | 代码目录: ${SERVER_DIR} | 数据目录: ${DATA_DIR} | 生命周期: ${MAIN:-（未找到）}"
     PY="$(command -v python3 || echo /usr/bin/python3)"
-    if [ -x "${PY}" ]; then
-        echo "python3    : ${PY} ($(${PY} --version 2>&1))"
-    else
-        echo "python3    : 未找到（应用将无法启动）"
-    fi
-
-    if ${PY} -c "import requests" 2>/dev/null; then
-        echo "requests   : 可用"
-    else
-        echo "requests   : 缺失（海报同步补丁需要，可 python3 -m pip install requests）"
-    fi
-
-    if [ -S /var/run/trim_media.sock ]; then
-        echo "飞牛影视   : 已安装（trim_media.sock 存在）"
-    else
-        echo "飞牛影视   : 未检测到"
-    fi
-
+    [ -x "${PY}" ] && echo "python3: ${PY} ($(${PY} --version 2>&1))" || echo "python3: 未找到（应用将无法启动）"
+    ${PY} -c "import requests" 2>/dev/null && echo "requests: 可用" || echo "requests: 缺失（海报同步补丁需要）"
+    [ -S /var/run/trim_media.sock ] && echo "飞牛影视: 已安装" || echo "飞牛影视: 未检测到"
     chmod +x "${SERVER_DIR}/bin/fntools" "${SERVER_DIR}/server.py" 2>/dev/null
-
-    # 重启服务以加载本次安装的代码。
-    # 首次安装时服务尚未运行，restart 内部的 stop 是幂等的；
-    # 覆盖安装（同版本重装）时若旧进程还在跑，不重启就会继续用旧代码。
     if [ -n "${MAIN}" ]; then
         echo "── 重启服务以应用新版本 ──"
-        if ! TRIM_APPDEST="${SERVER_DIR%/server}" TRIM_PKGVAR="${DATA_DIR}" bash "${MAIN}" restart; then
-            echo "！服务重启失败，安装回调未完成"
-            exit 1
-        fi
+        TRIM_APPDEST="${SERVER_DIR%/server}" TRIM_PKGVAR="${DATA_DIR}" bash "${MAIN}" restart || { echo "！服务重启失败，安装回调未完成"; exit 1; }
     else
-        echo "！未找到生命周期脚本 cmd/main，安装回调未完成"
-        exit 1
+        echo "！未找到生命周期脚本 cmd/main，安装回调未完成"; exit 1
     fi
-
     echo "===== 初始化完成 ====="
 } >> "${LOG}" 2>&1

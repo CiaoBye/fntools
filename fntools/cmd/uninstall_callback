@@ -1,5 +1,5 @@
 #!/bin/bash
-# 卸载回调：清理命令行链接与残留服务；补丁回滚在 uninstall_init 中完成（此处仅兜底）
+# 卸载回调：清理命令行链接与残留服务；补丁回滚由 uninstall_init 安排（此处仅兜底）。
 
 DATA_DIR="${TRIM_PKGVAR:-/tmp/fntools-dev}"
 LOG="${DATA_DIR}/logs/uninstall.log"
@@ -14,17 +14,12 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
 
 {
     echo "===== $(date '+%Y-%m-%d %H:%M:%S') FnTools 卸载 ====="
-
     echo "TRIM_APP_STATUS: ${TRIM_APP_STATUS:-（未设置）}"
-
-    # 回滚已移到 uninstall_init：实机确认本回调执行时程序目录已被删除。
-    # 这里只做兜底 —— 仅在真正卸载、且 uninstall_init 没有处理过、程序目录恰好还在时执行。
     APP_NAME="fntools"
     APP_DEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/${APP_NAME}}"
     MARKER="${DATA_DIR}/.uninstall_rollback_done"
     if [ -f "${MARKER}" ]; then
-        echo "回滚已由 uninstall_init 安排（$(cat "${MARKER}" 2>/dev/null)），不重复执行"
-        rm -f "${MARKER}"
+        echo "回滚已由 uninstall_init 安排（$(cat "${MARKER}" 2>/dev/null)），不重复执行"; rm -f "${MARKER}"
     elif [ "${TRIM_APP_STATUS:-}" != "UNINSTALL" ]; then
         echo "不是卸载流程（可能是升级），不回滚补丁"
     else
@@ -35,58 +30,33 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
             WAIT="${FNTOOLS_UNINSTALL_WAIT:-120}"
             FOREGROUND="${FNTOOLS_UNINSTALL_FOREGROUND:-0}"
             MANIFEST="${FNTOOLS_APP_MANIFEST:-${FNTOOLS_UNINSTALL_MANIFEST:-/var/apps/${APP_NAME}/manifest}}"
-            GEN_FILE="${DATA_DIR}/.install_gen"
-            LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
+            GEN_FILE="${DATA_DIR}/.install_gen"; LOCK_FILE="${DATA_DIR}/.lifecycle.lock"
             GEN_AT_UNINSTALL="$(cat "${GEN_FILE}" 2>/dev/null || true)"
             RUNNER="$(mktemp -d "${DATA_DIR}/.uninstall-fallback-XXXXXX" 2>/dev/null || true)"
-            if [ -n "${RUNNER}" ] && cp -a "${SERVER_DIR}" "${RUNNER}/server" 2>/dev/null &&
-                cp "${_CMD_DIR}/_common.sh" "${RUNNER}/_common.sh"; then
+            if [ -n "${RUNNER}" ] && cp -a "${SERVER_DIR}" "${RUNNER}/server" 2>/dev/null && cp "${_CMD_DIR}/_common.sh" "${RUNNER}/_common.sh"; then
                 FALLBACK_JOB='
-                    if ! . "$RUNNER/_common.sh"; then
-                        echo "！无法加载生命周期锁函数，已中止兜底回滚" >> "$LOG"
-                        rm -rf "$RUNNER"; exit 1
-                    fi
-                    gen_changed() {
-                        cur="$(cat "$GEN_FILE" 2>/dev/null || true)"
-                        [ -n "$cur" ] && [ "$cur" != "$GEN_AT_UNINSTALL" ]
-                    }
-                    waited=0
-                    while [ "$waited" -lt "$WAIT" ]; do
-                        step=5
-                        if [ $((WAIT - waited)) -lt 5 ]; then step=$((WAIT - waited)); fi
-                        sleep "$step"; waited=$((waited + step))
+                    . "$RUNNER/_common.sh" || { echo "！无法加载生命周期锁函数，已中止兜底回滚" >> "$LOG"; rm -rf "$RUNNER"; exit 1; }
+                    gen_changed() { cur="$(cat "$GEN_FILE" 2>/dev/null || true)"; [ -n "$cur" ] && [ "$cur" != "$GEN_AT_UNINSTALL" ]; }
+                    w=0
+                    while [ "$w" -lt "$WAIT" ]; do
+                        step=$((WAIT - w < 5 ? WAIT - w : 5)); sleep "$step"; w=$((w + step))
                         if [ -f "$MANIFEST" ] || gen_changed; then
-                            echo "$(date "+%H:%M:%S") 兜底检测到应用已重新安装（升级），保留已应用补丁，不回滚" >> "$LOG"
-                            rm -rf "$RUNNER"; exit 0
+                            echo "$(date "+%H:%M:%S") 兜底检测到应用已重新安装（升级），保留已应用补丁，不回滚" >> "$LOG"; rm -rf "$RUNNER"; exit 0
                         fi
                     done
                     run_fb() {
-                        if [ -f "$MANIFEST" ] || gen_changed; then
-                            echo "$(date "+%H:%M:%S") 兜底检测到应用已重新安装（升级），不回滚" >> "$LOG"
-                            return 0
-                        fi
-                        if ! (cd "$RUNNER/server" && TRIM_PKGVAR="$DATA_DIR" "$PY" bin/fntools rollback-all) >> "$LOG" 2>&1; then
-                            echo "！兜底回滚存在未完成项，详见以上日志" >> "$LOG"
-                        fi
+                        [ -f "$MANIFEST" ] || gen_changed && { echo "$(date "+%H:%M:%S") 兜底检测到应用已重新安装（升级），不回滚" >> "$LOG"; return 0; }
+                        (cd "$RUNNER/server" && TRIM_PKGVAR="$DATA_DIR" "$PY" bin/fntools rollback-all) >> "$LOG" 2>&1 || echo "！兜底回滚存在未完成项，详见以上日志" >> "$LOG"
                     }
-                    if ! fntools_with_lifecycle_lock "$LOCK_FILE" run_fb 2>>"$LOG"; then
-                        echo "！无法在生命周期锁内完成兜底回滚，已中止" >> "$LOG"
-                        rm -rf "$RUNNER"; exit 1
-                    fi
+                    fntools_with_lifecycle_lock "$LOCK_FILE" run_fb 2>>"$LOG" || { echo "！无法在生命周期锁内完成兜底回滚，已中止" >> "$LOG"; rm -rf "$RUNNER"; exit 1; }
                     rm -rf "$RUNNER"
                 '
                 export LOG WAIT MANIFEST GEN_FILE LOCK_FILE GEN_AT_UNINSTALL RUNNER DATA_DIR PY
-                if [ "${FOREGROUND}" = "1" ]; then
-                    bash -c "${FALLBACK_JOB}" || JOB_RC=$?
-                else
-                    nohup bash -c "${FALLBACK_JOB}" >/dev/null 2>&1 &
-                fi
-                if [ "${JOB_RC}" -eq 0 ]; then
-                    echo "--- 兜底回滚任务已安排（等待 ${WAIT} 秒确认非升级）---"
-                fi
+                if [ "${FOREGROUND}" = "1" ]; then bash -c "${FALLBACK_JOB}" || JOB_RC=$?
+                else nohup bash -c "${FALLBACK_JOB}" >/dev/null 2>&1 & fi
+                [ "${JOB_RC}" -eq 0 ] && echo "--- 兜底回滚任务已安排（等待 ${WAIT} 秒确认非升级）---"
             else
-                echo "！兜底无法复制回滚程序到数据目录，跳过回滚"
-                [ -n "${RUNNER}" ] && rm -rf "${RUNNER}"
+                echo "！兜底无法复制回滚程序到数据目录，跳过回滚"; [ -n "${RUNNER}" ] && rm -rf "${RUNNER}"
             fi
         else
             echo "程序目录已不存在（已探测 5 个候选位置），且 uninstall_init 未执行回滚"
@@ -94,16 +64,10 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
         fi
     fi
 
-    # 单元测试隔离守卫：仅当显式设置 FNTOOLS_SKIP_HOST_CLEANUP=1 时跳过宿主机固定路径与 systemctl 操作
     if [ "${FNTOOLS_SKIP_HOST_CLEANUP:-0}" != "1" ]; then
-        # 移除指向本应用的命令行链接（不动同名的其他程序）
         if [ -L /usr/local/bin/fntools ]; then
-            case "$(readlink /usr/local/bin/fntools)" in
-                *"/${APP_NAME}/"*) rm -f /usr/local/bin/fntools && echo "已移除命令行链接 /usr/local/bin/fntools" ;;
-            esac
+            case "$(readlink /usr/local/bin/fntools)" in *"/${APP_NAME}/"*) rm -f /usr/local/bin/fntools && echo "已移除命令行链接 /usr/local/bin/fntools" ;; esac
         fi
-
-        # 清理外部残留的 systemd 服务
         if command -v systemctl >/dev/null 2>&1; then
             systemctl stop fntools.service 2>/dev/null || true
             systemctl disable fntools.service 2>/dev/null || true
@@ -111,7 +75,6 @@ mkdir -p "${DATA_DIR}/logs" 2>/dev/null
             systemctl daemon-reload 2>/dev/null || true
         fi
     fi
-
     echo "备份记录保留在：${DATA_DIR}/backups"
     echo "如需手动还原，可查看其中的 JSON 记录"
     echo "===== 卸载完成 ====="

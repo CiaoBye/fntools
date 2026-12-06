@@ -1,19 +1,4 @@
-"""飞牛影视（trim.media）客户端。
-
-逆向实测得到的接口约定：
-
-* 请求签名（所有 /v/api/v1/* 接口）
-      raw   = [SECRET, pathname, nonce, timestamp, md5(payload), api_key].join("_")
-      sign  = md5(raw)
-      authx = "nonce=<n>&timestamp=<t>&sign=<sign>"
-  其中 api_key 实测传空字符串；payload 对 GET 是排序后的 query string（无参数则空串），
-  对 POST 是 JSON.stringify(body)。
-* 登录：password = sha256(明文密码)，POST /v/api/v2/user/loginByPassword
-* 认证：后续请求带 Authorization: <token>
-
-本模块只负责"说飞牛影视的语言"，不含任何业务判断。
-"""
-
+"""飞牛影视（trim.media）客户端。"""
 from __future__ import annotations
 
 import hashlib
@@ -33,14 +18,6 @@ from typing import Any
 
 from clients import http_ipv4
 
-# 签名常量。
-#
-# 前端 bundle 里有两段参与签名的数据：
-#   1) 字面量字符串          "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
-#   2) 一段 XOR 混淆的字节数组，解出来是一个 UUID
-# 实测（穷举验证）：只有「字面量作为固定段 + UUID 作为 apiKey」这一组合能被服务端接受，
-# 其余组合一律返回 invalid sign。曾经误用空字符串作为 apiKey，导致所有需验签的
-# 接口全部失败（而 /sys/version 恰好免验签，造成"签名没问题"的假象）。
 SIGN_SECRET = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
 _OBFUSCATED_KEY = bytes([
     152, 159, 234, 234, 236, 235, 154, 237, 132, 232, 235, 157, 155, 132, 153,
@@ -48,17 +25,9 @@ _OBFUSCATED_KEY = bytes([
     157, 236, 157, 155, 154, 158,
 ])
 SIGN_API_KEY = bytes(b ^ 169 for b in _OBFUSCATED_KEY).decode("utf-8")
-
-API_BASE = "/v/api/v1"
-API_BASE_V2 = "/v/api/v2"
-
-# 前端对**每个**请求都会带这两个头（见 bundle 里的 qh/Jh 实现）。
-# 实测：上传 / getFromCloud 这类接口会校验它们 ——
-# 不带就一律返回含糊的 "Invalid Params"，非常难查。
-CLIENT_HEADERS = {
-    "X-Trim-Client": "web",
-    "X-Trim-Client-Version": "640",
-}
+API_BASE, API_BASE_V2 = "/v/api/v1", "/v/api/v2"
+CLIENT_HEADERS = {"X-Trim-Client": "web", "X-Trim-Client-Version": "640"}
+MEDIA_UPLOAD_MAX_BYTES = 5_000_000
 
 
 def md5_hex(text: str) -> str:
@@ -70,14 +39,10 @@ def sha256_hex(text: str) -> str:
 
 
 def _encode_query(params: dict[str, Any]) -> str:
-    """按 key 排序并对空格用 %20（对齐前端 URLSearchParams 行为）。"""
-    parts = []
-    for key in sorted(params):
-        val = params[key]
-        if val is None:
-            continue
-        parts.append(f"{urllib.parse.quote_plus(str(key))}={urllib.parse.quote_plus(str(val))}")
-    return "&".join(parts).replace("+", "%20")
+    return "&".join(
+        f"{urllib.parse.quote_plus(str(k))}={urllib.parse.quote_plus(str(params[k]))}"
+        for k in sorted(params) if params[k] is not None
+    ).replace("+", "%20")
 
 
 @dataclass
@@ -92,24 +57,11 @@ class ApiResponse:
         return {"ok": self.ok, "status": self.status, "data": self.data, "error": self.error}
 
 
-# 飞牛影视拒收过大的图片，/image/temp/upload 只回 Invalid Params（影视日志为 request body too large）。
-# 其前端限制 5MB；这里取十进制的 5MB，再大一点的图也转码，避免踩到服务端的确切边界。
-MEDIA_UPLOAD_MAX_BYTES = 5_000_000
-
-
 class MediaApiError(RuntimeError):
     pass
 
 
 def normalize_base(base: str) -> str:
-    """把用户填写的影视地址规范化为「只有 scheme://host:port」的形式。
-
-    用户常直接从浏览器地址栏复制，会带上路径后缀，例如：
-        http://192.168.1.100:5666/v
-        http://192.168.1.100:5666/v/
-        http://192.168.1.100:5666/v/api/v1
-    这些都会导致拼接出 /v/v/api/v1 这类错误路径，这里统一剥掉。
-    """
     b = (base or "").strip().rstrip("/")
     if not b:
         return b
@@ -117,37 +69,28 @@ def normalize_base(base: str) -> str:
         b = "http://" + b
     for suffix in ("/v/api/v1", "/v/api", "/api/v1", "/api", "/v"):
         if b.endswith(suffix):
-            b = b[: -len(suffix)].rstrip("/")
-            break
+            return b[:-len(suffix)].rstrip("/")
     return b
 
 
 class MediaClient:
-    """飞牛影视 API 客户端。
-
-    base: 形如 http://127.0.0.1:5666（NAS 本机访问），或 http://<nas>:5666
-          传入带 /v 等后缀的地址会被自动规范化。
-    """
+    _PHOTO_TYPE = {"Primary": "poster", "Backdrop": "backdrop", "Logo": "logo", "Thumb": "thumb"}
+    _CLOUD_PHOTO_TYPE = {
+        "Primary": "posters", "poster": "posters", "posters": "posters",
+        "Backdrop": "backdrops", "backdrop": "backdrops", "backdrops": "backdrops",
+        "Logo": "logos", "logo": "logos", "logos": "logos",
+        "Thumb": "thumbs", "thumb": "thumbs", "thumbs": "thumbs",
+    }
 
     def __init__(self, base: str = "http://127.0.0.1:5666", token: str = "", *, timeout: int = 30):
         self.base = normalize_base(base) or "http://127.0.0.1:5666"
         self.token = (token or "").strip()
         self.timeout = timeout
 
-    # ---- 凭据形态识别 -------------------------------------------------------
-    # 飞牛影视的会话凭据可能是三种形态，用户拿到哪种就填哪种：
-    #   1) 纯 token（localStorage["Trim-MC-token"]）→ 放 Authorization 头
-    #   2) cookie 串（形如 "a=1; b=2"）              → 放 Cookie 头
-    #   3) 整行 Cookie 头文本（"Cookie: a=1; b=2"）  → 剥掉前缀后放 Cookie 头
     def credential_kind(self) -> str:
         if not self.token:
             return "none"
-        raw = self.token
-        if raw.lower().startswith("cookie:"):
-            return "cookie"
-        # 含 "=" 且以 key=value 形态分隔的，按 cookie 处理；
-        # 纯 token 一般是十六进制/UUID，不含 "="
-        if "=" in raw and (";" in raw or re.match(r"^[^=;]+=[^=;]+$", raw.strip())):
+        if self.token.lower().startswith("cookie:") or ("=" in self.token and (";" in self.token or re.match(r"^[^=;]+=[^=;]+$", self.token))):
             return "cookie"
         return "token"
 
@@ -156,79 +99,45 @@ class MediaClient:
         if kind == "none":
             return {}
         if kind == "cookie":
-            raw = self.token
-            if raw.lower().startswith("cookie:"):
-                raw = raw.split(":", 1)[1]
+            raw = self.token.split(":", 1)[1] if self.token.lower().startswith("cookie:") else self.token
             return {"Cookie": raw.strip()}
         return {"Authorization": self.token}
 
-    # ---- 底层请求 -----------------------------------------------------------
     def _open_request(self, req: urllib.request.Request):
         return http_ipv4.open_same_origin_request(
-            req,
-            timeout=self.timeout,
-            loopback_no_proxy=is_loopback_base(self.base),
-            err_cls=MediaApiError,
-            err_msg="飞牛影视请求被跨源重定向，已拒绝",
+            req, timeout=self.timeout, loopback_no_proxy=is_loopback_base(self.base),
+            err_cls=MediaApiError, err_msg="飞牛影视请求被跨源重定向，已拒绝",
         )
 
-    def _sign_headers_raw(self, pathname: str, method: str,
-                          raw: bytes) -> dict[str, str]:
-        """用原始字节的 md5 作为 payload hash 计算签名（对照变体）。"""
-        nonce = str(random.randint(100000, 999999))
-        ts = str(int(time.time() * 1000))
-        payload_hash = hashlib.md5(raw).hexdigest()
-        raw_str = "_".join([SIGN_SECRET, pathname, nonce, ts, payload_hash,
-                            SIGN_API_KEY])
-        return {"authx": f"nonce={nonce}&timestamp={ts}&sign={md5_hex(raw_str)}"}
-
-    def _sign_headers(self, pathname: str, method: str, payload_text: str) -> dict[str, str]:
-        nonce = str(random.randint(100000, 999999))
-        ts = str(int(time.time() * 1000))
-        payload_hash = md5_hex(payload_text)
-        raw = "_".join([SIGN_SECRET, pathname, nonce, ts, payload_hash, SIGN_API_KEY])
-        sign = md5_hex(raw)
+    @staticmethod
+    def _build_authx(pathname: str, payload_hash: str) -> dict[str, str]:
+        nonce, ts = str(random.randint(100000, 999999)), str(int(time.time() * 1000))
+        sign = md5_hex("_".join([SIGN_SECRET, pathname, nonce, ts, payload_hash, SIGN_API_KEY]))
         return {"authx": f"nonce={nonce}&timestamp={ts}&sign={sign}"}
 
-    def request(self, path: str, *, method: str = "GET", body: dict | None = None,
-                query: dict | None = None, base: str = API_BASE,
-                raw_body: bytes | None = None, content_type: str | None = None,
-                extra_headers: dict | None = None,
-                sign_raw_bytes: bool = False) -> ApiResponse:
-        full_path = f"{base}{path}"
-        query = query or {}
+    def _sign_headers_raw(self, pathname: str, method: str, raw: bytes) -> dict[str, str]:
+        return self._build_authx(pathname, hashlib.md5(raw).hexdigest())
+
+    def _sign_headers(self, pathname: str, method: str, payload_text: str) -> dict[str, str]:
+        return self._build_authx(pathname, md5_hex(payload_text))
+
+    def request(self, path: str, *, method: str = "GET", body: dict | None = None, query: dict | None = None,
+                base: str = API_BASE, raw_body: bytes | None = None, content_type: str | None = None,
+                extra_headers: dict | None = None, sign_raw_bytes: bool = False) -> ApiResponse:
+        full_path, query = f"{base}{path}", query or {}
         if method.upper() == "GET":
             payload_text = _encode_query(query)
-            url = f"{self.base}{full_path}"
-            if payload_text:
-                url += "?" + payload_text
-            data = None
+            url, data = f"{self.base}{full_path}" + (f"?{payload_text}" if payload_text else ""), None
         else:
-            payload_text = "" if body is None else json.dumps(body, separators=(",", ":"),
-                                                              ensure_ascii=False)
-            data = raw_body if raw_body is not None else payload_text.encode("utf-8")
-            url = f"{self.base}{full_path}"
+            payload_text = "" if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+            url, data = f"{self.base}{full_path}", (raw_body if raw_body is not None else payload_text.encode("utf-8"))
 
-        # 签名用的 payload 串。
-        # 关键：multipart 上传时**不能**用实际字节算签名 ——
-        # 前端对 FormData 走的是 hash(String(FormData))，即固定的
-        # "[object FormData]"。用实际字节会得到不同签名，
-        # 服务端只回一个含糊的 "Invalid Params"（曾因此长期误判为参数问题）。
-        is_multipart = bool(content_type and "multipart/form-data" in content_type)
-        if is_multipart and sign_raw_bytes:
-            # 变体：直接用实际字节的 md5 参与签名（用于区分"签名问题"与"参数问题"）
-            sign_payload = None
-        elif is_multipart:
-            sign_payload = "[object FormData]"
-        else:
-            sign_payload = payload_text
-
-        headers = {"Content-Type": content_type or "application/json"}
-        headers.update(CLIENT_HEADERS)
-        if sign_payload is None and raw_body is not None:
+        is_mp = bool(content_type and "multipart/form-data" in content_type)
+        headers = {"Content-Type": content_type or "application/json", **CLIENT_HEADERS}
+        if is_mp and sign_raw_bytes and raw_body is not None:
             headers.update(self._sign_headers_raw(full_path, method, raw_body))
         else:
-            headers.update(self._sign_headers(full_path, method, sign_payload))
+            headers.update(self._sign_headers(full_path, method, "[object FormData]" if is_mp else payload_text))
         headers.update(self._auth_headers())
         if extra_headers:
             headers.update(extra_headers)
@@ -238,8 +147,7 @@ class MediaClient:
             with self._open_request(req) as resp:
                 raw = resp.read(16 * 1024 * 1024 + 1)
                 if len(raw) > 16 * 1024 * 1024:
-                    return ApiResponse(ok=False, status=resp.status, data=None,
-                                       error="响应体超过 16 MB 上限")
+                    return ApiResponse(ok=False, status=resp.status, data=None, error="响应体超过 16 MB 上限")
                 status = resp.status
         except urllib.error.HTTPError as exc:
             try:
@@ -247,100 +155,57 @@ class MediaClient:
             finally:
                 status = exc.code
                 exc.close()
-        except Exception as exc:  # 网络层错误
+        except Exception as exc:
             return ApiResponse(ok=False, status=0, data=None, error=str(exc))
 
         try:
             data_out = json.loads(raw.decode("utf-8"))
         except ValueError:
-            error = "影视 API 未返回有效 JSON" if status == 200 else f"HTTP {status}"
-            return ApiResponse(ok=False, status=status, data=None, raw=raw, error=error)
+            return ApiResponse(ok=False, status=status, data=None, raw=raw, error="影视 API 未返回有效 JSON" if status == 200 else f"HTTP {status}")
+        bad_code = isinstance(data_out, dict) and data_out.get("code") not in (0, None)
+        err = str(data_out.get("msg") or data_out.get("message") or "") if bad_code else ("" if status == 200 else f"HTTP {status}")
+        return ApiResponse(ok=status == 200 and not bad_code, status=status, data=data_out, raw=raw, error=err)
 
-        ok = status == 200 and not (isinstance(data_out, dict) and data_out.get("code") not in (0, None))
-        err = ""
-        if isinstance(data_out, dict) and data_out.get("code") not in (0, None):
-            err = str(data_out.get("msg") or data_out.get("message") or "")
-        elif status != 200:
-            err = f"HTTP {status}"
-        return ApiResponse(ok=ok, status=status, data=data_out, raw=raw, error=err)
-
-    # ---- 认证 ---------------------------------------------------------------
     def login(self, username: str, password: str) -> ApiResponse:
-        """用**飞牛系统账号密码**换取影视会话 token。
-
-        接口契约（实测确认）：
-          * 路径   POST /v/api/v2/user/loginByPassword
-          * 用户名 明文
-          * 密码   sha256(明文) 的十六进制
-          * 成功   data.token
-          * 失败   code=-15 "Password Incorrect"（说明该用户名存在）
-
-        说明：影视与飞牛系统账号打通，所以用户不需要手动去浏览器里找 token。
-        """
         if not username or not password:
-            return ApiResponse(ok=False, status=0, data=None,
-                               error="请提供飞牛账号与密码")
-        body = {"username": username.strip(), "password": sha256_hex(password)}
-        resp = self.request("/user/loginByPassword", method="POST", body=body,
-                            base=API_BASE_V2)
+            return ApiResponse(ok=False, status=0, data=None, error="请提供飞牛账号与密码")
+        resp = self.request("/user/loginByPassword", method="POST",
+                            body={"username": username.strip(), "password": sha256_hex(password)}, base=API_BASE_V2)
         if resp.ok and isinstance(resp.data, dict):
             token = (resp.data.get("data") or {}).get("token")
             if token:
                 self.token = token
             else:
-                return ApiResponse(ok=False, status=resp.status, data=resp.data,
-                                   error="登录成功但未返回 token")
+                return ApiResponse(ok=False, status=resp.status, data=resp.data, error="登录成功但未返回 token")
         return resp
 
-    def version(self) -> ApiResponse:
-        return self.request("/sys/version")
-
-    def server_info(self) -> ApiResponse:
-        return self.request("/server/info")
-
-    def sys_config(self) -> ApiResponse:
-        return self.request("/sys/config")
-
-    def user_info(self) -> ApiResponse:
-        return self.request("/user/info")
+    def version(self) -> ApiResponse: return self.request("/sys/version")
+    def server_info(self) -> ApiResponse: return self.request("/server/info")
+    def sys_config(self) -> ApiResponse: return self.request("/sys/config")
+    def user_info(self) -> ApiResponse: return self.request("/user/info")
+    def libraries(self) -> ApiResponse: return self.request("/item/list", method="POST", body={})
+    def item_list(self, **params) -> ApiResponse: return self.request("/item/list", method="POST", body=params)
+    def item_info(self, guid: str) -> ApiResponse: return self.request(f"/item/{guid}")
+    def get_edit_detail(self, guid: str) -> ApiResponse: return self.request("/item/getEditDetail", method="POST", body={"item_guid": guid})
+    def mdb_list(self) -> ApiResponse: return self.request("/mdb/list")
+    def mdb_get_poster(self, guid: str) -> ApiResponse: return self.request("/mdb/getPoster", method="POST", body={"guid": guid})
+    def save_edit_detail(self, payload: dict) -> ApiResponse: return self.request("/item/saveEditDetail", method="POST", body=payload)
+    def refresh_item(self, guid: str, **opts) -> ApiResponse: return self.request("/item/refresh", method="POST", body={"item_guid": guid, **opts})
 
     def check_token(self) -> tuple[bool, str]:
-        """校验当前 token 是否可用。"""
         resp = self.user_info()
-        if resp.ok and isinstance(resp.data, dict) and isinstance(resp.data.get("data"), dict):
-            return True, ""
-        return False, resp.error or "token 无效或已过期"
-
-    # ---- 媒体库 / 条目 -------------------------------------------------------
-    def libraries(self) -> ApiResponse:
-        """读取影视媒体库条目。
-
-        注意：`/mediadb/list` 这个接口**并不存在**（实测返回 Not Implemented），
-        真实可用的是 `POST /item/list`，返回 {data: {list: [...], total: N}}。
-        保留本方法名是为了向后兼容，内部已走正确接口。
-        """
-        return self.request("/item/list", method="POST", body={})
+        return (True, "") if resp.ok and isinstance(resp.data, dict) and isinstance(resp.data.get("data"), dict) else (False, resp.error or "token 无效或已过期")
 
     def library_entries(self) -> list[dict]:
-        """便捷方法：直接返回条目列表（已做结构兼容）。"""
         resp = self.libraries()
         if not resp.ok:
             return []
         data = (resp.data or {}).get("data")
         if isinstance(data, dict):
-            for key in ("list", "items"):
-                lst = data.get(key)
-                if isinstance(lst, list):
-                    return [e for e in lst if isinstance(e, dict)]
-        if isinstance(data, list):
-            return [e for e in data if isinstance(e, dict)]
-        return []
-
-    def item_list(self, **params) -> ApiResponse:
-        return self.request("/item/list", method="POST", body=params)
+            data = next((data[k] for k in ("list", "items") if isinstance(data.get(k), list)), [])
+        return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
 
     def seasons(self, guid: str) -> list[dict]:
-        """剧集下的各季：[{guid, title, season_number, poster, ...}]。"""
         resp = self.request(f"/season/list/{guid}")
         if not resp.ok:
             raise MediaApiError(resp.error or "读取季列表失败")
@@ -351,96 +216,32 @@ class MediaClient:
             raise MediaApiError("季列表格式异常")
         return [row for row in data if isinstance(row, dict)]
 
-    def item_info(self, guid: str) -> ApiResponse:
-        return self.request(f"/item/{guid}")
-
-    def get_edit_detail(self, guid: str) -> ApiResponse:
-        return self.request("/item/getEditDetail", method="POST", body={"item_guid": guid})
-
-    # ---- 图片 ---------------------------------------------------------------
-    def scrap_search(self, *, source: str = "Title", keyword: str = "",
-                     lan: str = "", item_guid: str = "") -> ApiResponse:
+    def scrap_search(self, *, source: str = "Title", keyword: str = "", lan: str = "", item_guid: str = "") -> ApiResponse:
         body: dict[str, Any] = {"source": source, "source_keyword": keyword, "lan": lan}
         if item_guid:
             body["item_guid"] = item_guid
         return self.request("/scrap/search", method="POST", body=body)
 
-    def upload_image(self, file_path: str | os.PathLike,
-                     item_guid: str = "", *, image_type: str = "poster") -> ApiResponse:
-        """按影视前端契约上传 file + image_type，返回 hash_path。"""
+    def upload_image(self, file_path: str | os.PathLike, item_guid: str = "", *, image_type: str = "poster") -> ApiResponse:
         p = Path(file_path)
-        data = p.read_bytes()
-        boundary = "----FnTools" + uuid.uuid4().hex
-        ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-
-        def part(name: str, value: str) -> bytes:
-            return (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
-                    f"{value}\r\n").encode("utf-8")
-
-        body = bytearray()
         image_type = self._PHOTO_TYPE.get(image_type, image_type)
         if image_type not in {"poster", "backdrop", "logo", "thumb"}:
             raise ValueError(f"不支持的图片类型：{image_type}")
-        body += part("image_type", image_type)
+        boundary = "----FnTools" + uuid.uuid4().hex
+        ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
         safe_name = p.name.replace('"', "_").replace("\r", "").replace("\n", "")
-        body += (f"--{boundary}\r\n"
-                 f"Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n"
-                 f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
-        body += data
-        body += f"\r\n--{boundary}--\r\n".encode("utf-8")
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image_type"\r\n\r\n{image_type}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+                f'Content-Type: {ctype}\r\n\r\n').encode("utf-8") + p.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        return self.request("/image/temp/upload", method="POST", raw_body=body, content_type=f"multipart/form-data; boundary={boundary}")
 
-        return self.request("/image/temp/upload", method="POST", raw_body=bytes(body),
-                            content_type=f"multipart/form-data; boundary={boundary}")
-
-    # 图片类型：影视接口用**小写**字符串（前端枚举 {Poster:'poster', ...}）
-    _PHOTO_TYPE = {
-        "Primary": "poster",
-        "Backdrop": "backdrop",
-        "Logo": "logo",
-        "Thumb": "thumb",
-    }
-
-    _CLOUD_PHOTO_TYPE = {
-        "Primary": "posters",
-        "poster": "posters",
-        "posters": "posters",
-        "Backdrop": "backdrops",
-        "backdrop": "backdrops",
-        "backdrops": "backdrops",
-        "Logo": "logos",
-        "logo": "logos",
-        "logos": "logos",
-        "Thumb": "thumbs",
-        "thumb": "thumbs",
-        "thumbs": "thumbs",
-    }
-
-    def image_from_cloud(self, *, guid: str, category: str = "movie",
-                         photo_type: str = "posters") -> ApiResponse:
-        """让影视自己去获取图片。
-
-        参数格式**实测自前端源码**（不是猜的）：
-            params: { category: <资源类型小写>, guid: <条目GUID>,
-                      photo_type: <图片类型小写复数> }
-        此前误传 item_guid/url 或单数 poster，服务端直接返回 Invalid Params。
-        """
-        body: dict[str, Any] = {
-            "category": (category or "movie").lower(),
-            "guid": guid,
+    def image_from_cloud(self, *, guid: str, category: str = "movie", photo_type: str = "posters") -> ApiResponse:
+        return self.request("/image/temp/getFromCloud", method="POST", body={
+            "category": (category or "movie").lower(), "guid": guid,
             "photo_type": self._CLOUD_PHOTO_TYPE.get(photo_type, (photo_type or "posters").lower()),
-        }
-        return self.request("/image/temp/getFromCloud", method="POST", body=body)
-
-    # ---- 媒体库封面（契约来自影视前端 JS：GET /mdb/list、POST /mdb/getPoster|setPoster）----
-    def mdb_list(self) -> ApiResponse:
-        return self.request("/mdb/list")
+        })
 
     def mdb_libraries(self) -> list[dict]:
-        """返回 [{guid, title, dirs}]；兼容 data 为列表或 {list|items: [...]} 两种结构。
-
-        严格区分「合法空列表」与「畸形响应」：缺少列表结构或条目非对象时抛 MediaApiError，
-        避免上层把畸形响应误判为空库而放宽海报同步范围。
-        """
         resp = self.mdb_list()
         if not resp.ok:
             raise MediaApiError(resp.error or "读取媒体库列表失败")
@@ -460,74 +261,44 @@ class MediaClient:
         for entry in data:
             if not isinstance(entry, dict):
                 raise MediaApiError("媒体库列表包含非对象条目")
-            raw_guid = entry.get("guid")
-            raw_title = entry.get("title") if entry.get("title") is not None else entry.get("name")
-            if not isinstance(raw_guid, str) or not raw_guid.strip():
+            guid, title = entry.get("guid"), entry.get("title") if entry.get("title") is not None else entry.get("name")
+            if not isinstance(guid, str) or not guid.strip():
                 raise MediaApiError("媒体库列表条目缺少有效 guid")
-            if not isinstance(raw_title, str) or not raw_title.strip():
+            if not isinstance(title, str) or not title.strip():
                 raise MediaApiError("媒体库列表条目缺少有效 title")
             raw_dirs = entry.get("dir_list")
             if raw_dirs is None:
                 dirs: list[str] = []
             elif isinstance(raw_dirs, list):
-                dirs = []
-                for d in raw_dirs:
-                    if not isinstance(d, str) or not d.strip():
-                        raise MediaApiError("媒体库列表 dir_list 包含无效目录")
-                    dirs.append(d.strip())
+                if any(not isinstance(d, str) or not d.strip() for d in raw_dirs):
+                    raise MediaApiError("媒体库列表 dir_list 包含无效目录")
+                dirs = [d.strip() for d in raw_dirs]
             else:
                 raise MediaApiError("媒体库列表 dir_list 字段格式异常")
-            out.append({"guid": raw_guid.strip(), "title": raw_title.strip(), "dirs": dirs})
+            out.append({"guid": guid.strip(), "title": title.strip(), "dirs": dirs})
         return out
 
-    def mdb_get_poster(self, guid: str) -> ApiResponse:
-        return self.request("/mdb/getPoster", method="POST", body={"guid": guid})
-
     def mdb_set_poster(self, guid: str, *, custom: bool, poster: str = "") -> ApiResponse:
-        """custom=True 使用自定义封面（poster 为上传返回的 hash_path）；False 恢复默认拼图。"""
-        body = {"guid": guid, "poster_type": 1 if custom else 0, "poster": poster}
-        return self.request("/mdb/setPoster", method="POST", body=body)
-
-    def save_edit_detail(self, payload: dict) -> ApiResponse:
-        return self.request("/item/saveEditDetail", method="POST", body=payload)
-
-    def refresh_item(self, guid: str, **opts) -> ApiResponse:
-        body = {"item_guid": guid}
-        body.update(opts)
-        return self.request("/item/refresh", method="POST", body=body)
+        return self.request("/mdb/setPoster", method="POST", body={"guid": guid, "poster_type": 1 if custom else 0, "poster": poster})
 
 
-# ---- 本机凭据自动发现 ------------------------------------------------------
-# 飞牛影视实际把会话存在哪张表、哪一列尚未实机确认，因此仍按表名/列名关键字匹配，
-# 但严格收窄调用面：只对回环地址启用、候选总数 ≤5、探测短超时、失败后冷却。
 DISCOVERY_PATTERNS = (
-    "/vol*/@appdata/trim.media/**/*.db",
-    "/vol*/@appdata/trim.media/**/*.sqlite*",
-    "/usr/local/apps/@appcenter/trim.media/**/*.db",
-    "/usr/local/apps/@appdata/trim.media/**/*.db",
-    "/var/apps/trim.media/**/*.db",
-    "/var/trim/**/*.db",
-    "/etc/trim/**/*.db",
+    "/vol*/@appdata/trim.media/**/*.db", "/vol*/@appdata/trim.media/**/*.sqlite*",
+    "/usr/local/apps/@appcenter/trim.media/**/*.db", "/usr/local/apps/@appdata/trim.media/**/*.db",
+    "/var/apps/trim.media/**/*.db", "/var/trim/**/*.db", "/etc/trim/**/*.db",
 )
-DISCOVERY_MAX_CANDIDATES = 5
-DISCOVERY_PROBE_TIMEOUT = 5
-DISCOVERY_COOLDOWN = 600  # 秒：探测失败后 10 分钟内不再重复整轮探测
-
-_TABLE_KEYS = ("token", "session", "user", "auth", "account")
-_COLUMN_KEYS = ("token", "session", "ticket", "key", "cookie")
+DISCOVERY_MAX_CANDIDATES, DISCOVERY_PROBE_TIMEOUT, DISCOVERY_COOLDOWN = 5, 5, 600
+_TABLE_KEYS, _COLUMN_KEYS = ("token", "session", "user", "auth", "account"), ("token", "session", "ticket", "key", "cookie")
 _TOKEN_SHAPE = re.compile(r"[A-Za-z0-9._~+/=:;\- ]{16,512}")
-
 _discovery_lock = threading.Lock()
 _discovery_state: dict[str, Any] = {"failed_at": {}, "found": {}, "running": False}
 
 
 def is_loopback_base(base: str) -> bool:
-    """影视地址是否指向本机回环（127.0.0.0/8、::1、localhost）。"""
     return http_ipv4.is_loopback_url(normalize_base(base))
 
 
 def _reset_discovery_state() -> None:
-    """测试辅助：清空冷却与缓存。"""
     with _discovery_lock:
         _discovery_state.update(failed_at={}, found={}, running=False)
 
@@ -535,7 +306,6 @@ def _reset_discovery_state() -> None:
 def _token_candidates(patterns, limit: int) -> list[str]:
     import glob
     import sqlite3
-
     db_files: list[str] = []
     for pat in patterns:
         try:
@@ -551,31 +321,24 @@ def _token_candidates(patterns, limit: int) -> list[str]:
         except Exception:
             continue
         try:
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            tables = [row[0] for row in cursor.fetchall() if isinstance(row[0], str)]
-            # 表名含 token/session 的优先，其次才是 user/auth/account。
-            tables = sorted((t for t in tables if any(k in t.lower() for k in _TABLE_KEYS)),
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            tables = sorted((r[0] for r in cur.fetchall() if isinstance(r[0], str) and any(k in r[0].lower() for k in _TABLE_KEYS)),
                             key=lambda t: not any(k in t.lower() for k in ("token", "session")))
             for t in tables:
                 if len(out) >= limit:
                     break
                 try:
                     quoted = '"' + t.replace('"', '""') + '"'
-                    cursor.execute(f"PRAGMA table_info({quoted})")
-                    cols = [row[1] for row in cursor.fetchall()
-                            if isinstance(row[1], str) and any(k in row[1].lower() for k in _COLUMN_KEYS)]
+                    cur.execute(f"PRAGMA table_info({quoted})")
+                    cols = [r[1] for r in cur.fetchall() if isinstance(r[1], str) and any(k in r[1].lower() for k in _COLUMN_KEYS)]
                     if not cols:
                         continue
-                    col_expr = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
-                    cursor.execute(f"SELECT {col_expr} FROM {quoted} ORDER BY rowid DESC LIMIT 5")
-                    for row in cursor.fetchall():
+                    cur.execute(f"SELECT {', '.join('\"' + c.replace('\"', '\"\"') + '\"' for c in cols)} FROM {quoted} ORDER BY rowid DESC LIMIT 5")
+                    for row in cur.fetchall():
                         for val in row:
-                            if not isinstance(val, str):
-                                continue
-                            val = val.strip()
-                            if _TOKEN_SHAPE.fullmatch(val) and val not in out:
-                                out.append(val)
+                            if isinstance(val, str) and _TOKEN_SHAPE.fullmatch(v := val.strip()) and v not in out:
+                                out.append(v)
                                 if len(out) >= limit:
                                     break
                         if len(out) >= limit:
@@ -590,14 +353,13 @@ def _token_candidates(patterns, limit: int) -> list[str]:
 
 
 def _run_discovery(base: str, patterns) -> str | None:
-    client = MediaClient(base, "", timeout=DISCOVERY_PROBE_TIMEOUT)
-    found = None
+    client, found = MediaClient(base, "", timeout=DISCOVERY_PROBE_TIMEOUT), None
     try:
-        for candidate in _token_candidates(patterns, DISCOVERY_MAX_CANDIDATES):
-            client.token = candidate
+        for cand in _token_candidates(patterns, DISCOVERY_MAX_CANDIDATES):
+            client.token = cand
             try:
                 if client.check_token()[0]:
-                    found = candidate
+                    found = cand
                     break
             except Exception:
                 continue
@@ -613,31 +375,18 @@ def _run_discovery(base: str, patterns) -> str | None:
     return found
 
 
-def discover_local_token(base: str = "http://127.0.0.1:5666", *, patterns=None,
-                         wait: bool = True, force: bool = False) -> str | None:
-    """利用本机 root 权限从飞牛影视本地 SQLite 中探测有效 Token。
-
-    * 只在影视地址为本机回环时启用，绝不把本机会话发往其他主机；
-    * 最多试探 5 个候选值，每次 5 秒超时；
-    * 探测失败后冷却 10 分钟（force=True 跳过冷却）；
-    * wait=False 时不阻塞：立即返回上次探测到的结果，必要时在后台线程重新探测。
-    patterns 可注入搜索路径（测试用）。
-    """
+def discover_local_token(base: str = "http://127.0.0.1:5666", *, patterns=None, wait: bool = True, force: bool = False) -> str | None:
     base = normalize_base(base) or "http://127.0.0.1:5666"
     if not is_loopback_base(base):
         return None
     patterns = tuple(DISCOVERY_PATTERNS if patterns is None else patterns)
     with _discovery_lock:
-        cached = _discovery_state["found"].get(base)
-        failed_at = _discovery_state["failed_at"].get(base)
-        cooling = (not force and failed_at is not None
-                   and time.monotonic() - failed_at < DISCOVERY_COOLDOWN)
-        if _discovery_state["running"] or cooling:
+        cached, failed_at = _discovery_state["found"].get(base), _discovery_state["failed_at"].get(base)
+        if _discovery_state["running"] or (not force and failed_at is not None and time.monotonic() - failed_at < DISCOVERY_COOLDOWN):
             return cached
         _discovery_state["running"] = True
     if not wait:
-        threading.Thread(target=_run_discovery, args=(base, patterns), daemon=True,
-                         name="fntools-media-token-discovery").start()
+        threading.Thread(target=_run_discovery, args=(base, patterns), daemon=True, name="fntools-media-token-discovery").start()
         return cached
     try:
         return _run_discovery(base, patterns)
