@@ -156,6 +156,21 @@ class IconLibraryAndCodecTests(unittest.TestCase):
                 self.assertTrue((static_dir / "map.json").is_file())
             self.assertEqual(docker_web_mount.strip_marker(docker_web_mount.build_injected_html("<head></head>", "12345678")), "<head></head>")
 
+            # DockerClient.list_containers 端口解析（仅 PrivatePort / 仅 PublicPort / 双向 / 忽略 UDP）
+            cli = docker_api.DockerClient("/nonexistent.sock")
+            with mock.patch.object(cli, "_get", return_value=[{
+                "Id": "abc123456789", "Names": ["/web"], "Image": "nginx:latest", "State": "running", "Status": "Up",
+                "Ports": [
+                    {"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
+                    {"PrivatePort": 443, "Type": "tcp"},
+                    {"PublicPort": 9000, "Type": "tcp"},
+                    {"PrivatePort": 53, "PublicPort": 53, "Type": "udp"},
+                ],
+            }]):
+                ctrs = cli.list_containers()
+                self.assertEqual(len(ctrs), 1)
+                self.assertEqual([(p["private_port"], p["public_port"]) for p in ctrs[0].ports], [(80, 8080), (443, 0), (0, 9000)])
+
             # 三个图标补丁元数据与 check 正常
             for cls, grp in ((docker_icon_manager.DockerIconManager, "docker"), (compose_icons.ComposeIcons, "docker"), (fnos_app_icons.FnosAppIcons, "docker")):
                 p = cls()

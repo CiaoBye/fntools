@@ -176,12 +176,13 @@ class DockerClient:
             labels = item.get("Labels") if isinstance(item.get("Labels"), dict) else {}
             names = item.get("Names")
             name = (str(names[0]).lstrip("/") if isinstance(names, list) and names else "") or str(item.get("Id", ""))[:12]
-            ports = [
-                {"ip": str(p.get("IP") or ""), "private_port": priv, "public_port": pub, "type": "tcp"}
-                for p in (item.get("Ports") or [])
-                if isinstance(p, dict) and str(p.get("Type") or "tcp").lower() == "tcp"
-                and ((priv := int(p.get("PrivatePort") or 0)) > 0 or (pub := int(p.get("PublicPort") or 0)) > 0)
-            ]
+            ports: list[dict[str, Any]] = []
+            for p in (item.get("Ports") or []):
+                if not isinstance(p, dict) or str(p.get("Type") or "tcp").lower() != "tcp":
+                    continue
+                priv, pub = int(p.get("PrivatePort") or 0), int(p.get("PublicPort") or 0)
+                if priv > 0 or pub > 0:
+                    ports.append({"ip": str(p.get("IP") or ""), "private_port": priv, "public_port": pub, "type": "tcp"})
             hcfg = item.get("HostConfig")
             nets = (item.get("NetworkSettings") or {}).get("Networks") if isinstance(item.get("NetworkSettings"), dict) else None
             c_ips = list(dict.fromkeys(
