@@ -334,7 +334,8 @@ def _token_candidates(patterns, limit: int) -> list[str]:
                     cols = [r[1] for r in cur.fetchall() if isinstance(r[1], str) and any(k in r[1].lower() for k in _COLUMN_KEYS)]
                     if not cols:
                         continue
-                    cur.execute(f"SELECT {', '.join('\"' + c.replace('\"', '\"\"') + '\"' for c in cols)} FROM {quoted} ORDER BY rowid DESC LIMIT 5")
+                    col_sql = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+                    cur.execute(f"SELECT {col_sql} FROM {quoted} ORDER BY rowid DESC LIMIT 5")
                     for row in cur.fetchall():
                         for val in row:
                             if isinstance(val, str) and _TOKEN_SHAPE.fullmatch(v := val.strip()) and v not in out:

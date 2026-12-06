@@ -465,6 +465,24 @@ class ArchitectureGuardsTest(unittest.TestCase):
                     break
         self.assertEqual(violations, [], "\n".join(violations))
 
+    def test_python311_fstring_compat(self) -> None:
+        """NAS 运行 Python 3.11，禁止在 f-string 表达式内使用反斜杠（PEP 701 仅 3.12+ 支持）。"""
+        violations: list[str] = []
+        for base in (SERVER_DIR, TESTS_DIR, ROOT / "tools"):
+            for path in sorted(base.rglob("*.py")):
+                if "__pycache__" in path.parts:
+                    continue
+                src = path.read_text(encoding="utf-8")
+                tree = ast.parse(src, str(path))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.JoinedStr):
+                        for val in node.values:
+                            if isinstance(val, ast.FormattedValue):
+                                seg = ast.get_source_segment(src, val.value)
+                                if seg and "\\" in seg:
+                                    violations.append(f"{path.relative_to(ROOT)}:{val.lineno} f-string 表达式含反斜杠（Python 3.11 不兼容）")
+        self.assertEqual(violations, [], "\n".join(violations))
+
     def test_ui_assets_integrity_and_js_syntax(self) -> None:
         """校验 index.html 资产引用完整、均带 ?v=__ASSET_V__、保留防白屏内联样式、无孤儿资产且 JS 语法正确。"""
         html = (UI_DIR / "index.html").read_text(encoding="utf-8")
