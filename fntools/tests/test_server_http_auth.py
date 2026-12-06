@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""HTTP 服务、管理员鉴权、会话撤销、CORS/主机安全与前端 UI 启动缓存综合测试。"""
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _helpers as H  # noqa: E402
+from _ui_loader import load_ui_bundle  # noqa: E402
+
+import server as srv  # noqa: E402
+import server_auth as auth  # noqa: E402
+from core import env, store  # noqa: E402
+
+
+def _req(url: str, *, method: str = "GET", headers: dict[str, str] | None = None, body: bytes | None = None) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        try: return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+        finally: e.close()
+
+
+class ServerHttpAuthTests(unittest.TestCase):
+    def test_auth_token_session_logout_and_fail_closed(self):
+        with H.isolated_env() as root:
+            httpd = srv.make_server(0, host="127.0.0.1")
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                # 1) 默认 fail-closed：未登录拒绝 /api/config，允许 /api/health & /api/auth/status
+                code, _, raw = _req(f"{base}/api/health")
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(raw)["ok"])
+                code, _, _ = _req(f"{base}/api/config")
+                self.assertEqual(code, 401)
+                # 双斜杠路径不能绕过 /api/ 鉴权
+                code, _, _ = _req(f"{base}//api/config")
+                self.assertEqual(code, 401)
+
+                # 2) 登录换 cookie（仅同源允许）
+                token = srv._admin_token()
+                self.assertEqual(stat.S_IMODE(srv.ADMIN_TOKEN_FILE.stat().st_mode), 0o600)
+                code, _, _ = _req(f"{base}/api/auth/session", method="POST",
+                                  headers={"Authorization": f"Bearer {token}", "Origin": "https://evil.example"})
+                self.assertEqual(code, 403)
+                code, hdrs, _ = _req(f"{base}/api/auth/session", method="POST",
+                                     headers={"Authorization": f"Bearer {token}", "Origin": base})
+                self.assertEqual(code, 200)
+                cookie = hdrs["set-cookie"].split(";", 1)[0]
+
+                # 3) cookie 访问与跨源写入拦截
+                code, _, _ = _req(f"{base}/api/config", headers={"Cookie": cookie})
+                self.assertEqual(code, 200)
+                code, _, _ = _req(f"{base}/api/config", method="POST", body=b'{"poll_interval":90}',
+                                  headers={"Cookie": cookie, "Origin": "https://evil.example", "Content-Type": "application/json"})
+                self.assertEqual(code, 403)
+
+                # 4) 注销撤销会话，原 cookie 失效
+                code, _, _ = _req(f"{base}/api/auth/logout", method="POST",
+                                  headers={"Cookie": cookie, "Origin": base})
+                self.assertEqual(code, 200)
+                code, _, _ = _req(f"{base}/api/config", headers={"Cookie": cookie})
+                self.assertEqual(code, 401)
+
+                # 5) 撤销表损坏时 cookie 鉴权 fail-closed (401)，Bearer+Cookie 注销返回 500
+                code, hdrs2, _ = _req(f"{base}/api/auth/session", method="POST",
+                                      headers={"Authorization": f"Bearer {token}", "Origin": base})
+                cookie2 = hdrs2["set-cookie"].split(";", 1)[0]
+                srv.SESSION_REVOKE_FILE.write_text("{corrupt", encoding="utf-8")
+                self.assertFalse(srv._valid_session(token, cookie2.split("=", 1)[1]))
+                code_cookie, _, _ = _req(f"{base}/api/auth/logout", method="POST",
+                                         headers={"Cookie": cookie2, "Origin": base})
+                self.assertEqual(code_cookie, 401)
+                with mock.patch.object(srv, "_valid_session", return_value=True):
+                    code_500, _, _ = _req(f"{base}/api/auth/logout", method="POST",
+                                          headers={"Authorization": f"Bearer {token}", "Cookie": cookie2, "Origin": base})
+                self.assertEqual(code_500, 500)
+            finally:
+                httpd.shutdown(); httpd.server_close(); t.join(timeout=2)
+
+    def test_static_etag_gzip_304_and_security_guards(self):
+        with H.isolated_env():
+            httpd = srv.make_server(0, host="127.0.0.1")
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                # index.html 替换 __ASSET_V__ 且支持 gzip + 304 空响应体
+                code, hdrs, body = _req(f"{base}/", headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(code, 200)
+                self.assertEqual(hdrs.get("content-encoding"), "gzip")
+                html = gzip.decompress(body).decode("utf-8")
+                self.assertNotIn("__ASSET_V__", html)
+                self.assertIn("#boot-mask", html)
+                etag = hdrs["etag"]
+                code304, _, body304 = _req(f"{base}/", headers={"Accept-Encoding": "gzip", "If-None-Match": etag})
+                self.assertEqual(code304, 304)
+                self.assertEqual(body304, b"")
+
+                # 带正确版本号的静态资产返回 immutable 缓存
+                m = re.search(r'/assets/core\.js\?v=([0-9a-f]+)', html)
+                self.assertIsNotNone(m)
+                c2, h2, _ = _req(f"{base}/assets/core.js?v={m.group(1)}")
+                self.assertEqual(c2, 200)
+                self.assertIn("immutable", h2["cache-control"])
+
+                # 路径穿越与 /config 禁止访问
+                self.assertEqual(_req(f"{base}/config")[0], 404)
+                self.assertIn(_req(f"{base}/../manifest")[0], (400, 403, 404))
+
+                # 拒绝 Transfer-Encoding: chunked（411）与超限 Content-Length（413）
+                with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=3) as s:
+                    s.sendall(b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                    self.assertIn(b"411", s.recv(512))
+                with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=3) as s:
+                    s.sendall(b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n")
+                    self.assertIn(b"413", s.recv(512))
+            finally:
+                httpd.shutdown(); httpd.server_close(); t.join(timeout=2)
+
+    def test_trusted_host_cors_and_private_base_rules(self):
+        with H.isolated_env():
+            self.assertTrue(auth.trusted_host("127.0.0.1:18080"))
+            self.assertTrue(auth.trusted_host("localhost:18080"))
+            self.assertTrue(auth.trusted_host("nas.fnos.net"))
+            self.assertFalse(auth.trusted_host("evil.example.com"))
+            store.CONFIG.set("allowed_hosts", "my.fnos.net,custom.home")
+            self.assertTrue(auth.trusted_host("my.fnos.net"))
+            self.assertFalse(auth.trusted_host("other.fnos.net"))
+            self.assertTrue(auth.trusted_host("custom.home"))
+
+            self.assertTrue(auth.is_private_base("http://127.0.0.1:5666"))
+            self.assertTrue(auth.is_private_base("http://192.168.1.5:5666"))
+            self.assertFalse(auth.is_private_base("http://8.8.8.8:5666"))
+            self.assertFalse(auth.is_private_base("http://0.0.0.0:5666"))
+
+            # 音乐与影视 CORS 仅放行对应同主机网关端口
+            self.assertEqual(
+                auth.poster_origin({"Origin": "http://192.168.1.5:5666", "Host": "192.168.1.5:18080"}, music=True),
+                "http://192.168.1.5:5666",
+            )
+            self.assertIsNone(
+                auth.poster_origin({"Origin": "http://192.168.1.5:9999", "Host": "192.168.1.5:18080"}, music=True)
+            )
+            self.assertEqual(
+                auth.cors_origin({"Origin": "http://192.168.1.5:5666", "Host": "192.168.1.5:18080"},
+                                 "/api/patch-custom/compose-icons/map", compose_map_path="/api/patch-custom/compose-icons/map",
+                                 is_cors_allowed_fn=lambda _: True, poster_origin_fn=lambda **_: None),
+                "http://192.168.1.5:5666",
+            )
+
+    def test_ui_contracts_and_music_enhancer_gate(self):
+        ui = load_ui_bundle()
+        self.assertIn("function renderIconsPage", ui)
+        self.assertIn("boot(", ui)
+        self.assertIn("esc(", ui)
+        enhancer = (H.UI_DIR / "music_enhancer.js").read_text(encoding="utf-8")
+        # 路由闸门包住详情页按钮挂载，且为 32x32 圆形 icon-only 按钮
+        self.assertIn("/artists", enhancer)
+        self.assertIn("artistId", enhancer)
+        self.assertIn("aria-label", enhancer)
+
+
+if __name__ == "__main__":
+    unittest.main()
