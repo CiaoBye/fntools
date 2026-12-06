@@ -16,9 +16,11 @@ if str(SERVER_DIR) not in sys.path:
 from core import backup as _backup, env, log as _log, patch as _patch, store as _store  # noqa: E402
 
 
+_ANSI = {"g": "\033[32m", "r": "\033[31m", "y": "\033[33m", "b": "\033[36m", "d": "\033[90m"}
+
+
 def _c(text: str, code: str) -> str:
-    if not sys.stdout.isatty(): return text
-    return f"{({'g': '\033[32m', 'r': '\033[31m', 'y': '\033[33m', 'b': '\033[36m', 'd': '\033[90m'}).get(code, '')}{text}\033[0m"
+    return f"{_ANSI.get(code, '')}{text}\033[0m" if sys.stdout.isatty() else text
 
 
 def _load() -> None:
