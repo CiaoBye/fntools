@@ -106,7 +106,7 @@ fntools_write_install_gen() {
     return 1
 }
 
-# 在生命周期锁内原子刷新代次，阻止旧版延迟卸载助手误回滚。
+# 在生命周期锁内原子刷新代次，阻止旧版延迟卸载助手误回滚并清理残留卸载标记。
 fntools_bump_install_gen() {
     local data_dir="$1" log_file="$2"
     if ! fntools_with_lifecycle_lock "${data_dir}/.lifecycle.lock" \
@@ -114,4 +114,5 @@ fntools_bump_install_gen() {
         echo "！无法更新安装代次，已中止回调" | tee -a "${log_file}" >&2
         return 1
     fi
+    rm -f "${data_dir}/.uninstall_rollback_done" 2>/dev/null || true
 }

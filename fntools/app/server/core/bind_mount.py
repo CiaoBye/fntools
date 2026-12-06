@@ -119,12 +119,21 @@ def _entry_owned_by(entry: dict[str, str], owned_roots: tuple[Path, ...]) -> boo
             res = str(Path(root).resolve()).rstrip("/")
             if res:
                 cands.add(res)
-                # 分区挂载时 mountinfo root 相对分区根（如 /vol1/@appdata/fntools -> /@appdata/fntools）
+                # 分区挂载时 mountinfo root 相对所在挂载点根（如 /vol1/@appdata/fntools 或独立 /tmp）
                 m = re.match(r"^/vol\d+(/.*)$", res)
                 if m:
                     cands.add(m.group(1).rstrip("/"))
         except OSError:
             pass
+        for base in list(cands):
+            cur = Path(base)
+            while cur != cur.parent:
+                if os.path.ismount(cur):
+                    rel = os.path.relpath(base, str(cur))
+                    if rel and rel != ".":
+                        cands.add("/" + rel.strip("/"))
+                    break
+                cur = cur.parent
         for prefix in cands:
             if not prefix:
                 continue

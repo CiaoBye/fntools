@@ -489,8 +489,10 @@ def coerce_config_value(key: str, value: Any) -> Any:
             number = value
         elif isinstance(value, float) and value.is_integer():
             number = int(value)
-        elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
-            number = int(value.strip())
+        elif isinstance(value, str):
+            s = value.strip()
+            if s and (s[1:] if s.startswith("-") else s).isascii() and (s[1:] if s.startswith("-") else s).isdecimal():
+                number = int(s)
         if number is None:
             raise ConfigValueError(f"{key} 必须是整数")
         if not lo <= number <= hi:

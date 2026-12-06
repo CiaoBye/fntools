@@ -520,10 +520,8 @@ class BackupManager:
                         _restore_owner(p, item)
                 return "unchanged", "文件内容已与原备份一致"
             if not preview:
-                existed_now = p.exists() and not p.is_symlink()
                 atomic_write(p, data, mode=int(item.mode, 8) if item.mode else None)
-                if not existed_now:
-                    _restore_owner(p, item)
+                _restore_owner(p, item)
             return "restore", ""
         except OSError as exc:
             return "error", str(exc)
@@ -769,16 +767,16 @@ def gc_blobs(scan: tuple[list[BackupRecord], list[dict[str, str]]] | None = None
 
 @operation_locked
 def prune(keep_days: int = 30) -> int:
-    """清理过期备份。"""
+    """清理过期备份（状态损坏 fail-closed 且保护活跃恢复链）。"""
+    if _state_read_error():
+        return 0
     cutoff = time.time() - keep_days * 86400
     records, corrupt = scan_records()
-    candidates = []
-    for rec in records:
-        try:
-            if rec.reverted and rec.path.stat().st_mtime < cutoff:
-                candidates.append(rec)
-        except OSError:
-            continue
+    owners = active_backup_owners(records)
+    candidates = [
+        rec for rec in records
+        if rec.reverted and not _record_owner(rec, owners) and rec.path.exists() and rec.path.stat().st_mtime < cutoff
+    ]
     return _delete_records(records, corrupt, candidates)
 
 
@@ -806,10 +804,12 @@ def walk_single_item_ancestors(
     visited = {head.backup_id}
     cur = head
     while getattr(cur.items[0], "existed", False) and getattr(cur.items[0], "sha256", None):
+        cur_ns = getattr(cur, "created_ns", 0) or 0
         cands = [
             r for r in same_target
             if r.backup_id not in visited
-            and r.created_at <= cur.created_at
+            and ((getattr(r, "created_ns", 0) < cur_ns) if (cur_ns and getattr(r, "created_ns", 0))
+                 else (r.created_at <= cur.created_at))
             and getattr(r.items[0], "after_sha256", None) == cur.items[0].sha256
         ]
         if not cands:
@@ -961,9 +961,7 @@ def _delete_records(records: list[BackupRecord], corrupt: list[dict[str, str]],
 
 def _delete_record_files(rec: BackupRecord) -> bool:
     try:
-        tree_dir = env.BACKUP_DIR / "trees" / rec.backup_id
-        if tree_dir.exists():
-            shutil.rmtree(tree_dir, ignore_errors=True)
+        shutil.rmtree(env.BACKUP_DIR / "trees" / rec.backup_id, ignore_errors=True)
         rec.path.unlink()
         _log.audit("backup.delete", patch=rec.patch_id, detail=f"backup_id={rec.backup_id}")
         return True

@@ -239,7 +239,7 @@ def is_valid_image_file(file_path: Path | str | None) -> bool:
                 return False
             head = fp.read(16)
         return (head.startswith(b"\xff\xd8") or head.startswith(b"\x89PNG")
-                or head.startswith(b"RIFF") or head.startswith(b"GIF8"))
+                or (head.startswith(b"RIFF") and head[8:12] == b"WEBP") or head.startswith(b"GIF8"))
     except Exception:
         return False
 
@@ -321,8 +321,8 @@ class MusicArtistEnhancer(Patch):
             if p.is_dir():
                 return p
         candidates = []
-        candidates.extend(glob.glob("/vol*/@appmeta/trim.music/cover/artist"))
-        candidates.extend(glob.glob("/volume*/@appmeta/trim.music/cover/artist"))
+        candidates.extend(sorted(glob.glob("/vol*/@appmeta/trim.music/cover/artist")))
+        candidates.extend(sorted(glob.glob("/volume*/@appmeta/trim.music/cover/artist")))
         candidates.extend([
             "/usr/local/apps/@appdata/trim.music/cover/artist",
             "/var/apps/trim.music/cover/artist",

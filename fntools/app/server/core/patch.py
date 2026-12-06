@@ -426,7 +426,7 @@ def enable(patch: Patch, *, dry_run: bool = False) -> ApplyResult:
                     if not p.is_file() or p.is_symlink():
                         return False
                     if prev.after_sha256:
-                        return _backup._content_digest(p) == prev.after_sha256
+                        return _backup.sha256_file(p) == prev.after_sha256
                     return not prev.existed
                 except OSError:
                     return False

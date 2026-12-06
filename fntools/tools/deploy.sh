@@ -175,6 +175,7 @@ run_test "P0/P1 媒体回归" "python3 tests/test_p0_p1_media.py"
 run_test "P0/P1 前端回归" "python3 tests/test_p0_p1_ui.py"
 run_test "v0.9.5 审计专项回归" "python3 tests/test_audit_v095_fixes.py"
 run_test "v0.9.6 二审专项回归" "python3 tests/test_audit_v096_fixes.py"
+run_test "形式化不变量验证" "python3 tests/test_invariants_formal.py"
 run_test "架构防回归守卫" "python3 tests/test_architecture_guards.py"
 if ssh "$HOST" "command -v node >/dev/null 2>&1"; then
     for cjs in tests/docker_web_patch_check.cjs; do

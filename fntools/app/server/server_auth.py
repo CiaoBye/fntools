@@ -171,7 +171,10 @@ def trusted_host(host_header: str) -> bool:
     if not host_header:
         return False
     try:
-        host = urllib.parse.urlsplit("//" + host_header).hostname or ""
+        parsed = urllib.parse.urlsplit("//" + host_header)
+        if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            return False
+        host = parsed.hostname or ""
     except ValueError:
         return False
     host = host.rstrip(".").lower()
@@ -209,7 +212,9 @@ def is_private_base(base: str) -> bool:
         addr = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return addr.is_private or addr.is_loopback or addr.is_link_local
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return not addr.is_unspecified and (addr.is_private or addr.is_loopback or addr.is_link_local)
 
 
 def film_browser_port() -> int:

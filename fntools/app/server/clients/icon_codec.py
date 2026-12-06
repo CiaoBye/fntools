@@ -31,13 +31,15 @@ MAX_ICO_DECODE_ATTEMPTS = 8
 SUBPROCESS_MEM_LIMIT_BYTES = 256 * 1024 * 1024
 
 _SVG_EXTERNAL_HREF_RE = re.compile(
-    rb"""\b(?:xlink:)?href\s*=\s*(?:"(?:https?|file|ftp|//)[^"]*"|'(?:https?|file|ftp|//)[^']*')""",
+    rb"""\b(?:xlink:)?href\s*=\s*(?:"\s*(?:https?|file|ftp|//)[^"]*"|'\s*(?:https?|file|ftp|//)[^']*')""",
     re.IGNORECASE,
 )
 _SVG_EXTERNAL_CSS_URL_RE = re.compile(
     rb"""url\s*\(\s*['"]?\s*(?:https?|file|ftp|//)[^)]*\)""",
     re.IGNORECASE,
 )
+_SVG_CSS_IMPORT_RE = re.compile(rb"@import\b[^;}\r\n]*;?", re.IGNORECASE)
+_SVG_XINCLUDE_RE = re.compile(rb"<\s*(?:[a-z0-9_-]+:)?include\b", re.IGNORECASE)
 
 _RSVG_SUBPROCESS_SCRIPT = r"""
 import ctypes, sys
@@ -478,14 +480,25 @@ def _run_bounded_subprocess(
 
 
 def _sanitize_svg(svg_data: bytes) -> bytes | None:
-    """拒绝含 DOCTYPE/ENTITY 的 SVG（防 XXE），并剥离外部 URL/文件引用。"""
+    """拒绝含 DOCTYPE/ENTITY/XInclude 的 SVG（防 XXE），并剥离外部 URL/文件引用（含实体编码绕过）。"""
     if not svg_data or len(svg_data) > MAX_SVG_BYTES:
         return None
     low = svg_data.lower()
-    if b"<!entity" in low or b"<!doctype" in low:
+    if b"<!entity" in low or b"<!doctype" in low or _SVG_XINCLUDE_RE.search(svg_data):
+        return None
+    import html as _html
+    decoded_probe = _html.unescape(svg_data.decode("utf-8", errors="ignore")).encode("utf-8", errors="ignore")
+    if _SVG_XINCLUDE_RE.search(decoded_probe):
         return None
     cleaned = _SVG_EXTERNAL_HREF_RE.sub(b"", svg_data)
     cleaned = _SVG_EXTERNAL_CSS_URL_RE.sub(b"none", cleaned)
+    cleaned = _SVG_CSS_IMPORT_RE.sub(b"", cleaned)
+    # 若存在通过 XML 字符实体混淆的外部 href / url / @import，直接拒绝
+    cleaned_probe = _html.unescape(cleaned.decode("utf-8", errors="ignore")).encode("utf-8", errors="ignore")
+    if (_SVG_EXTERNAL_HREF_RE.search(cleaned_probe)
+            or _SVG_EXTERNAL_CSS_URL_RE.search(cleaned_probe)
+            or _SVG_CSS_IMPORT_RE.search(cleaned_probe)):
+        return None
     return cleaned
 
 
