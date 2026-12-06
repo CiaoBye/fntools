@@ -6,54 +6,20 @@
 <title>飞牛工具箱</title>
 <link rel="icon" href="images/logo.svg" type="image/svg+xml">
 <style>
-:root {
-  --bg: #121316;
-  --fg: #f1f2f6;
-  --fg2: #a5a9b8;
-  --acc: #3b82f6;
-  --warn: #f59e0b;
-  --line-light: #3e4252;
-}
+:root { --bg:#121316; --fg:#f1f2f6; --fg2:#a5a9b8; --acc:#3b82f6; --warn:#f59e0b; --line-light:#3e4252; }
 @media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f5f6fa;
-    --fg: #18191f;
-    --fg2: #585c6d;
-    --acc: #2563eb;
-    --warn: #d97706;
-    --line-light: #cbcfdd;
-  }
+  :root { --bg:#f5f6fa; --fg:#18191f; --fg2:#585c6d; --acc:#2563eb; --warn:#d97706; --line-light:#cbcfdd; }
 }
-.hidden { display: none !important; }
-/* ---------- 启动遮罩：服务未就绪时的可见状态，避免 iframe 白屏 ---------- */
-#boot-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 99999;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg);
-}
-#boot-mask.is-hidden { display: none; }
-.boot-card { text-align: center; padding: 24px; max-width: 320px; }
-.boot-icon {
-  width: 34px; height: 34px; margin: 0 auto 14px;
-  border: 3px solid var(--line-light);
-  border-top-color: var(--acc);
-  border-radius: 50%;
-  animation: boot-spin 0.85s linear infinite;
-}
-#boot-mask.is-error .boot-icon {
-  animation: none;
-  border-color: var(--warn);
-  border-top-color: var(--warn);
-}
-@keyframes boot-spin { to { transform: rotate(360deg); } }
-.boot-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
-.boot-desc { font-size: 13px; color: var(--fg2); line-height: 1.6; margin-bottom: 14px; }
-.boot-card .btn { margin: 0 auto; }
-
+.hidden { display:none !important; }
+#boot-mask { position:fixed; inset:0; z-index:99999; display:flex; align-items:center; justify-content:center; background:var(--bg); }
+#boot-mask.is-hidden { display:none; }
+.boot-card { text-align:center; padding:24px; max-width:320px; }
+.boot-icon { width:34px; height:34px; margin:0 auto 14px; border:3px solid var(--line-light); border-top-color:var(--acc); border-radius:50%; animation:boot-spin .85s linear infinite; }
+#boot-mask.is-error .boot-icon { animation:none; border-color:var(--warn); border-top-color:var(--warn); }
+@keyframes boot-spin { to { transform:rotate(360deg); } }
+.boot-title { font-size:15px; font-weight:600; margin-bottom:6px; }
+.boot-desc { font-size:13px; color:var(--fg2); line-height:1.6; margin-bottom:14px; }
+.boot-card .btn { margin:0 auto; }
 </style>
 <link rel="stylesheet" href="/assets/tokens.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/layout.css?v=__ASSET_V__">
@@ -62,7 +28,6 @@
 <link rel="stylesheet" href="/assets/pages.css?v=__ASSET_V__">
 </head>
 <body>
-
 <div id="boot-mask" class="is-loading">
   <div class="boot-card">
     <div class="boot-icon"></div>
@@ -71,14 +36,10 @@
     <button class="btn ghost hidden" id="boot-retry">↻ 立即重试</button>
   </div>
 </div>
-
 <div id="busy-bar" role="progressbar" aria-label="正在处理" aria-hidden="true"></div>
 <div class="app">
 <aside class="sidebar">
-  <div class="brand">
-    <img src="images/logo.svg" alt="">
-    <h1>飞牛工具箱</h1>
-  </div>
+  <div class="brand"><img src="images/logo.svg" alt=""><h1>飞牛工具箱</h1></div>
   <nav aria-label="主导航">
     <button type="button" class="nav-item" data-nav="home" data-icon="home">总览</button>
     <div class="nav-label">功能</div>
@@ -93,17 +54,11 @@
     <button type="button" class="icon-btn" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
   </div>
 </aside>
-
 <main>
-  <!-- 总览：先回答「现在一切正常吗」 -->
   <section id="tab-home" class="hidden">
-    <div class="page-head">
-      <h2>总览</h2>
-      <div class="page-sub" id="ov-sub"></div>
-    </div>
+    <div class="page-head"><h2>总览</h2><div class="page-sub" id="ov-sub"></div></div>
     <div id="ov-body"></div>
   </section>
-  <!-- 图标工作台（极简留白双栏，直接内嵌于「图标」导航页） -->
   <section id="tab-icons" class="hidden" aria-label="图标管理">
     <header class="ic-topbar">
       <div class="ic-topbar-left">
@@ -141,26 +96,19 @@
             <button type="button" class="ic-pop-item" data-wb-filter="unset" aria-checked="false"><span>仅未设图</span><span></span></button>
             <button type="button" class="ic-pop-item" data-wb-filter="custom" aria-checked="false"><span>仅已替换</span><span></span></button>
             <div class="ic-pop-sep" id="wb-dangling-sep"></div>
-            <label class="ic-pop-check" id="wb-dangling-wrap" title="显示无标签的悬空旧镜像">
-              <span id="wb-dangling-label">显示无标签镜像</span>
-              <input type="checkbox" id="wb-toggle-dangling">
-            </label>
+            <label class="ic-pop-check" id="wb-dangling-wrap" title="显示无标签的悬空旧镜像"><span id="wb-dangling-label">显示无标签镜像</span><input type="checkbox" id="wb-toggle-dangling"></label>
             <div class="ic-pop-sep"></div>
             <button type="button" class="ic-pop-item" id="wb-sel-all"><span>全选当前列表</span><span></span></button>
           </div>
         </div>
-        <div id="wb-list" class="ic-target-scroll">
-          <div class="ic-empty-note">加载中…</div>
-        </div>
+        <div id="wb-list" class="ic-target-scroll"><div class="ic-empty-note">加载中…</div></div>
         <div id="wb-batch-float" class="ic-batch-float hidden">
           <span id="wb-batch-count">已选 0 项</span>
           <button type="button" class="ic-btn sm subtle" id="wb-batch-cancel">取消</button>
         </div>
       </div>
       <div class="ic-pane-right">
-        <div id="wb-target" class="ic-target-head">
-          <div class="ic-target-text"><p>请在左侧选择目标</p></div>
-        </div>
+        <div id="wb-target" class="ic-target-head"><div class="ic-target-text"><p>请在左侧选择目标</p></div></div>
         <div class="ic-picker-bar">
           <div class="ic-picker-left">
             <div class="ic-input-wrap">
@@ -178,22 +126,13 @@
           <button type="button" class="ic-btn sm" id="wb-toggle-import">上传 / 直链</button>
         </div>
         <div id="wb-import-drawer" class="ic-import-drawer hidden">
-          <label class="ic-btn sm">
-            选择 PNG
-            <input type="file" id="wb-lib-upload" accept="image/png" class="hidden">
-          </label>
+          <label class="ic-btn sm">选择 PNG<input type="file" id="wb-lib-upload" accept="image/png" class="hidden"></label>
           <input type="text" id="wb-lib-url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链（切换目标保留）">
           <button type="button" class="ic-btn sm primary" id="wb-lib-url-apply">应用</button>
         </div>
         <div id="wb-grid-scroll" class="ic-grid-scroll">
-          <div id="wb-probe-wrap" class="hidden">
-            <div class="ic-section-label" id="wb-probe-label">从容器探测到的图标</div>
-            <div id="wb-probe-row" class="ic-rec-row"></div>
-          </div>
-          <div id="wb-rec-wrap" class="hidden">
-            <div class="ic-section-label">推荐匹配</div>
-            <div id="wb-rec-row" class="ic-rec-row"></div>
-          </div>
+          <div id="wb-probe-wrap" class="hidden"><div class="ic-section-label" id="wb-probe-label">从容器探测到的图标</div><div id="wb-probe-row" class="ic-rec-row"></div></div>
+          <div id="wb-rec-wrap" class="hidden"><div class="ic-section-label">推荐匹配</div><div id="wb-rec-row" class="ic-rec-row"></div></div>
           <div id="wb-lib-section-label" class="ic-section-label">全部图标</div>
           <div id="wb-lib-grid" class="ic-icon-grid"></div>
         </div>
@@ -208,13 +147,9 @@
       </div>
     </div>
   </section>
-  <!-- 功能页：当前分组（影视 / 音乐 …）的功能列表，一个功能一栏 -->
   <section id="tab-patches">
     <div class="page-head">
-      <div class="tool-head">
-        <h2 id="page-title">功能</h2>
-        <button type="button" class="btn btn-sm hidden" id="btn-video-nfo" data-act="video-nfo">生成影视 NFO</button>
-      </div>
+      <div class="tool-head"><h2 id="page-title">功能</h2><button type="button" class="btn btn-sm hidden" id="btn-video-nfo" data-act="video-nfo">生成影视 NFO</button></div>
       <div class="page-sub" id="page-sub"></div>
     </div>
     <div class="recommend-banner hidden" id="recommend-banner">
@@ -223,149 +158,64 @@
     </div>
     <div id="patch-list"></div>
   </section>
-  <!-- TAB 2: 后台设置 (统一配置中心) -->
   <section id="tab-config" class="hidden">
-    <div class="page-head">
-      <h2>设置</h2>
-      <div class="page-sub">外部服务连接、图片源密钥与出站代理</div>
-    </div>
-
-    <!-- 1. Emby 媒体服务 -->
+    <div class="page-head"><h2>设置</h2><div class="page-sub">外部服务连接、图片源密钥与出站代理</div></div>
     <div class="setting-card" id="setting-connection">
       <div class="setting-card__head">
         <div class="setting-card__icon" data-icon="film"></div>
-        <div>
-          <h3 class="setting-card__title">Emby 媒体服务</h3>
-          <p class="setting-card__desc">用于海报同步与媒体库封面同步。</p>
-        </div>
+        <div><h3 class="setting-card__title">Emby 媒体服务</h3><p class="setting-card__desc">用于海报同步与媒体库封面同步。</p></div>
       </div>
-      <div class="setting-card__body">
-        <div class="form-grid">
-          <label class="f">
-            <span>服务器地址</span>
-            <input data-k="emby_url" placeholder="如 http://192.168.1.100:8096">
-          </label>
-          <label class="f">
-            <span>API Key</span>
-            <div class="secret-input-wrap">
-              <input data-k="emby_token" type="password" autocomplete="off" placeholder="Emby 后台 → 高级 → API 密钥">
-              <button type="button" class="btn btn-sm ghost hidden" data-clear-secret="emby_token">清除</button>
-            </div>
-          </label>
-        </div>
-      </div>
-      <div class="setting-card__foot">
-        <span class="spacer"></span>
-        <span class="test-result" id="test-emby-result" role="status" aria-live="polite"></span>
-        <button class="btn" id="test-emby">测试 Emby 连接</button>
-      </div>
+      <div class="setting-card__body"><div class="form-grid">
+        <label class="f"><span>服务器地址</span><input data-k="emby_url" placeholder="如 http://192.168.1.100:8096"></label>
+        <label class="f"><span>API Key</span><div class="secret-input-wrap"><input data-k="emby_token" type="password" autocomplete="off" placeholder="Emby 后台 → 高级 → API 密钥"><button type="button" class="btn btn-sm ghost hidden" data-clear-secret="emby_token">清除</button></div></label>
+      </div></div>
+      <div class="setting-card__foot"><span class="spacer"></span><span class="test-result" id="test-emby-result" role="status" aria-live="polite"></span><button class="btn" id="test-emby">测试 Emby 连接</button></div>
     </div>
-
-    <!-- 3. 高级与扩展（折叠收纳，按需修改） -->
     <details class="setting-card" id="setting-advanced">
       <summary class="setting-card__head">
         <div class="setting-card__icon" data-icon="image"></div>
-        <div>
-          <h3 class="setting-card__title">图片源与内部服务 <span class="badge off">按需</span></h3>
-          <p class="setting-card__desc">TMDB / Fanart 密钥、出站代理与飞牛影视地址。</p>
-        </div>
+        <div><h3 class="setting-card__title">图片源与内部服务 <span class="badge off">按需</span></h3><p class="setting-card__desc">TMDB / Fanart 密钥、出站代理与飞牛影视地址。</p></div>
         <span class="setting-card__chevron" data-icon="chevron"></span>
       </summary>
       <div class="setting-card__body">
         <div class="form-section">
           <div class="form-section__title">图片源与出站代理</div>
           <div class="form-grid">
-            <label class="f">
-              <span>TMDB API Key（可选）</span>
-              <div class="secret-input-wrap">
-                <input data-k="tmdb_token" type="password" autocomplete="off" placeholder="留空使用飞牛原生来源">
-                <button type="button" class="btn btn-sm ghost hidden" data-clear-secret="tmdb_token">清除</button>
-              </div>
-            </label>
-            <label class="f">
-              <span>Fanart API Key（可选）</span>
-              <div class="secret-input-wrap">
-                <input data-k="fanart_token" type="password" autocomplete="off" placeholder="fanart.tv Project API Key">
-                <button type="button" class="btn btn-sm ghost hidden" data-clear-secret="fanart_token">清除</button>
-              </div>
-            </label>
-            <label class="f">
-              <span>TMDB 出站代理（可选）</span>
-              <input data-k="tmdb_proxy_url" placeholder="留空直连，如 http://192.168.1.100:1080">
-            </label>
-            <label class="f">
-              <span>Fanart 出站代理（可选）</span>
-              <input data-k="fanart_proxy_url" placeholder="留空跟随 TMDB 代理">
-            </label>
+            <label class="f"><span>TMDB API Key（可选）</span><div class="secret-input-wrap"><input data-k="tmdb_token" type="password" autocomplete="off" placeholder="留空使用飞牛原生来源"><button type="button" class="btn btn-sm ghost hidden" data-clear-secret="tmdb_token">清除</button></div></label>
+            <label class="f"><span>Fanart API Key（可选）</span><div class="secret-input-wrap"><input data-k="fanart_token" type="password" autocomplete="off" placeholder="fanart.tv Project API Key"><button type="button" class="btn btn-sm ghost hidden" data-clear-secret="fanart_token">清除</button></div></label>
+            <label class="f"><span>TMDB 出站代理（可选）</span><input data-k="tmdb_proxy_url" placeholder="留空直连，如 http://192.168.1.100:1080"></label>
+            <label class="f"><span>Fanart 出站代理（可选）</span><input data-k="fanart_proxy_url" placeholder="留空跟随 TMDB 代理"></label>
           </div>
         </div>
-
         <div class="form-section">
           <div class="form-section__title">内部服务地址</div>
-          <div class="form-grid">
-            <label class="f">
-              <span>飞牛影视服务地址</span>
-              <input data-k="media_base" placeholder="默认 http://127.0.0.1:5666">
-            </label>
-          </div>
+          <div class="form-grid"><label class="f"><span>飞牛影视服务地址</span><input data-k="media_base" placeholder="默认 http://127.0.0.1:5666"></label></div>
         </div>
       </div>
-      <div class="setting-card__foot">
-        <span class="spacer"></span>
-        <span class="test-result" id="test-media-result" role="status" aria-live="polite"></span>
-        <button class="btn" id="test-media">测试飞牛影视连接</button>
-      </div>
+      <div class="setting-card__foot"><span class="spacer"></span><span class="test-result" id="test-media-result" role="status" aria-live="polite"></span><button class="btn" id="test-media">测试飞牛影视连接</button></div>
     </details>
-
-    <!-- 底部固定保存栏 -->
     <div class="settings-save-bar">
       <span class="settings-save-bar__hint" id="save-hint" role="status">修改后点击保存生效</span>
-      <button class="btn primary" id="save-config">
-        <span>保存全部设置</span>
-      </button>
+      <button class="btn primary" id="save-config"><span>保存全部设置</span></button>
     </div>
   </section>
-
-  <!-- TAB 3: 备份记录 -->
   <section id="tab-backups" class="hidden">
     <div class="page-head has-actions">
-      <div>
-        <h2>备份</h2>
-        <div class="page-sub">改动前自动快照，支持预演、还原与清理。</div>
-      </div>
+      <div><h2>备份</h2><div class="page-sub">改动前自动快照，支持预演、还原与清理。</div></div>
       <div class="page-head__actions">
         <button class="btn btn-sm ghost" id="btn-prune-reverted" title="清理所有已回滚的历史备份">清理已回滚</button>
         <button class="btn btn-sm danger" id="rollback-all" title="停用全部功能并还原文件">全部还原</button>
       </div>
     </div>
-    <div class="panel table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>编号</th>
-            <th>功能</th>
-            <th>创建时间</th>
-            <th>项数</th>
-            <th>状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="backup-body"></tbody>
-      </table>
-    </div>
+    <div class="panel table-wrap"><table>
+      <thead><tr><th>编号</th><th>功能</th><th>创建时间</th><th>项数</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="backup-body"></tbody>
+    </table></div>
   </section>
-
-  <!-- TAB 4: 日志 -->
   <section id="tab-logs" class="hidden">
-    <div class="page-head">
-      <h2>日志</h2>
-      <div class="page-sub">仅显示最近 300 行。</div>
-    </div>
+    <div class="page-head"><h2>日志</h2><div class="page-sub">仅显示最近 300 行。</div></div>
     <div class="toolbar">
-      <select id="log-type" aria-label="日志类型">
-        <option value="app">应用服务日志</option>
-        <option value="audit">安全审计日志</option>
-      </select>
+      <select id="log-type" aria-label="日志类型"><option value="app">应用服务日志</option><option value="audit">安全审计日志</option></select>
       <div class="log-filters" id="log-filters">
         <button class="log-chip active" data-level="">全部</button>
         <button class="log-chip err" data-level="ERROR">错误</button>
@@ -377,12 +227,9 @@
     </div>
     <div class="log" id="log-view">加载中...</div>
   </section>
-
-
 </main>
 </div>
 <div class="toast" id="toast"></div>
-
 <script defer src="/assets/core.js?v=__ASSET_V__"></script>
 <script defer src="/assets/patches.js?v=__ASSET_V__"></script>
 <script defer src="/assets/views.js?v=__ASSET_V__"></script>

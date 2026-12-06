@@ -1,307 +1,167 @@
-// 嵌在飞牛桌面窗口里时，窗口标题栏已有图标和名称，侧边栏不再重复显示品牌区
 try { if (window.self !== window.top) document.documentElement.classList.add('embedded'); } catch (_) { document.documentElement.classList.add('embedded'); }
 const $ = (s) => document.querySelector(s);
-
-/* ---------- 统一弹窗无障碍、焦点循环与背景 inert 管理 ---------- */
 const MODAL_FOCUS_SELECTOR = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]';
-let _modalInertDepth = 0;
+let _modalInertDepth = 0, adminLoginPromise = null, busyCount = 0;
 
 function attachModalBehavior(container, {
-  label = '',
-  markInert = true,
-  closeOnBackdrop = true,
-  canClose = null,
-  onClose = null,
-  onKeyExtra = null,
-  focusables = null,
-  initialFocus = null,
-  fallbackFocusSelector = null,
-  useDocumentKeydown = false,
+  label = '', markInert = true, closeOnBackdrop = true, canClose = null, onClose = null,
+  onKeyExtra = null, focusables = null, initialFocus = null, fallbackFocusSelector = null, useDocumentKeydown = false,
 } = {}) {
   container.setAttribute('role', 'dialog');
   container.setAttribute('aria-modal', 'true');
   if (label) container.setAttribute('aria-label', label);
-  const previousFocus = document.activeElement;
-  const app = markInert ? $('.app') : null;
+  const previousFocus = document.activeElement, app = markInert ? $('.app') : null;
   let closed = false;
-
-  const getControls = () => {
-    if (typeof focusables === 'function') return focusables().filter(Boolean);
-    return [...container.querySelectorAll(MODAL_FOCUS_SELECTOR)]
-      .filter(el => !el.disabled && el.getClientRects().length > 0);
-  };
-
+  const getControls = () => typeof focusables === 'function'
+    ? focusables().filter(Boolean)
+    : [...container.querySelectorAll(MODAL_FOCUS_SELECTOR)].filter(el => !el.disabled && el.getClientRects().length > 0);
   const close = (...args) => {
-    if (closed) return;
-    if (canClose && !canClose()) return;
+    if (closed || (canClose && !canClose())) return;
     closed = true;
     if (useDocumentKeydown) document.removeEventListener('keydown', onKey, true);
     container.remove();
-    if (app) {
-      _modalInertDepth = Math.max(0, _modalInertDepth - 1);
-      if (_modalInertDepth === 0) app.inert = false;
-    }
+    if (app) { _modalInertDepth = Math.max(0, _modalInertDepth - 1); if (_modalInertDepth === 0) app.inert = false; }
     if (previousFocus?.isConnected && !previousFocus.disabled && typeof previousFocus.focus === 'function') {
-      try { previousFocus.focus(); } catch (_) { /* 元素可能已卸载 */ }
-    } else if (fallbackFocusSelector && app) {
-      app.querySelector(fallbackFocusSelector)?.focus();
-    }
+      try { previousFocus.focus(); } catch (_) {}
+    } else if (fallbackFocusSelector && app) app.querySelector(fallbackFocusSelector)?.focus();
     if (onClose) onClose(...args);
   };
-
   const onKey = (e) => {
     if (onKeyExtra && onKeyExtra(e, close) === true) return;
     if (e.key === 'Escape') { e.preventDefault(); close(); return; }
     if (e.key !== 'Tab') return;
-    const controls = getControls();
-    const first = controls[0], last = controls[controls.length - 1];
+    const controls = getControls(), first = controls[0], last = controls[controls.length - 1];
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
   };
-
-  if (useDocumentKeydown) document.addEventListener('keydown', onKey, true);
-  else container.onkeydown = onKey;
+  if (useDocumentKeydown) document.addEventListener('keydown', onKey, true); else container.onkeydown = onKey;
   if (closeOnBackdrop) container.addEventListener('click', (e) => { if (e.target === container) close(); });
-
   document.body.appendChild(container);
-  if (app) {
-    _modalInertDepth += 1;
-    app.inert = true;
-  }
+  if (app) { _modalInertDepth += 1; app.inert = true; }
   const targetFocus = typeof initialFocus === 'function' ? initialFocus() : initialFocus;
   if (targetFocus && typeof targetFocus.focus === 'function') targetFocus.focus();
   return close;
 }
 
-let adminLoginPromise = null;
+const mkEl = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+};
+
 function requestAdminSession(authInfo = null) {
   if (adminLoginPromise) return adminLoginPromise;
   adminLoginPromise = new Promise((resolve, reject) => {
-    const mask = document.createElement('div');
-    mask.className = 'confirm-mask fn-login-mask';
-    const panel = document.createElement('form');
-    panel.className = 'confirm-panel fn-login';
-    const title = document.createElement('h3');
-    title.textContent = '登录 FnTools 管理界面';
-    const description = document.createElement('p');
-    description.className = 'cf-desc';
-    description.textContent = '在 NAS 终端读取 FnTools 管理令牌，只在本次输入。';
-    const tokenFile = document.createElement('p');
-    tokenFile.className = 'muted fn-login__file';
-    const label = document.createElement('label');
-    label.textContent = '管理令牌';
-    const input = document.createElement('input');
-    input.type = 'password';
-    input.name = 'fntools-admin-token';
-    input.autocomplete = 'off';
-    input.required = true;
+    const mask = mkEl('div', 'confirm-mask fn-login-mask'), panel = mkEl('form', 'confirm-panel fn-login');
+    const tokenFile = mkEl('p', 'muted fn-login__file'), label = mkEl('label', '', '管理令牌');
+    const input = Object.assign(document.createElement('input'), { type: 'password', name: 'fntools-admin-token', autocomplete: 'off', required: true });
     label.appendChild(input);
-    const error = document.createElement('p');
-    error.setAttribute('role', 'alert');
-    error.className = 'fn-login__error';
-    const actions = document.createElement('div');
-    actions.className = 'cf-actions';
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'btn';
-    cancel.textContent = '取消';
-    const submit = document.createElement('button');
-    submit.type = 'submit';
-    submit.className = 'btn primary';
-    submit.textContent = '登录';
+    const error = mkEl('p', 'fn-login__error'); error.setAttribute('role', 'alert');
+    const actions = mkEl('div', 'cf-actions');
+    const cancel = Object.assign(mkEl('button', 'btn', '取消'), { type: 'button' });
+    const submit = Object.assign(mkEl('button', 'btn primary', '登录'), { type: 'submit' });
     actions.append(cancel, submit);
-    panel.append(title, description, tokenFile, label, error, actions);
+    panel.append(mkEl('h3', '', '登录 FnTools 管理界面'), mkEl('p', 'cf-desc', '在 NAS 终端读取 FnTools 管理令牌，只在本次输入。'), tokenFile, label, error, actions);
     mask.appendChild(panel);
     const close = attachModalBehavior(mask, {
-      label: '登录 FnTools 管理界面',
-      markInert: false,
-      closeOnBackdrop: false,
-      focusables: () => [input, cancel, submit],
-      initialFocus: input,
-      onClose: (failure = null) => {
-        input.value = '';
-        if (failure) reject(failure); else resolve();
-      },
-      onKeyExtra: (e, doClose) => {
-        if (e.key === 'Escape') { e.preventDefault(); doClose(new Error('管理登录已取消')); return true; }
-      },
+      label: '登录 FnTools 管理界面', markInert: false, closeOnBackdrop: false,
+      focusables: () => [input, cancel, submit], initialFocus: input,
+      onClose: (failure = null) => { input.value = ''; if (failure) reject(failure); else resolve(); },
+      onKeyExtra: (e, doClose) => { if (e.key === 'Escape') { e.preventDefault(); doClose(new Error('管理登录已取消')); return true; } },
     });
     cancel.onclick = () => close(new Error('管理登录已取消'));
     panel.onsubmit = async (event) => {
       event.preventDefault();
       const token = input.value.trim();
       if (!token) return;
-      if (!/^[\x21-\x7e]+$/.test(token)) {
-        error.textContent = '令牌格式无效，请检查是否误粘入了空格或非 ASCII 字符。';
-        input.focus();
-        return;
-      }
-      submit.disabled = true;
-      error.textContent = '';
+      if (!/^[\x21-\x7e]+$/.test(token)) { error.textContent = '令牌格式无效，请检查是否误粘入了空格或非 ASCII 字符。'; input.focus(); return; }
+      submit.disabled = true; error.textContent = '';
       try {
-        const response = await fetch('/api/auth/session', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-          credentials: 'same-origin',
-        });
+        const response = await fetch('/api/auth/session', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, credentials: 'same-origin' });
         input.value = '';
-        if (!response.ok) {
-          error.textContent = response.status === 401 ? '令牌无效，请重试。' : `登录失败：HTTP ${response.status}`;
-          input.focus();
-          return;
-        }
+        if (!response.ok) { error.textContent = response.status === 401 ? '令牌无效，请重试。' : `登录失败：HTTP ${response.status}`; input.focus(); return; }
         close();
       } catch (err) {
-        input.value = '';
-        error.textContent = '无法连接 FnTools 服务：' + err.message;
-      } finally {
-        submit.disabled = false;
-      }
+        input.value = ''; error.textContent = '无法连接 FnTools 服务：' + err.message;
+      } finally { submit.disabled = false; }
     };
-    if (authInfo?.token_file) {
-      tokenFile.textContent = `令牌文件：${authInfo.token_file}`;
-    } else {
-      fetch('/api/auth/status', { credentials: 'same-origin' })
-        .then(response => response.ok ? response.json() : null)
-        .then(info => { if (info?.token_file && mask.isConnected) tokenFile.textContent = `令牌文件：${info.token_file}`; })
-        .catch(() => {});
-    }
+    if (authInfo?.token_file) tokenFile.textContent = `令牌文件：${authInfo.token_file}`;
+    else fetch('/api/auth/status', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null)
+      .then(info => { if (info?.token_file && mask.isConnected) tokenFile.textContent = `令牌文件：${info.token_file}`; }).catch(() => {});
   }).finally(() => { adminLoginPromise = null; });
   return adminLoginPromise;
 }
-// 写操作（POST/DELETE）进行中时，顶部显示细进度条，长任务不再「点了没反应」
-let busyCount = 0;
+
 const trackBusy = async (opts, run) => {
-  const write = /^(POST|DELETE|PUT)$/i.test(opts.method || 'GET');
-  if (!write) return run();
+  if (!/^(POST|DELETE|PUT)$/i.test(opts.method || 'GET')) return run();
   const bar = document.getElementById('busy-bar');
   busyCount += 1; bar?.classList.add('on');
   try { return await run(); }
   finally { if (--busyCount <= 0) { busyCount = 0; bar?.classList.remove('on'); } }
 };
+
 const api = async (path, opts = {}, retryAuth = true) => {
   const res = await trackBusy(opts, () => fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    ...opts,
+    headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   }));
   if (res.status === 401 && retryAuth) {
-    const auth = await fetch('/api/auth/status', { credentials: 'same-origin' })
-      .then(response => response.ok ? response.json() : null).catch(() => null);
-    if (auth?.required) {
-      await requestAdminSession(auth);
-      return api(path, opts, false);
-    }
+    const auth = await fetch('/api/auth/status', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null).catch(() => null);
+    if (auth?.required) { await requestAdminSession(auth); return api(path, opts, false); }
   }
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
   if (!res.ok) {
-    const detail = data?.error || data?.message || data?.data?.error || data?.data?.message || `HTTP ${res.status}`;
-    const err = new Error(detail);
+    const err = new Error(data?.error || data?.message || data?.data?.error || data?.data?.message || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }
   return data;
 };
+
 const toast = (msg, kind = '') => {
-  const el = document.createElement('div');
-  el.className = kind; el.textContent = msg;
+  const el = mkEl('div', kind, msg);
   $('#toast').appendChild(el);
   setTimeout(() => el.remove(), 4600);
 };
 
-/* ---------- 自定义确认弹窗 ---------- */
 function askConfirm(opts = {}) {
-  const {
-    title = '请确认',
-    desc = '',
-    list = [],
-    note = '',
-    danger = false,
-    confirmText = '确定',
-    cancelText = '取消',
-  } = typeof opts === 'string' ? { title: opts } : opts;
-
+  const { title = '请确认', desc = '', list = [], note = '', danger = false, confirmText = '确定', cancelText = '取消' } =
+    typeof opts === 'string' ? { title: opts } : opts;
   return new Promise((resolve) => {
-    const mask = document.createElement('div');
-    mask.className = 'confirm-mask';
-
-    const panel = document.createElement('div');
-    panel.className = 'confirm-panel' + (danger ? ' danger' : '');
-    const titleEl = document.createElement('h3');
-    titleEl.textContent = title;
-    panel.appendChild(titleEl);
-
-    if (desc) {
-      const p = document.createElement('p');
-      p.className = 'cf-desc';
-      p.textContent = desc;
-      panel.appendChild(p);
-    }
+    const mask = mkEl('div', 'confirm-mask'), panel = mkEl('div', 'confirm-panel' + (danger ? ' danger' : ''));
+    panel.appendChild(mkEl('h3', '', title));
+    if (desc) panel.appendChild(mkEl('p', 'cf-desc', desc));
     if (list.length) {
-      const ul = document.createElement('ul');
-      ul.className = 'cf-list';
-      for (const item of list) {
-        const li = document.createElement('li');
-        li.textContent = item;
-        ul.appendChild(li);
-      }
+      const ul = mkEl('ul', 'cf-list');
+      for (const item of list) ul.appendChild(mkEl('li', '', item));
       panel.appendChild(ul);
     }
-    if (note) {
-      const div = document.createElement('div');
-      div.className = 'cf-note';
-      div.textContent = note;
-      panel.appendChild(div);
-    }
-
-    const actions = document.createElement('div');
-    actions.className = 'cf-actions';
-    const cancelBtn = document.createElement('button');
-    cancelBtn.className = 'btn';
-    cancelBtn.textContent = cancelText;
-    const okBtn = document.createElement('button');
-    okBtn.className = 'btn ' + (danger ? 'danger' : 'primary');
-    okBtn.textContent = confirmText;
+    if (note) panel.appendChild(mkEl('div', 'cf-note', note));
+    const actions = mkEl('div', 'cf-actions');
+    const cancelBtn = mkEl('button', 'btn', cancelText);
+    const okBtn = mkEl('button', 'btn ' + (danger ? 'danger' : 'primary'), confirmText);
     actions.append(cancelBtn, okBtn);
     panel.appendChild(actions);
     mask.appendChild(panel);
-
     const close = attachModalBehavior(mask, {
-      label: title,
-      markInert: false,
-      useDocumentKeydown: true,
-      focusables: () => [cancelBtn, okBtn],
-      initialFocus: okBtn,
+      label: title, markInert: false, useDocumentKeydown: true,
+      focusables: () => [cancelBtn, okBtn], initialFocus: okBtn,
       onClose: (result = false) => resolve(Boolean(result)),
-      onKeyExtra: (e, doClose) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
-          e.preventDefault();
-          doClose(document.activeElement !== cancelBtn);
-          return true;
-        }
-      },
+      onKeyExtra: (e, doClose) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doClose(document.activeElement !== cancelBtn); return true; } },
     });
     cancelBtn.onclick = () => close(false);
     okBtn.onclick = () => close(true);
   });
 }
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
-  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const safeRemoteImageUrl = (value) => {
-  try {
-    const url = new URL(String(value), location.href);
-    return /^(https?:)$/.test(url.protocol) ? url.href : null;
-  } catch { return null; }
-};
 
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const safeRemoteImageUrl = (value) => { try { const url = new URL(String(value), location.href); return /^(https?:)$/.test(url.protocol) ? url.href : null; } catch { return null; } };
 let PATCHES = [], CONFIG = {};
 const configEnabled = (key) => CONFIG[key] === true || CONFIG[key] === 'true';
 
-/* ---------- 图标 ----------
-   统一的线条图标（内联 SVG，不依赖外网字体；也不用 emoji —— 不同系统上 emoji 长得不一样）。 */
 const ICONS = {
   film: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/>',
   music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
@@ -324,7 +184,6 @@ const ICONS = {
 const icon = (name, size = 18) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.box}</svg>`;
 
-/* 静态元素上的 data-icon 占位（侧栏系统入口、设置卡片、刷新按钮） */
 function hydrateIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach(el => {
     if (el.dataset.iconDone) return;
@@ -333,4 +192,3 @@ function hydrateIcons(root = document) {
   });
 }
 hydrateIcons();
-
