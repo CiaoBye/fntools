@@ -220,33 +220,56 @@ def _discover_code_watch_files(server_dir: Path | None = None) -> tuple[str, ...
 CODE_WATCH_FILES: tuple[str, ...] = _discover_code_watch_files()
 
 
+_FP_CACHE: dict[str, tuple[tuple[tuple[str, int, int, int], ...], str]] = {}
+
+
 def code_fingerprint() -> str:
-    """当前**磁盘上**代码内容的指纹。
+    """当前**磁盘上**代码内容的指纹（按目录与文件 stat 增量缓存）。"""
+    server_dir = Path(__file__).resolve().parent.parent
+    root_key = str(server_dir)
+    # 先快速检查所有被监控目录和文件的 (rel, ino, size, mtime_ns)
+    dirs_stamp: list[tuple[str, int, int, int]] = []
+    rel_files: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(server_dir):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__" and not d.startswith("."))
+            st_d = os.stat(dirpath)
+            rel_d = os.path.relpath(dirpath, server_dir)
+            dirs_stamp.append((rel_d, st_d.st_ino, st_d.st_mtime_ns, len(filenames)))
+            for fn in sorted(filenames):
+                if fn.endswith(".py") and not fn.startswith("."):
+                    rel_files.append(fn if rel_d == "." else f"{rel_d.replace(os.sep, '/')}/{fn}")
+    except OSError:
+        return ""
+    if not rel_files:
+        return ""
+    rel_files.sort()
+    stamps: list[tuple[str, int, int, int]] = list(dirs_stamp)
+    for rel in rel_files:
+        try:
+            st = os.stat(server_dir / rel)
+            stamps.append((rel, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
+    key_tuple = tuple(stamps)
+    hit = _FP_CACHE.get(root_key)
+    if hit is not None and hit[0] == key_tuple:
+        return hit[1]
 
-    为什么不只用版本号：真实安装布局里清单（manifest）的位置不固定 ——
-    实测 `@appcenter/fntools/` 下没有 manifest，基于它的版本比对可能读到空值，
-    自愈就永远不触发，而现象与「重启失败」一模一样，极难分辨。
-
-    直接对**服务自己正在加载的那些文件**做内容指纹则没有这个歧义：
-    进程启动时记一次，之后指纹变了，就说明磁盘代码已被新版本替换，
-    而本进程加载的仍是旧代码 —— 该重启了。
-    """
-    here = Path(__file__).resolve()
-    server_dir = here.parent.parent          # .../server
     digest = hashlib.sha256()
     found_any = False
-    for rel in _discover_code_watch_files(server_dir):
+    for rel in rel_files:
         path = server_dir / rel
         try:
-            if not path.is_file():
-                continue
-            stat = path.stat()
-            digest.update(f"{rel}:{stat.st_size}:{int(stat.st_mtime)}".encode())
+            st = path.stat()
+            digest.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}".encode())
             digest.update(path.read_bytes())
             found_any = True
         except OSError:
             continue
-    return digest.hexdigest()[:16] if found_any else ""
+    res = digest.hexdigest()[:16] if found_any else ""
+    _FP_CACHE[root_key] = (key_tuple, res)
+    return res
 
 
 def find_restart_script() -> Path | None:

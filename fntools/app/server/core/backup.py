@@ -24,6 +24,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+import copy as _copy
 
 from . import env
 from . import fs as _fs
@@ -81,20 +82,18 @@ class BackupItem:
 
 def _dir_manifest_digest(root: Path) -> str:
     """计算目录树的结构与内容摘要，用于目录回滚前的外部漂移检测。"""
-    h = hashlib.sha256()
     if not root.is_dir() or root.is_symlink():
         return ""
+    h = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
         filenames.sort()
-        rel_dir = os.path.relpath(dirpath, root)
-        h.update(f"D:{rel_dir}\n".encode("utf-8", "surrogateescape"))
+        h.update(f"D:{os.path.relpath(dirpath, root)}\n".encode("utf-8", "surrogateescape"))
         for name in list(dirnames):
             p = Path(dirpath) / name
             if p.is_symlink():
                 dirnames.remove(name)
-                rel = os.path.relpath(p, root)
-                h.update(f"L:{rel}->{os.readlink(p)}\n".encode("utf-8", "surrogateescape"))
+                h.update(f"L:{os.path.relpath(p, root)}->{os.readlink(p)}\n".encode("utf-8", "surrogateescape"))
         for name in filenames:
             p = Path(dirpath) / name
             rel = os.path.relpath(p, root)
@@ -233,24 +232,16 @@ class BackupManager:
 
     # ---- 内容存储 -----------------------------------------------------------
     def _snapshot_file(self, src: Path) -> tuple[str, str, int, str, int, int]:
-        """从同一个 fd 读取内容，边复制边计算哈希，按内容去重存储。
-
-        先算哈希再复制会有 TOCTOU：两次读取之间文件被改写，记录的 sha256
-        与 blob 实际内容就对不上，还原时会把错误内容写回。
-        返回 (sha256, blob 相对路径, 大小, 权限, uid, gid)。
-        """
+        """单 fd 边读边算哈希并按内容去重存盘（防 TOCTOU）。"""
         blob_root = env.BACKUP_DIR / "blobs"
         blob_root.mkdir(parents=True, exist_ok=True)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(src, flags)
-        with os.fdopen(fd, "rb") as fh:
+        with os.fdopen(os.open(src, flags), "rb") as fh:
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode):
                 raise BackupError(f"拒绝备份非常规文件（如 FIFO/设备）：{src}")
-            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(blob_root), prefix=".incoming-",
-                                                suffix=".tmp")
-            h = hashlib.sha256()
-            size = 0
+            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(blob_root), prefix=".incoming-", suffix=".tmp")
+            h, size = hashlib.sha256(), 0
             try:
                 with os.fdopen(tmp_fd, "wb") as out:
                     while chunk := fh.read(CHUNK):
@@ -259,14 +250,13 @@ class BackupManager:
                         size += len(chunk)
                     out.flush()
                     os.fsync(out.fileno())
-                digest = h.hexdigest()
-                rel = self._store_blob(Path(tmp_name), digest)
+                rel = self._store_blob(Path(tmp_name), h.hexdigest())
             finally:
                 try:
                     os.unlink(tmp_name)
                 except FileNotFoundError:
                     pass
-        return digest, rel, size, oct(st.st_mode & 0o7777), st.st_uid, st.st_gid
+        return h.hexdigest(), rel, size, oct(st.st_mode & 0o7777), st.st_uid, st.st_gid
 
     def _store_blob(self, tmp: Path, digest: str) -> str:
         """把已 fsync 的临时文件按内容哈希去重落盘（rename 前已落盘，断电不留半截块）。"""
@@ -535,26 +525,21 @@ class BackupManager:
 
     def _preview_rollback(self) -> dict[str, Any]:
         records, error = self._rollback_chain()
-        target = records[-1]
-        items: list[dict[str, str]] = []
+        target, items = records[-1], []
         if error:
             items.append({"path": "", "action": "error", "reason": error})
         else:
             completed = set(target.rollback_completed)
-            for index in range(len(target.items) - 1, -1, -1):
-                item = target.items[index]
-                if target.reverted or index in completed:
-                    action, reason = "unchanged", "此条目已处理"
-                else:
-                    action, reason = self._rollback_item(target, item, preview=True)
+            for idx in range(len(target.items) - 1, -1, -1):
+                item = target.items[idx]
+                action, reason = (("unchanged", "此条目已处理") if (target.reverted or idx in completed)
+                                  else self._rollback_item(target, item, preview=True))
                 row = {"path": item.path, "action": action}
                 if reason:
                     row["reason"] = reason
                 items.append(row)
-        result = {
-            "ok": all(item["action"] not in {"skip", "error"} for item in items),
-            "backup_id": self.record.backup_id, "phase": self.record.phase, "items": items,
-        }
+        result = {"ok": all(i["action"] not in {"skip", "error"} for i in items),
+                  "backup_id": self.record.backup_id, "phase": self.record.phase, "items": items}
         if len(records) > 1:
             result["source_backup_id"] = target.backup_id
         return result
@@ -574,34 +559,20 @@ class BackupManager:
         return None
 
     def _drifted_restore(self, item: BackupItem, p: Path) -> str | None:
-        """还原前的漂移检测。
-
-        比较"补丁应用后记录的哈希"与"文件当前哈希"：
-        * 相同  → 文件仍是补丁改过的内容，安全还原
-        * 不同  → 文件被外部改过（系统/应用升级覆盖、或被其他工具修改），
-                  用旧备份还原会把这些改动冲掉，因此默认跳过。
-        * 当前文件已不存在 → 直接还原（补回文件）
-        """
+        """还原前的漂移检测：比较当前哈希与补丁应用后哈希，被外部覆盖则跳过。"""
         try:
             if p.is_symlink():
                 return "原文件路径已被符号链接占用，还原会覆盖链接，已跳过。确认要还原请使用 force"
-            if not p.exists():
+            if not p.exists() or p.is_dir() or not p.is_file():
                 return None
-            if p.is_dir() or not p.is_file():
+            cur_sha = sha256_file(p)
+            if item.sha256 and cur_sha == item.sha256:
                 return None
-            # 某些注入补丁会先精确移除自己的标记；文件已是备份原文时
-            # 直接将它视为可恢复，避免把已完成的清理误判为外部漂移。
-            if item.sha256 and sha256_file(p) == item.sha256:
-                return None
-            # 内容与备份原文一致、仅压缩字节不同，还原原始字节是安全的。
             if item.blob:
                 original = _content_digest(env.BACKUP_DIR / item.blob)
                 if original and original == _content_digest(p):
                     return None
-            if not item.after_sha256:
-                # 没有应用后记录（旧备份）→ 无法判断，保持原有行为
-                return None
-            if sha256_file(p) != item.after_sha256:
+            if item.after_sha256 and cur_sha != item.after_sha256:
                 return ("文件在补丁应用后被外部修改（可能是系统或应用升级），"
                         "还原会覆盖较新内容，已跳过。确认要还原请使用 force")
         except OSError:
@@ -610,31 +581,80 @@ class BackupManager:
 
 
 # ---- 全局查询 / 批量操作 ----------------------------------------------------
+_RECORD_CACHE: dict[str, tuple[tuple[int, int, int, int], BackupRecord | None, dict[str, str] | None]] = {}
+
+
+def _clone_record(rec: BackupRecord) -> BackupRecord:
+    cloned = _copy.copy(rec)
+    cloned.items = [_copy.copy(it) for it in rec.items]
+    cloned.meta = dict(rec.meta)
+    cloned.rollback_completed = list(rec.rollback_completed)
+    return cloned
+
+
 def scan_records() -> tuple[list[BackupRecord], list[dict[str, str]]]:
     """扫描备份目录，返回 (有效记录列表, 不可读/损坏记录错误列表)。"""
-    out: list[BackupRecord] = []
-    corrupt: list[dict[str, str]] = []
-    for f in sorted(env.BACKUP_DIR.glob("*.json")):
+    try:
+        entries = sorted((e for e in os.scandir(env.BACKUP_DIR) if e.name.endswith(".json") and e.is_file()), key=lambda e: e.name)
+    except OSError:
+        return [], []
+    out, corrupt = [], []
+    for entry in entries:
+        fpath, stem = entry.path, entry.name[:-5]
         try:
-            rec = BackupRecord.load(f)
-            if rec.backup_id != f.stem:
+            st = entry.stat()
+            stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError as exc:
+            corrupt.append({"path": fpath, "backup_id": stem, "error": f"备份记录损坏或不可读：{exc}"})
+            continue
+        hit = _RECORD_CACHE.get(fpath)
+        if hit is not None and hit[0] == stamp:
+            if hit[1] is not None:
+                out.append(_clone_record(hit[1]))
+            elif hit[2] is not None:
+                corrupt.append(dict(hit[2]))
+            continue
+        try:
+            rec = BackupRecord.load(Path(fpath))
+            if rec.backup_id != stem:
                 raise ValueError("备份 ID 与文件名不符")
-            out.append(rec)
+            if len(_RECORD_CACHE) > 4096:
+                _RECORD_CACHE.clear()
+            _RECORD_CACHE[fpath] = (stamp, rec, None)
+            out.append(_clone_record(rec))
         except (OSError, ValueError, TypeError, AttributeError) as exc:
-            corrupt.append({"path": str(f), "backup_id": f.stem, "error": f"备份记录损坏或不可读：{exc}"})
-    return sorted(out, key=lambda rec: rec.created_ns, reverse=True), corrupt
+            err = {"path": fpath, "backup_id": stem, "error": f"备份记录损坏或不可读：{exc}"}
+            _RECORD_CACHE[fpath] = (stamp, None, err)
+            corrupt.append(dict(err))
+    out.sort(key=lambda rec: rec.created_ns, reverse=True)
+    return out, corrupt
 
 
 def list_records() -> list[BackupRecord]:
-    records, _corrupt = scan_records()
-    return records
+    return scan_records()[0]
 
 
 def find_record(backup_id: str) -> BackupRecord | None:
-    for rec in list_records():
-        if rec.backup_id == backup_id:
-            return rec
-    return None
+    if not backup_id or "/" in backup_id or "\\" in backup_id or ".." in backup_id:
+        return None
+    p = env.BACKUP_DIR / f"{backup_id}.json"
+    fpath = str(p)
+    try:
+        st = os.stat(fpath)
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    hit = _RECORD_CACHE.get(fpath)
+    if hit is not None and hit[0] == stamp:
+        return _clone_record(hit[1]) if hit[1] is not None else None
+    try:
+        rec = BackupRecord.load(p)
+        if rec.backup_id != backup_id:
+            return None
+        _RECORD_CACHE[fpath] = (stamp, rec, None)
+        return _clone_record(rec)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 @operation_locked
@@ -666,17 +686,12 @@ def rollback_all(force: bool = False) -> list[dict[str, Any]]:
         if rec.reverted:
             continue
         res = BackupManager.for_record(rec).rollback(force=force, by_id=by_id)
-        res["backup_id"] = rec.backup_id
-        res["patch_id"] = rec.patch_id
+        res.update(backup_id=rec.backup_id, patch_id=rec.patch_id)
         results.append(res)
     for bad in corrupt:
         results.append({
-            "backup_id": bad["backup_id"],
-            "patch_id": "",
-            "restored": [],
-            "removed": [],
-            "skipped": [],
-            "retained": [],
+            "backup_id": bad["backup_id"], "patch_id": "",
+            "restored": [], "removed": [], "skipped": [], "retained": [],
             "errors": [{"path": bad["path"], "error": bad["error"]}],
         })
     return results
@@ -748,18 +763,15 @@ def gc_blobs(scan: tuple[list[BackupRecord], list[dict[str, str]]] | None = None
     if corrupt:
         _log.warn(f"已中止本次 blob 回收以防误删：{corrupt[0]['error']}", tag="backup")
         return 0
-    referenced = {item.blob for rec in records for item in rec.items if item.blob and item.kind == "file"}
-    removed = 0
+    referenced = {it.blob for r in records for it in r.items if it.blob and it.kind == "file"}
+    removed, now = 0, time.time()
     for blob in blob_root.glob("*/*"):
-        rel = str(blob.relative_to(env.BACKUP_DIR))
-        if rel in referenced or not blob.is_file():
+        if str(blob.relative_to(env.BACKUP_DIR)) in referenced or not blob.is_file():
             continue
-        # 刚写入、尚未提交记录的块属于进行中的事务，暂不回收。
         try:
-            if time.time() - blob.stat().st_mtime < 3600:
-                continue
-            blob.unlink()
-            removed += 1
+            if now - blob.stat().st_mtime >= 3600:
+                blob.unlink()
+                removed += 1
         except OSError:
             continue
     return removed
@@ -786,31 +798,33 @@ def walk_single_item_ancestors(
     *,
     exclude_id: str | None = None,
     include_ties: bool = False,
+    _bucket_index: dict[tuple[str, str, str], list[BackupRecord]] | None = None,
 ) -> list[BackupRecord]:
-    """从单个目标文件的活跃恢复点出发，按 before/after sha256 链回溯其全部旧版连续祖先记录。
-
-    供 active_backup_owners() 与 core/icon_recovery.py 共用，确保回收保护与图标恢复链语义唯一一致。
-    """
+    """从单个目标文件的活跃恢复点出发，按 before/after sha256 链回溯其全部旧版连续祖先记录。"""
     if len(head.items) != 1 or not hasattr(head.items[0], "path"):
         return [head]
-    target_path = Path(head.items[0].path)
-    same_target = [
-        r for r in all_records
-        if r.patch_id == head.patch_id and r.applied and not r.reverted
-        and r.backup_id != exclude_id
-        and len(r.items) == 1 and Path(r.items[0].path) == target_path
-    ]
+    target_key = os.path.normpath(str(head.items[0].path))
+    if _bucket_index is None:
+        _bucket_index = {}
+        for r in all_records:
+            if (r.patch_id == head.patch_id and r.applied and not r.reverted
+                    and r.backup_id != exclude_id and len(r.items) == 1):
+                it = r.items[0]
+                after_h = getattr(it, "after_sha256", None)
+                if after_h:
+                    k = (r.patch_id, os.path.normpath(str(it.path)), after_h)
+                    _bucket_index.setdefault(k, []).append(r)
     result = [head]
     visited = {head.backup_id}
     cur = head
     while getattr(cur.items[0], "existed", False) and getattr(cur.items[0], "sha256", None):
         cur_ns = getattr(cur, "created_ns", 0) or 0
+        bucket = _bucket_index.get((head.patch_id, target_key, cur.items[0].sha256), ())
         cands = [
-            r for r in same_target
-            if r.backup_id not in visited
+            r for r in bucket
+            if r.backup_id not in visited and r.backup_id != exclude_id
             and ((getattr(r, "created_ns", 0) < cur_ns) if (cur_ns and getattr(r, "created_ns", 0))
                  else (r.created_at <= cur.created_at))
-            and getattr(r.items[0], "after_sha256", None) == cur.items[0].sha256
         ]
         if not cands:
             break
@@ -828,19 +842,20 @@ def walk_single_item_ancestors(
 
 
 def active_backup_owners(all_records: list[BackupRecord] | None = None) -> dict[str, str]:
-    """汇总所有当前仍在使用的恢复点 ID -> 所属补丁 ID（列表展示与删除校验共用）。
-
-    纳入：
-      1) 各补丁顶层 state.backup_id；
-      2) docker-icon-manager 逐条镜像图标指派 assignments[slug].backup_id 及其全部可达祖先恢复链；
-      3) 未完成的 pending / rollback-pending 事务及其引用的 source_backup_id。
-    """
+    """汇总所有当前仍在使用的恢复点 ID -> 所属补丁 ID（列表展示与删除校验共用）。"""
     from . import store as _store_mod
 
     owners: dict[str, str] = {}
     if all_records is None:
         all_records = list_records()
     by_id = {rec.backup_id: rec for rec in all_records}
+    bucket_index: dict[tuple[str, str, str], list[BackupRecord]] = {}
+    for r in all_records:
+        if r.applied and not r.reverted and len(r.items) == 1:
+            it = r.items[0]
+            after_h = getattr(it, "after_sha256", None)
+            if after_h:
+                bucket_index.setdefault((r.patch_id, os.path.normpath(str(it.path)), after_h), []).append(r)
 
     def _mark_chain(start_id: str, pid: str) -> None:
         cur_id: str | None = start_id
@@ -863,7 +878,7 @@ def active_backup_owners(all_records: list[BackupRecord] | None = None) -> dict[
             head = rec
             break
         if head is not None:
-            for ancestor in walk_single_item_ancestors(head, all_records, include_ties=True):
+            for ancestor in walk_single_item_ancestors(head, all_records, include_ties=True, _bucket_index=bucket_index):
                 owners.setdefault(ancestor.backup_id, pid)
 
     patches = _store_mod.STATE.get("patches", {}) or {}
@@ -900,25 +915,16 @@ def _state_read_error() -> str:
 
 
 def in_use_by(backup_id: str) -> str | None:
-    """返回仍以该记录为当前恢复点的补丁 ID；状态文件损坏时拒绝判定为无主。
-
-    补丁状态与逐项图标指派里的 backup_id（及旧版连续换图祖先链）是停用/还原系统文件的唯一依据，
-    删掉正在生效的记录，补丁或图标就再也无法干净地撤销。
-    """
+    """返回仍以该记录为当前恢复点的补丁 ID；状态文件损坏时拒绝判定为无主。"""
     rec = find_record(backup_id)
     if rec is None:
         return None
-    if _state_read_error():
-        return "state-unreadable"
-    return _record_owner(rec, active_backup_owners())
+    return "state-unreadable" if _state_read_error() else _record_owner(rec, active_backup_owners())
 
 
 def _record_owner(rec: BackupRecord, owners: dict[str, str]) -> str | None:
-    # 已回滚记录只在作为活跃恢复链的起点时受保护。
     sup = rec.meta.get("superseded_by") if isinstance(rec.meta, dict) else None
-    if not rec.reverted or (isinstance(sup, str) and sup):
-        return owners.get(rec.backup_id)
-    return None
+    return owners.get(rec.backup_id) if (not rec.reverted or (isinstance(sup, str) and sup)) else None
 
 
 def _is_interrupted(rec: BackupRecord, patches: Any, by_id: dict[str, BackupRecord]) -> bool:
@@ -978,12 +984,10 @@ def delete_reverted_records() -> int:
         return 0
     records, corrupt = scan_records()
     owners = active_backup_owners(records)
-    candidates = [rec for rec in records if rec.reverted and not _record_owner(rec, owners)]
-    return _delete_records(records, corrupt, candidates)
+    return _delete_records(records, corrupt, [r for r in records if r.reverted and not _record_owner(r, owners)])
 
 
 def _restore_owner(path: Path, item: BackupItem) -> None:
-    """还原时文件已不存在、只能新建：按备份记录恢复原属主（旧记录无该字段则跳过）。"""
     if item.uid is None or item.gid is None or not hasattr(os, "chown"):
         return
     try:
@@ -992,16 +996,13 @@ def _restore_owner(path: Path, item: BackupItem) -> None:
         pass
 
 
-def atomic_write(path: str | os.PathLike, content: str | bytes,
-                 *, mode: int | None = None) -> None:
-    """原子替换写文件，并保留原文件的权限、属主与 ACL。"""
+def atomic_write(path: str | os.PathLike, content: str | bytes, *, mode: int | None = None) -> None:
     _fs.atomic_write(path, content, mode=mode)
 
 
 @operation_locked
 def write_file_tracked(mgr: BackupManager, path: str | os.PathLike, content: str | bytes,
                        *, mode: int | None = None) -> None:
-    """受管写文件：先备份，再原子替换写。"""
     mgr.track(Path(path))
     atomic_write(path, content, mode=mode)
     mgr.capture_after()
@@ -1010,7 +1011,6 @@ def write_file_tracked(mgr: BackupManager, path: str | os.PathLike, content: str
 @operation_locked
 def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os.PathLike,
                       *, mode: int | None = None) -> None:
-    """受管复制文件（原子替换写，避免半截文件或软链穿透）。"""
     s, d = Path(src), Path(dest)
     mgr.track(d)
     d.parent.mkdir(parents=True, exist_ok=True)
@@ -1024,8 +1024,7 @@ def copy_file_tracked(mgr: BackupManager, src: str | os.PathLike, dest: str | os
         if d.exists() and not d.is_symlink():
             _fs.preserve_file_meta(d, tmp_name, mode=mode)
         else:
-            src_st = s.stat()
-            os.chmod(tmp_name, mode if mode is not None else src_st.st_mode & 0o7777)
+            os.chmod(tmp_name, mode if mode is not None else s.stat().st_mode & 0o7777)
         os.replace(tmp_name, d)
     except BaseException:
         try:

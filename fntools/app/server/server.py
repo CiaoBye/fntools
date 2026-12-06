@@ -74,17 +74,19 @@ def _ensure_auth_artifacts() -> None:
     _auth.ensure_auth_artifacts(ADMIN_TOKEN_FILE, _ADMIN_TOKEN_LOCK)
 
 
+_MULTI_SLASH_RE = re.compile(r"/+")
+
+
 def _normalize_request_target(raw: str) -> tuple[str, dict[str, str]]:
     """规范化请求路径与查询串，避免 //api/... 被 urlparse 误判为 netloc 绕过 /api/ 鉴权。"""
-    no_frag = (raw or "/").split("#", 1)[0]
-    raw_path, _, raw_query = no_frag.partition("?")
+    s = (raw or "/").split("#", 1)[0]
+    raw_path, sep, raw_query = s.partition("?")
     if raw_path.startswith(("http://", "https://")):
         raw_path = urllib.parse.urlsplit(raw_path).path
     if not raw_path.startswith("/"):
         raw_path = "/" + raw_path
-    clean_path = re.sub(r"/+", "/", raw_path).rstrip("/") or "/"
-    query = dict(urllib.parse.parse_qsl(raw_query)) if raw_query else {}
-    return clean_path, query
+    clean_path = (_MULTI_SLASH_RE.sub("/", raw_path) if "//" in raw_path else raw_path).rstrip("/") or "/"
+    return clean_path, (dict(urllib.parse.parse_qsl(raw_query)) if sep and raw_query else {})
 
 
 def _revoked_sessions(*, strict: bool = False) -> dict | None:
@@ -100,13 +102,9 @@ def _valid_session(token: str, value: str) -> bool:
 
 
 def _as_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
+    if isinstance(value, (bool, int, float)):
         return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"true", "1", "yes", "on"}
-    return False
+    return isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"}
 
 
 def _int_arg(value: Any, default: int, lo: int = 1, hi: int = 5000) -> int:
@@ -150,27 +148,46 @@ def is_poster_search_enabled() -> bool:
     return False
 
 
+_UI_VER_CACHE: dict[str, tuple[int, int, tuple[str, ...], tuple[tuple[int, int], ...], str]] = {}
+
+
 def _ui_asset_version() -> str:
-    """计算 app/ui/assets 静态资源指纹，供 index.html 缓存破坏与 ETag 联动。"""
-    assets_dir = UI_DIR / "assets"
-    if not assets_dir.is_dir():
+    """计算 app/ui/assets 静态资源指纹（按目录与子文件 stat 缓存）。"""
+    key = str(UI_DIR / "assets")
+    try:
+        dst = os.stat(key)
+    except OSError:
         return env.APP_VERSION
-    h = hashlib.sha256()
-    for p in sorted(assets_dir.rglob("*")):
-        if not p.is_file():
-            continue
+    hit = _UI_VER_CACHE.get(key)
+    if hit is not None and hit[0] == dst.st_ino and hit[1] == dst.st_mtime_ns:
+        names, old_stamps, ver = hit[2], hit[3], hit[4]
         try:
-            st = p.stat()
-            rel = p.relative_to(assets_dir).as_posix()
-            h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+            stamps = tuple(((s := os.stat(f"{key}/{n}")).st_mtime_ns, s.st_size) for n in names)
+            if stamps == old_stamps:
+                return ver
         except OSError:
-            continue
-    return h.hexdigest()[:12]
+            names, stamps = (), ()
+    else:
+        names, stamps = (), ()
+    if not names:
+        try:
+            entries = sorted((e.name, e.stat()) for e in os.scandir(key) if e.is_file())
+        except OSError:
+            return env.APP_VERSION
+        names = tuple(n for n, _ in entries)
+        stamps = tuple((s.st_mtime_ns, s.st_size) for _, s in entries)
+    h = hashlib.sha256()
+    for n, (mt, sz) in zip(names, stamps):
+        h.update(f"{n}:{mt}:{sz}\n".encode("utf-8"))
+    ver = h.hexdigest()[:12]
+    _UI_VER_CACHE[key] = (dst.st_ino, dst.st_mtime_ns, names, stamps, ver)
+    return ver
 
 
 _IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 _GZIP_MIN_BYTES = 1024
 _GZIP_CACHE: dict[str, bytes] = {}
+_GZIP_LOCK = threading.Lock()
 _GZIP_CACHE_LIMIT = 64
 
 
@@ -182,12 +199,16 @@ def _compressible(ctype: str) -> bool:
 
 def _gzip_cached(etag: str, payload: bytes) -> bytes:
     """按 ETag（含 mtime、大小、指纹）缓存压缩结果，同一资源只压缩一次。"""
-    hit = _GZIP_CACHE.get(etag)
-    if hit is None:
+    with _GZIP_LOCK:
+        hit = _GZIP_CACHE.get(etag)
+        if hit is not None:
+            return hit
+    comp = gzip.compress(payload, compresslevel=6, mtime=0)
+    with _GZIP_LOCK:
         if len(_GZIP_CACHE) >= _GZIP_CACHE_LIMIT:
             _GZIP_CACHE.clear()
-        hit = _GZIP_CACHE[etag] = gzip.compress(payload, compresslevel=6, mtime=0)
-    return hit
+        _GZIP_CACHE[etag] = comp
+    return comp
 
 
 class _BodyTooLarge(Exception):
@@ -606,16 +627,12 @@ class Handler(BaseHTTPRequestHandler):
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype += "; charset=utf-8"
         file_stat = target.stat()
-        asset_v = _ui_asset_version() if target.name == "index.html" else ""
+        ui_ver = _ui_asset_version() if (target.name == "index.html" or (rel.startswith("assets/") and query and "v" in query)) else ""
+        asset_v = ui_ver if target.name == "index.html" else ""
         gzip_ok = _compressible(ctype) and file_stat.st_size >= _GZIP_MIN_BYTES and \
             "gzip" in (self.headers.get("Accept-Encoding") or "")
-        etag = (f'"{int(file_stat.st_mtime)}-{file_stat.st_size}-{asset_v}"'
-                if asset_v else f'"{int(file_stat.st_mtime)}-{file_stat.st_size}"')
-        if gzip_ok:
-            etag = etag[:-1] + '-gz"'
-        # 带当前指纹的 /assets/*?v=… 内容寻址：指纹变化 URL 即变化，可永久缓存、免再校验。
-        immutable = (rel.startswith("assets/") and bool(query) and
-                     query.get("v") == _ui_asset_version())
+        etag = f'"{int(file_stat.st_mtime)}-{file_stat.st_size}{("-" + asset_v) if asset_v else ""}{"-gz" if gzip_ok else ""}"'
+        immutable = rel.startswith("assets/") and bool(query) and query.get("v") == ui_ver
         cache_control = _IMMUTABLE_CACHE if immutable else "no-cache, must-revalidate"
         extra = {"Cache-Control": cache_control, "ETag": etag, "Vary": "Accept-Encoding"}
         if self.headers.get("If-None-Match") == etag:

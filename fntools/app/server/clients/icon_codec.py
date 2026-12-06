@@ -139,18 +139,18 @@ def _png_chunk(chunk_type: bytes, body: bytes) -> bytes:
     return struct.pack(">I", len(body)) + chunk_type + body + struct.pack(">I", crc)
 
 
-def _encode_rgba_png(width: int, height: int, rgba: bytes) -> bytes:
+def _encode_rgba_png(width: int, height: int, rgba: bytes | bytearray) -> bytes:
     """把 RGBA 像素缓冲（行优先，上到下）编码为标准 PNG。"""
     stride = width * 4
     if len(rgba) != stride * height:
         raise ValueError("RGBA 缓冲大小与尺寸不匹配")
-    raw_rows = bytearray()
+    row_len = stride + 1
+    raw_rows = bytearray(row_len * height)
+    mv = memoryview(rgba)
     for y in range(height):
-        raw_rows.append(0)
-        start = y * stride
-        raw_rows.extend(rgba[start:start + stride])
+        raw_rows[y * row_len + 1:(y + 1) * row_len] = mv[y * stride:(y + 1) * stride]
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    idat = zlib.compress(bytes(raw_rows), level=6)
+    idat = zlib.compress(raw_rows, level=1)
     return (
         image_format.PNG_MAGIC
         + _png_chunk(b"IHDR", ihdr)
@@ -212,28 +212,43 @@ def _bmp_dib_to_png(dib: bytes, fallback_w: int, fallback_h: int) -> bytes | Non
 
     rgba = bytearray(width * height * 4)
     has_nonzero_alpha = False
-    for y in range(height):
-        src_row = y if top_down else (height - 1 - y)
-        row_base = src_row * xor_stride
-        dst_base = y * width * 4
-        if bpp == 32:
-            for x in range(width):
-                p = row_base + x * 4
-                b, g, r, a = xor_data[p], xor_data[p + 1], xor_data[p + 2], xor_data[p + 3]
-                if a:
-                    has_nonzero_alpha = True
-                d = dst_base + x * 4
-                rgba[d], rgba[d + 1], rgba[d + 2], rgba[d + 3] = r, g, b, a
-        elif bpp == 24:
-            for x in range(width):
-                p = row_base + x * 3
-                b, g, r = xor_data[p], xor_data[p + 1], xor_data[p + 2]
-                a = 0 if _and_transparent(src_row, x) else 255
-                d = dst_base + x * 4
-                rgba[d], rgba[d + 1], rgba[d + 2], rgba[d + 3] = r, g, b, a
-        else:
-            mask = (1 << bpp) - 1
-            ppb = 8 // bpp
+    if bpp == 32:
+        row_bytes = width * 4
+        for y in range(height):
+            src_row = y if top_down else (height - 1 - y)
+            s = src_row * xor_stride
+            d = y * row_bytes
+            chunk = xor_data[s:s + row_bytes]
+            rgba[d:d + row_bytes:4] = chunk[2::4]
+            rgba[d + 1:d + row_bytes:4] = chunk[1::4]
+            rgba[d + 2:d + row_bytes:4] = chunk[0::4]
+            alpha_slice = chunk[3::4]
+            rgba[d + 3:d + row_bytes:4] = alpha_slice
+            if not has_nonzero_alpha and any(alpha_slice):
+                has_nonzero_alpha = True
+    elif bpp == 24:
+        row_bytes = width * 4
+        src_bytes = width * 3
+        for y in range(height):
+            src_row = y if top_down else (height - 1 - y)
+            s = src_row * xor_stride
+            d = y * row_bytes
+            chunk = xor_data[s:s + src_bytes]
+            rgba[d:d + row_bytes:4] = chunk[2::3]
+            rgba[d + 1:d + row_bytes:4] = chunk[1::3]
+            rgba[d + 2:d + row_bytes:4] = chunk[0::3]
+            if not has_and:
+                rgba[d + 3:d + row_bytes:4] = b"\xff" * width
+            else:
+                for x in range(width):
+                    rgba[d + x * 4 + 3] = 0 if _and_transparent(src_row, x) else 255
+    else:
+        mask = (1 << bpp) - 1
+        ppb = 8 // bpp
+        for y in range(height):
+            src_row = y if top_down else (height - 1 - y)
+            row_base = src_row * xor_stride
+            dst_base = y * width * 4
             for x in range(width):
                 byte = xor_data[row_base + (x // ppb)]
                 shift = 8 - bpp * ((x % ppb) + 1)
@@ -244,14 +259,16 @@ def _bmp_dib_to_png(dib: bytes, fallback_w: int, fallback_h: int) -> bytes | Non
                 rgba[d], rgba[d + 1], rgba[d + 2], rgba[d + 3] = r, g, b, a
 
     if bpp == 32 and not has_nonzero_alpha:
-        for y in range(height):
-            src_row = y if top_down else (height - 1 - y)
-            dst_base = y * width * 4
-            for x in range(width):
-                rgba[dst_base + x * 4 + 3] = 0 if _and_transparent(src_row, x) else 255
+        if not has_and:
+            rgba[3::4] = b"\xff" * (width * height)
+        else:
+            for y in range(height):
+                src_row = y if top_down else (height - 1 - y)
+                dst_base = y * width * 4
+                for x in range(width):
+                    rgba[dst_base + x * 4 + 3] = 0 if _and_transparent(src_row, x) else 255
 
-    png = _encode_rgba_png(width, height, bytes(rgba))
-    return png if not png_problem(png) else None
+    return _encode_rgba_png(width, height, rgba)
 
 
 def ico_to_png(data: bytes) -> bytes | None:

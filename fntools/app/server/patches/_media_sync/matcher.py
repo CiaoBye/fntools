@@ -10,6 +10,15 @@ from clients.media import MediaClient
 from core import log as _log
 
 MEDIA_NOT_FOUND = "飞牛影视中未找到对应条目"
+_TRIM_TMDB_RE = re.compile(r"(?:t[tm])?\s*(\d+)")
+_TMDB_PATH_RE = re.compile(r"(?i)(?<![\w])tmdbid=(\d+)(?!\d)")
+_STRIP_YEAR_RE = re.compile(r"\s*[\(（]\d{4}[\)）]\s*$")
+_TITLE_YEAR_RE = re.compile(r"[\(（](\d{4})[\)）]\s*$")
+_KIND_MAP = {
+    "movie": "movie", "series": "series", "tv": "series",
+    "boxset": "collection", "collection": "collection",
+    "season": "season", "episode": "episode",
+}
 
 
 def iter_entries(libs: list) -> list[dict]:
@@ -78,7 +87,16 @@ def entry_title(entry: dict) -> str:
 
 def trim_tmdb(trim_id: Any) -> str:
     """从影视的 trim_id 取出 Tmdb ID（支持 tm21058 / tt81502 / 纯数字）。"""
-    match = re.fullmatch(r"(?:t[tm])?\s*(\d+)", str(trim_id or "").strip().lower())
+    if not trim_id:
+        return ""
+    s = str(trim_id).strip().lower()
+    if not s:
+        return ""
+    if s.isascii() and s.isdecimal():
+        return s
+    if len(s) > 2 and s[0] == "t" and s[1] in ("m", "t") and s[2:].isascii() and s[2:].isdecimal():
+        return s[2:]
+    match = _TRIM_TMDB_RE.fullmatch(s)
     return match.group(1) if match else ""
 
 
@@ -90,17 +108,36 @@ def tmdb_matches_trim(tmdb: str, trim_id: str) -> bool:
 def entry_tmdb_ids(entry: dict) -> set[str]:
     found = trim_tmdb(entry.get("trim_id"))
     ids = {found} if found else set()
-    blob = f"{entry.get('path') or ''} {entry_title(entry)}"
-    ids.update(re.findall(r"(?i)(?<![\w])tmdbid=(\d+)(?!\d)", blob))
+    p = entry.get("path") or ""
+    t = entry_title(entry)
+    if "tmdbid=" in str(p).lower() or "tmdbid=" in t.lower():
+        ids.update(_TMDB_PATH_RE.findall(f"{p} {t}"))
     return ids
 
 
 def strip_title_year(title: str) -> str:
-    return re.sub(r"\s*[\(（]\d{4}[\)）]\s*$", "", title).strip()
+    if not title:
+        return ""
+    s = title.rstrip()
+    if not s.endswith((")", "）")):
+        return title.strip()
+    return _STRIP_YEAR_RE.sub("", title).strip()
+
+
+def _title_year(title: str) -> str:
+    if not title or not title.rstrip().endswith((")", "）")):
+        return ""
+    m = _TITLE_YEAR_RE.search(title)
+    return m.group(1) if m else ""
 
 
 def directory_name(path: str) -> str:
     return norm_path(path).rsplit("/", 1)[-1]
+
+
+def _kind(value: Any) -> str:
+    val = str(value or "").lower()
+    return _KIND_MAP.get(val, val)
 
 
 def match_media_item(
@@ -131,26 +168,22 @@ def match_media_item(
 
     tmdb = str(item.provider_ids.get("Tmdb") or "").strip()
     imdb = str(item.provider_ids.get("Imdb") or "").strip()
+    imdb_low = imdb.lower()
+    source_kind = _kind(item.item_type)
 
-    def kind(value: Any) -> str:
-        val = str(value or "").lower()
-        return {"movie": "movie", "series": "series", "tv": "series",
-                "boxset": "collection", "collection": "collection",
-                "season": "season", "episode": "episode"}.get(val, val)
-
-    source_kind = kind(item.item_type)
     candidates = []
-    identities = {}
+    strong = []
     for entry in entries:
-        target_kind = kind(entry.get("type") or entry.get("category"))
+        target_kind = _kind(entry.get("type") or entry.get("category"))
         if source_kind and target_kind and source_kind != target_kind:
             continue
         ids = entry_tmdb_ids(entry)
         target_imdb = str(entry.get("imdb_id") or "").strip().lower()
-        if (tmdb and ids and ids != {tmdb}) or (imdb and target_imdb and target_imdb != imdb.lower()):
+        if (tmdb and ids and ids != {tmdb}) or (imdb_low and target_imdb and target_imdb != imdb_low):
             continue
         candidates.append(entry)
-        identities[id(entry)] = (ids, target_imdb)
+        if (tmdb and tmdb in ids) or (imdb_low and imdb_low == target_imdb):
+            strong.append(entry)
 
     def unique(matches: list[dict], basis: str) -> tuple[dict | None, str]:
         if len(matches) == 1:
@@ -163,9 +196,6 @@ def match_media_item(
             log.info(f"{item.name} 匹配到多个影视条目：{reason}", tag=log_tag)
         return None, reason
 
-    strong = [entry for entry in candidates if
-              (tmdb and tmdb in identities[id(entry)][0]) or
-              (imdb and imdb.lower() == identities[id(entry)][1])]
     if strong:
         basis = f"同为 tmdb={tmdb}" if tmdb else f"同为 imdb={imdb}"
         return unique(strong, basis)
@@ -180,13 +210,10 @@ def match_media_item(
 
     want_base = strip_title_year(want)
     if want_base:
-        def title_year(title: str) -> str:
-            m = re.search(r"[\(（](\d{4})[\)）]\s*$", title)
-            return m.group(1) if m else ""
-        source_year = title_year(want)
+        source_year = _title_year(want)
         matches = [e for e in candidates if strip_title_year(entry_title(e)) == want_base
-                   and not (source_year and title_year(entry_title(e)) and
-                            source_year != title_year(entry_title(e)))]
+                   and not (source_year and _title_year(entry_title(e)) and
+                            source_year != _title_year(entry_title(e)))]
         if matches:
             return unique(matches, "标题相同")
 
@@ -203,34 +230,72 @@ def match_media_item(
 
 
 def build_matching_index(entries: list[dict]) -> dict:
-    """把可能命中的条目预先分组，大库无需为每个来源重新遍历影视列表。"""
-    index: dict[tuple[str, str], list[int]] = defaultdict(list)
+    """把可能命中的条目预先分组并缓存条目元数据，大库无需为每个来源反复正则解析。"""
+    index: dict[Any, Any] = defaultdict(list)
+    meta: list[tuple[str, frozenset[str], str, str, str, str, str]] = []
     for pos, entry in enumerate(entries):
         title = entry_title(entry).strip()
-        keys = [("tmdb", value) for value in entry_tmdb_ids(entry)]
-        keys.extend((
-            ("imdb", str(entry.get("imdb_id") or "").strip().lower()),
-            ("title", title),
-            ("base_title", strip_title_year(title)),
-            ("directory", directory_name(entry.get("path"))),
-        ))
-        for k, value in keys:
+        tk = _kind(entry.get("type") or entry.get("category"))
+        tids = frozenset(entry_tmdb_ids(entry))
+        imdb = str(entry.get("imdb_id") or "").strip().lower()
+        bt = strip_title_year(title) if title else ""
+        yr = _title_year(title) if title else ""
+        dn = directory_name(entry.get("path"))
+        meta.append((tk, tids, imdb, title, bt, yr, dn))
+        for value in tids:
             if value:
-                index[k, value].append(pos)
+                index["tmdb", value].append(pos)
+        if imdb:
+            index["imdb", imdb].append(pos)
+        if title:
+            index["title", title].append(pos)
+            if bt:
+                index["base_title", bt].append(pos)
+        if dn:
+            index["directory", dn].append(pos)
+    index["_meta"] = meta
     return index
 
 
 def matching_candidates(item: EmbyItem, entries: list[dict], index: dict) -> list[dict]:
-    title = item.name.strip()
-    keys = (
-        ("tmdb", str(item.provider_ids.get("Tmdb") or "").strip()),
-        ("imdb", str(item.provider_ids.get("Imdb") or "").strip().lower()),
-        ("title", title),
-        ("base_title", strip_title_year(title)),
-        ("directory", directory_name(item.path)),
-    )
-    positions = {pos for key in keys for pos in index.get(key, ())}
-    return [entries[pos] for pos in sorted(positions)]
+    """按匹配优先级分层召回：高优先级命中时避免拖入同名目录的大桶。"""
+    tmdb = str(item.provider_ids.get("Tmdb") or "").strip()
+    imdb = str(item.provider_ids.get("Imdb") or "").strip().lower()
+    title = (item.name or "").strip()
+    tiers: list[tuple[tuple[str, str], ...]] = [
+        tuple(k for k in (("tmdb", tmdb), ("imdb", imdb)) if k[1]),
+        (("title", title),) if title else (),
+        (("base_title", strip_title_year(title)),) if title else (),
+        (("directory", directory_name(item.path)),) if item.path else (),
+    ]
+    meta = index.get("_meta")
+    seen: set[int] = set()
+    ordered: list[int] = []
+    source_kind = _kind(item.item_type)
+    for tier in tiers:
+        tier_hit = False
+        for key in tier:
+            for pos in index.get(key, ()):
+                if pos not in seen:
+                    seen.add(pos)
+                    ordered.append(pos)
+                if meta is not None and pos < len(meta):
+                    tk, e_ids, e_imdb = meta[pos][0], meta[pos][1], meta[pos][2]
+                else:
+                    e = entries[pos]
+                    tk = _kind(e.get("type") or e.get("category"))
+                    e_ids = entry_tmdb_ids(e)
+                    e_imdb = str(e.get("imdb_id") or "").strip().lower()
+                if source_kind and tk and source_kind != tk:
+                    continue
+                if (tmdb and e_ids and e_ids != {tmdb}) or (imdb and e_imdb and e_imdb != imdb):
+                    continue
+                tier_hit = True
+        if tier_hit:
+            break
+    if len(ordered) > 1:
+        ordered.sort()
+    return [entries[pos] for pos in ordered]
 
 
 def target_conflicts(mappings: Iterable[tuple[str, str]]) -> dict[str, str]:

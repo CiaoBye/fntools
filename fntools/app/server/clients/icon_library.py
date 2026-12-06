@@ -29,7 +29,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from clients import http_ipv4, secure_download
+from clients import _icon_index, http_ipv4, secure_download
 from core.fs import atomic_write, read_regular_nofollow
 from core.locking import OPERATIONS
 
@@ -71,8 +71,8 @@ _ALLOWED_INDEX_API_HOSTS = frozenset({
     "data.jsdelivr.com",
 })
 
-#: 索引按文件 mtime/size 做进程级缓存：78 KB 的 JSON 不必每个请求都重新解析
-_INDEX_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any], dict[str, frozenset]]] = {}
+#: 索引按文件 mtime/size 做进程级缓存：同时挂接预编译检索结构
+_INDEX_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any], dict[str, frozenset], dict[str, Any]]] = {}
 _INDEX_LOCK = threading.Lock()
 #: 下载失败的负缓存：(源, 图标名) -> 截止时间戳
 _FAILED: dict[tuple[str, str], float] = {}
@@ -245,7 +245,7 @@ def _read_index_file(path: Path) -> dict[str, Any]:
 def _index_entry(
     path: Path,
     overlay_path: Path | None = None,
-) -> tuple[dict[str, Any], dict[str, frozenset]]:
+) -> tuple[dict[str, Any], dict[str, frozenset], dict[str, Any]]:
     """读取（必要时重新解析并合并热更新覆盖层）索引，按 mtime + size 缓存。线程安全。"""
     try:
         st = path.stat()
@@ -266,7 +266,7 @@ def _index_entry(
     with _INDEX_LOCK:
         cached = _INDEX_CACHE.get(key)
         if cached and cached[0] == stamp:
-            return cached[1], cached[2]
+            return cached[1], cached[2], cached[3]
 
         base = _read_index_file(path)
         merged = dict(base)
@@ -288,8 +288,9 @@ def _index_entry(
                     merged["updated_at"] = int(ov["updated_at"])
 
         sets: dict[str, frozenset] = {}
-        _INDEX_CACHE[key] = (stamp, merged, sets)
-        return merged, sets
+        compiled: dict[str, Any] = {}
+        _INDEX_CACHE[key] = (stamp, merged, sets, compiled)
+        return merged, sets, compiled
 
 
 def _recently_failed(source: str, name: str) -> bool:
@@ -421,7 +422,7 @@ class IconLibrary:
             return False
         if source == "local":
             return self.local_path(name, validate=False) is not None
-        index, sets = _index_entry(self.index_path, self.overlay_index_path)
+        index, sets, _ = _index_entry(self.index_path, self.overlay_index_path)
         src = index.get("sources")
         if not isinstance(src, dict) or source not in src:
             return False
@@ -467,6 +468,31 @@ class IconLibrary:
             return f"{alias} #{m.group(0)[1:]}"
         return alias
 
+    def _compiled_source(self, source: str) -> dict[str, Any]:
+        index, _sets, compiled = _index_entry(self.index_path, self.overlay_index_path)
+        with _INDEX_LOCK:
+            hit = compiled.get(source)
+            if hit is not None:
+                return hit
+        data = index.get(source)
+        names = [n for n in data if isinstance(n, str)] if isinstance(data, list) else []
+        aliases = index.get("aliases") if isinstance(index.get("aliases"), dict) else {}
+        built = _icon_index.build_compiled_source(source, names, aliases)
+        with _INDEX_LOCK:
+            compiled.setdefault(source, built)
+            return compiled[source]
+
+    def _is_cached_fast(self, src: str, name: str, *, has_local: bool, has_cache_dir: bool,
+                        known_sources: set[str]) -> bool:
+        if src == "local":
+            return True
+        if has_local and self.local_path(name, validate=False) is not None:
+            return True
+        if not has_cache_dir:
+            return False
+        s = src if src in known_sources else "dash"
+        return os.path.exists(f"{self.cache_dir}/{s}__{name}.png")
+
     # ---- 搜索 ---------------------------------------------------------------
     def search(self, query: str = "", source: str = "all",
                page: int = 1, limit: int = 60) -> dict[str, Any]:
@@ -474,37 +500,34 @@ class IconLibrary:
         limit = max(1, min(int(limit or 60), 200))
         page = max(1, int(page or 1))
         q = (query or "").strip()
+        q_low = q.lower()
         q_norm = normalize(q)
 
-        entries: list[tuple[str, str, str]] = []   # (source, name, label)
-        if source in ("", "all"):
-            wanted = list(self.sources().keys())
-        else:
-            wanted = [source]
+        matched: list[tuple[str, str, str, bool]] = []
+        src_dict = self.sources()
+        known_sources = set(src_dict.keys())
+        wanted = list(src_dict.keys()) if source in ("", "all") else [source]
         for src in wanted:
-            for name in self.names(src):
-                label = self.label_of(src, name)
-                entries.append((src, name, label))
+            if src == "local":
+                for name in self.local_names():
+                    label = self.label_of(src, name)
+                    if not q or (q_norm and (q_norm in normalize(name) or q_norm in normalize(label))) or q_low in label.lower():
+                        matched.append((src, name, label, bool(self.alias_of(name))))
+            else:
+                matched.extend(_icon_index.query_compiled_rows(self._compiled_source(src), q_low, q_norm))
 
-        if q:
-            def hit(item: tuple[str, str, str]) -> bool:
-                src, name, label = item
-                if q_norm and (q_norm in normalize(name) or q_norm in normalize(label)):
-                    return True
-                return q.lower() in label.lower()
-            entries = [e for e in entries if hit(e)]
-
-        total = len(entries)
+        total = len(matched)
         start = (page - 1) * limit
+        has_local = self.local_dir is not None
+        has_cache_dir = self.cache_dir.is_dir()
         items = [{
             "source": src,
             "name": name,
             "label": label,
-            "has_alias": bool(self.alias_of(name)),
-            "cached": (True if src == "local"
-                       else (bool(self.local_path(name, validate=False))
-                             or self.cache_path(src, name).exists())),
-        } for src, name, label in entries[start:start + limit]]
+            "has_alias": has_alias,
+            "cached": self._is_cached_fast(src, name, has_local=has_local,
+                                           has_cache_dir=has_cache_dir, known_sources=known_sources),
+        } for src, name, label, has_alias in matched[start:start + limit]]
         return {
             "items": items,
             "total": total,
@@ -871,41 +894,14 @@ class IconLibrary:
     # ---- 自动匹配 -----------------------------------------------------------
     def auto_match(self, hints: Iterable[str], *, source: str = "dash"
                    ) -> tuple[str, str] | None:
-        """按容器名 / 镜像名猜测图标，返回 (source, name)。
-
-        匹配优先级：精确相等 -> 图标名是提示的前缀 -> 提示是图标名的前缀
-        -> 互相包含（取长度最长者，失败则返回 None）。
-        """
-        cands = [normalize(h) for h in hints if h]
-        cands = [c for c in cands if len(c) >= 2]
+        """按容器名 / 镜像名猜测图标，返回 (source, name)。"""
+        cands = [c for h in hints if h and len(c := normalize(h)) >= 2]
         if not cands:
             return None
-        names = self.names(source)
-        norm_map: dict[str, str] = {}
-        for name in names:
-            norm_map.setdefault(normalize(name), name)
-        # 1) 精确
-        for c in cands:
-            if c in norm_map:
-                return source, norm_map[c]
-        # 2) 前缀（图标名以提示开头 / 提示以图标名开头）
-        best: tuple[int, str] | None = None
-        for c in cands:
-            for norm_name, raw in norm_map.items():
-                if len(norm_name) < 3:
-                    continue
-                if norm_name.startswith(c) or c.startswith(norm_name):
-                    score = min(len(norm_name), len(c))
-                    if best is None or score > best[0]:
-                        best = (score, raw)
-        if best:
-            return source, best[1]
-        # 3) 包含
-        for c in cands:
-            for norm_name, raw in norm_map.items():
-                if len(norm_name) >= 4 and (norm_name in c or c in norm_name):
-                    return source, raw
-        return None
+        if source == "local":
+            comp = _icon_index.build_compiled_source(source, self.local_names(), {})
+            return _icon_index.match_compiled(comp, cands, source)
+        return _icon_index.match_compiled(self._compiled_source(source), cands, source)
 
     def recommend(self, hints: Iterable[str], *, source: str = "hd",
                   limit: int = 6) -> list[dict[str, Any]]:
@@ -947,13 +943,16 @@ class IconLibrary:
 
         all_norms = [(h, 0) for h in primary] + [(h, 1) for h in tokens]
         scored: list[tuple[tuple[int, int, int, int, str], str, str]] = []
-        for name in self.names(source):
-            base = _HD_SUFFIX.sub("", name)
-            base_norm = normalize(base)
-            label = self.label_of(source, name)
-            label_low = label.lower()
-            best_key: tuple[int, int, int, int, str] | None = None
+        if source == "local":
+            cand_iter = [
+                (name, normalize(_HD_SUFFIX.sub("", name)), (lbl := self.label_of(source, name)), lbl.lower())
+                for name in self.local_names()
+            ]
+        else:
+            cand_iter = _icon_index.recommend_candidates(self._compiled_source(source), all_norms, chinese)
 
+        for name, base_norm, label, label_low in cand_iter:
+            best_key: tuple[int, int, int, int, str] | None = None
             for h, is_tok in all_norms:
                 key: tuple[int, int, int, int, str] | None = None
                 if base_norm and base_norm == h:
@@ -964,28 +963,25 @@ class IconLibrary:
                     key = (2, is_tok, -min(len(base_norm), len(h)), len(base_norm), name)
                 if key is not None and (best_key is None or key < best_key):
                     best_key = key
-
             for ch_q in chinese:
                 if ch_q in label_low:
                     key = (2, 0, -len(ch_q), len(base_norm), name)
                     if best_key is None or key < best_key:
                         best_key = key
-
             if best_key is not None:
                 scored.append((best_key, name, label))
 
         scored.sort(key=lambda item: item[0])
-        out: list[dict[str, Any]] = []
-        for _, name, label in scored[:limit]:
-            out.append({
-                "source": source,
-                "name": name,
-                "label": label,
-                "cached": (True if source == "local"
-                           else (bool(self.local_path(name, validate=False))
-                                 or self.cache_path(source, name).exists())),
-            })
-        return out
+        has_local = self.local_dir is not None
+        has_cache_dir = self.cache_dir.is_dir()
+        known_sources = set(self.sources().keys())
+        return [{
+            "source": source,
+            "name": name,
+            "label": label,
+            "cached": self._is_cached_fast(source, name, has_local=has_local,
+                                           has_cache_dir=has_cache_dir, known_sources=known_sources),
+        } for _, name, label in scored[:limit]]
 
 
 _DEFAULT_ICON_OPEN = IconLibrary._open

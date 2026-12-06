@@ -120,6 +120,14 @@ def sync_auth_sentinel_file(config_path: Path, explicit_value: Any) -> None:
     _fs.fsync_dir(sentinel.parent)
 
 
+def _fast_copy(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _fast_copy(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_fast_copy(v) for v in obj]
+    return obj
+
+
 class Store:
     """带默认值合并的配置存储。
 
@@ -132,13 +140,36 @@ class Store:
         self.defaults = defaults or {}
         self.read_error = ""
         self._reported = ""
+        self._cache_key: tuple[str, int, int, int, int, int] | None = None
+        self._cache_data: dict | None = None
+
+    def _stat_key(self) -> tuple[str, int, int, int, int, int] | None:
+        try:
+            st = os.stat(self.path)
+            return (str(self.path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _read_cached_raw(self) -> dict | None:
+        sk = self._stat_key()
+        if sk is not None and sk == self._cache_key and self._cache_data is not None and not self.read_error:
+            return self._cache_data
+        return None
 
     def _read_for_view(self) -> dict:
         try:
+            sk = self._stat_key()
+            if sk is not None and sk == self._cache_key and self._cache_data is not None and not self.read_error:
+                return self._cache_data
             data = _load(self.path)
             self.read_error = ""
+            sk2 = self._stat_key()
+            self._cache_key = sk2
+            self._cache_data = data if sk2 is not None else None
             return data
         except StoreReadError as exc:
+            self._cache_key = None
+            self._cache_data = None
             self.read_error = str(exc)
             fallback: dict = {}
             try:
@@ -169,16 +200,33 @@ class Store:
         save_json_atomic(self.path, data, keep_backup=True)
         if parsed_auth is False:
             sync_auth_sentinel_file(self.path, False)
+        sk = self._stat_key()
+        self._cache_key = sk
+        self._cache_data = _fast_copy(data) if sk is not None else None
 
     def all(self) -> dict:
-        with _LOCK:
-            data = self._read_for_view()
-        merged = json.loads(json.dumps(self.defaults))
-        merged.update(data)
+        data = self._read_cached_raw()
+        if data is None:
+            with _LOCK:
+                data = self._read_for_view()
+        merged = _fast_copy(self.defaults)
+        merged.update(_fast_copy(data))
         return merged
 
     def get(self, key: str, default: Any = None) -> Any:
-        return self.all().get(key, default)
+        if "all" in self.__dict__:
+            return self.all().get(key, default)
+        data = self._read_cached_raw()
+        if data is None:
+            with _LOCK:
+                data = self._read_for_view()
+        if key in data:
+            v = data[key]
+            return v if isinstance(v, (str, int, float, bool, type(None))) else _fast_copy(v)
+        if key in self.defaults:
+            v = self.defaults[key]
+            return v if isinstance(v, (str, int, float, bool, type(None))) else _fast_copy(v)
+        return default
 
     def set(self, key: str, value: Any) -> dict:
         with _LOCK:
@@ -205,13 +253,13 @@ class Store:
         """在同一锁内原子完成读-改-写：updater(merged_view, raw_data) 返回 False 表示跳过保存。"""
         with _LOCK:
             data = self._load_for_write()
-            merged = json.loads(json.dumps(self.defaults))
-            merged.update(data)
+            merged = _fast_copy(self.defaults)
+            merged.update(_fast_copy(data))
             should_save = updater(merged, data)
             if should_save is not False:
                 self._save(data)
-            out = json.loads(json.dumps(self.defaults))
-            out.update(data)
+            out = _fast_copy(self.defaults)
+            out.update(_fast_copy(data))
             return out
 
 
@@ -258,7 +306,21 @@ STATE = Store(env.STATE_FILE, defaults={"patches": {}})
 
 
 def patch_state(patch_id: str) -> dict:
-    return STATE.get("patches", {}).get(patch_id, {})
+    if "all" in STATE.__dict__:
+        return STATE.all().get("patches", {}).get(patch_id, {})
+    data = STATE._read_cached_raw()
+    if data is None:
+        with _LOCK:
+            data = STATE._read_for_view()
+    patches = data.get("patches")
+    if isinstance(patches, dict) and patch_id in patches:
+        entry = patches[patch_id]
+        return dict(entry) if isinstance(entry, dict) else {}
+    def_patches = STATE.defaults.get("patches")
+    if isinstance(def_patches, dict) and patch_id in def_patches:
+        entry = def_patches[patch_id]
+        return dict(entry) if isinstance(entry, dict) else {}
+    return {}
 
 
 def set_patch_state(patch_id: str, **kw) -> None:

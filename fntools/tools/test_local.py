@@ -37,7 +37,7 @@ def main():
     results = []
     suites = sorted((ROOT / "tests").glob("test_*.py"))
     print(f"Logs: {log_dir}", flush=True)
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
         pending = {pool.submit(run_suite, path, log_dir): path for path in suites}
         for future in as_completed(pending):
             result = future.result()
