@@ -210,6 +210,14 @@ def remount_replace(src: Path, target: Path, write_fn: Callable[[Path], None], *
                 return False, f"目标 {target} 顶层挂载不属于 FnTools，已拒绝替换"
     except MountInfoError as exc:
         return False, str(exc)
+    if was_mounted and not had_old:
+        try:
+            if target.is_file() and not target.is_symlink():
+                old_bytes, old_mode, had_old = target.read_bytes(), target.stat().st_mode & 0o7777, True
+        except OSError:
+            pass
+        if not had_old:
+            return False, f"目标 {target} 已有挂载但无法备份当前副本，已拒绝卸载替换"
     ok_u, err_u = _call_umount(target, roots)
     if not ok_u:
         return False, err_u

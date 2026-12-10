@@ -128,6 +128,23 @@ class MusicFullSuiteTests(unittest.TestCase):
                     mref.assert_not_called()
                 self.assertEqual(watcher.status().get("baseline_count"), 1)
 
+                # L1: 重扫描结果缓存不超过容量上限 16
+                mae._invalidate_scan_cache()
+                for idx in range(20):
+                    loader._run_heavy_scan(("k", idx), lambda i=idx: {"idx": i})
+                self.assertLessEqual(len(mae._scan_cache), 16)
+
+                # M8: 停用超时标记 stopping=True，期间 reconcile_worker 不得重启线程
+                store.set_patch_state(ar.meta.id, enabled=True)
+                with mock.patch.object(ar.watcher, "stop", return_value=False), \
+                     mock.patch.object(ar.watcher, "start") as m_start, \
+                     mock.patch.object(mf.workers, "is_host", return_value=True):
+                    res_stop = ar.revert(patch.build_ctx(ar, with_backup=False))
+                    self.assertFalse(res_stop.ok)
+                    self.assertTrue(store.patch_state(ar.meta.id).get("stopping"))
+                    ar.reconcile_worker(patch.build_ctx(ar, with_backup=False))
+                    m_start.assert_not_called()
+
     def test_metadata_post_payload_extracts_album_name_from_object(self):
         with H.isolated_env() as root:
             db, _, _ = _setup_music_fixture(root)

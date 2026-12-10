@@ -132,21 +132,24 @@ def download_image(url: str, *, allow_http: bool = False, proxy_url: str = "", t
                 declared = resp.headers.get("Content-Length")
                 if declared and declared.isdigit() and int(declared) > limit:
                     raise DownloadError("图片体积超过上限")
-                sock_obj = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                sock_obj = (getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                            or getattr(getattr(getattr(getattr(resp, "raw", None), "_fp", None), "fp", None), "raw", None))
+                if sock_obj is not None and hasattr(sock_obj, "_sock"):
+                    sock_obj = sock_obj._sock
                 chunks, total = [], 0
                 while True:
                     rem = _seconds_left(eff_deadline)
                     if sock_obj is not None and hasattr(sock_obj, "settimeout"):
-                        try: sock_obj.settimeout(min(base_t, rem))
+                        try: sock_obj.settimeout(max(0.05, min(base_t, rem)))
                         except OSError: pass
-                    chunk = resp.read(64 * 1024)
+                    chunk = resp.read(16 * 1024)
                     if not chunk:
                         break
                     total += len(chunk)
                     if total > limit:
                         raise DownloadError("图片体积超过上限")
                     chunks.append(chunk)
-                _seconds_left(eff_deadline)
+                    _seconds_left(eff_deadline)
                 data = b"".join(chunks)
                 if require_png and ctype and "image" not in ctype:
                     raise DownloadError(f"返回内容不是图片（Content-Type: {ctype}）")

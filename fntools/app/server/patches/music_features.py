@@ -214,19 +214,23 @@ class MusicAutoRefresh(_MusicFeature):
     def apply(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
             return ApplyResult(ok=True, message="预演：建立文件基线，随后自动刷新新的变更")
+        _store.set_patch_state(self.meta.id, stopping=False)
         return ApplyResult(ok=True, message="已开启文件变更自动刷新", warnings=[] if self._token() else ["等待飞牛音乐管理员登录"])
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         if not ctx.dry_run:
-            _store.set_patch_state(self.meta.id, enabled=False)
-            self.watcher.stop()
+            _store.set_patch_state(self.meta.id, stopping=True)
+            if not self.watcher.stop():
+                return ApplyResult(ok=False, message="正在等待自动刷新任务结束，尚未完成停用，请稍后重试")
+            _store.set_patch_state(self.meta.id, enabled=False, stopping=False)
         return ApplyResult(ok=True, message="已停止自动刷新；已刷新的内容保留，歌词备份保留")
 
     def on_start(self, ctx: PatchContext) -> None:
         self.reconcile_worker(ctx)
 
     def reconcile_worker(self, ctx: PatchContext) -> None:
-        if workers.is_host() and _enabled(self.meta.id):
+        st = _store.patch_state(self.meta.id)
+        if workers.is_host() and st.get("enabled") and not st.get("stopping"):
             self.watcher.start(self._token)
         else:
             self.watcher.signal_stop()

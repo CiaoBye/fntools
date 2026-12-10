@@ -501,35 +501,36 @@ class MusicArtistEnhancer(Patch):
     def _remove_unreferenced_covers(cls, conn: sqlite3.Connection, cover_root: Path | list[Path], guids) -> list[str]:
         roots = [cover_root] if isinstance(cover_root, Path) else [Path(r) for r in (cover_root or ()) if r]
         guids = {g for g in (guids or ()) if g and cls._SAFE_COVER_GUID.fullmatch(str(g))}
-        removed = []
+        if not guids or not roots:
+            return []
+        try:
+            ref_tables = [t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                          if "cover_guid" in {r[1] for r in conn.execute(f'PRAGMA table_info("{t.replace(chr(34), chr(34) * 2)}")').fetchall()}]
+        except sqlite3.Error as exc:
+            logger.warning(f"无法读取封面引用表结构，跳过清理：{exc}")
+            return []
+        if "artist" not in ref_tables:
+            return []
+        removed: list[str] = []
         for guid in sorted(guids):
             targets = [c for root in roots if (c := root / guid[:2] / guid) and _is_reg_nofollow(c)]
             if not targets:
                 continue
-            started_tx = False
+            started_tx, is_referenced = False, True
             try:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                     started_tx = True
-                ref_tables = [t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                              if "cover_guid" in {r[1] for r in conn.execute(f'PRAGMA table_info("{t.replace(chr(34), chr(34) * 2)}")').fetchall()}]
-                if "artist" not in ref_tables:
-                    return removed
-                if any(conn.execute(f'SELECT 1 FROM "{t.replace(chr(34), chr(34) * 2)}" WHERE cover_guid = ? LIMIT 1', (guid,)).fetchone() for t in ref_tables):
-                    continue
-                if any(_unlink_reg_nofollow(t) for t in targets):
-                    removed.append(guid)
-            except OSError as exc:
-                logger.debug(f"删除旧封面 {guid} 失败：{exc}")
+                is_referenced = any(conn.execute(f'SELECT 1 FROM "{t.replace(chr(34), chr(34) * 2)}" WHERE cover_guid = ? LIMIT 1', (guid,)).fetchone() for t in ref_tables)
             except sqlite3.Error as exc:
                 logger.warning(f"无法在写锁下确认旧封面引用，跳过清理：{exc}")
                 return removed
             finally:
                 if started_tx and conn.in_transaction:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                    try: conn.execute("ROLLBACK")
+                    except sqlite3.Error: pass
+            if not is_referenced and any(_unlink_reg_nofollow(t) for t in targets):
+                removed.append(guid)
         return removed
 
     def save_artist_cover(self, artist_id: int | None = None, artist_name: str | None = None, artist_guid: str | None = None,
@@ -703,7 +704,12 @@ class MusicArtistEnhancer(Patch):
         if key is not None and isinstance(result, dict) and "error" not in result:
             with _scan_cache_lock:
                 if gen == _scan_generation:
-                    _scan_cache[key] = (time.monotonic(), stamp, gen, result)
+                    now_ts = time.monotonic()
+                    for k in [k for k, v in _scan_cache.items() if now_ts - v[0] >= SCAN_CACHE_TTL or v[2] != _scan_generation]:
+                        _scan_cache.pop(k, None)
+                    while len(_scan_cache) >= 16:
+                        _scan_cache.pop(min(_scan_cache, key=lambda k: _scan_cache[k][0]), None)
+                    _scan_cache[key] = (now_ts, stamp, gen, result)
         return result
 
     def _api_diagnose(self, body: dict) -> tuple[int, Any]:

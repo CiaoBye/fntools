@@ -302,16 +302,19 @@ class MusicFileWatcher:
     def signal_stop(self) -> None:
         self._stop.set()
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         with self._lifecycle_lock:
             self._stop.set()
             thread = self._thread
         if thread is None:
             if self._operation_lock.acquire(timeout=STOP_TIMEOUT):
                 self._operation_lock.release()
-            return
+                return True
+            return False
         if thread is not threading.current_thread():
             thread.join(timeout=STOP_TIMEOUT)
+        alive = thread.is_alive()
         with self._lifecycle_lock:
-            if self._thread is thread and not thread.is_alive():
+            if self._thread is thread and not alive:
                 self._thread = None
+        return not alive

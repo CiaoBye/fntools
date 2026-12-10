@@ -197,7 +197,7 @@ class EmbyPosterSync(Patch):
             return ApplyResult(ok=False, message="请先在「设置」中填写 Emby 地址与 API Key")
         if not (_store.CONFIG.get("webhook_token") or cfg.get("webhook_token")):
             _store.CONFIG.set("webhook_token", secrets.token_urlsafe(24))
-        _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"), stopping=False)
         return ApplyResult(ok=True, message="海报同步已启用", actions=["定时扫描由常驻服务在后台执行"])
 
     def _setup_webhook(self, stop: threading.Event) -> None:
@@ -222,11 +222,12 @@ class EmbyPosterSync(Patch):
             return ApplyResult(ok=True, message="（预演）停止海报同步")
         with self._worker_lock:
             self._stopping = True
+        _store.set_patch_state(self.meta.id, stopping=True)
         try:
             self._clear_webhook_queue()
             if not self._stop_worker():
                 return ApplyResult(ok=False, message="正在等待同步请求结束，尚未完成停用，请稍后重试")
-            _store.set_patch_state(self.meta.id, enabled=False)
+            _store.set_patch_state(self.meta.id, enabled=False, stopping=False)
         finally:
             with self._worker_lock:
                 self._stopping = False
@@ -236,7 +237,8 @@ class EmbyPosterSync(Patch):
         self.reconcile_worker(ctx)
 
     def reconcile_worker(self, ctx: PatchContext) -> None:
-        if workers.is_host() and _store.patch_state(self.meta.id).get("enabled"):
+        st = _store.patch_state(self.meta.id)
+        if workers.is_host() and st.get("enabled") and not st.get("stopping"):
             self._start_worker()
         else:
             if self._stop_flag:
@@ -250,7 +252,8 @@ class EmbyPosterSync(Patch):
             t.join(timeout=5)
 
     def _start_worker(self) -> None:
-        if not workers.is_host() or not _store.patch_state(self.meta.id).get("enabled"):
+        st = _store.patch_state(self.meta.id)
+        if not workers.is_host() or not st.get("enabled") or st.get("stopping"):
             return
         with self._worker_lock:
             if self._stopping:

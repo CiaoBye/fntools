@@ -199,6 +199,8 @@ class LibraryCoverSync(Patch):
         if not str(cfg.get("emby_url") or "").strip() or not str(cfg.get("emby_token") or "").strip():
             return ApplyResult(ok=False, message="请先在「设置」中填写 Emby 地址与 API Key")
         if not ctx.dry_run:
+            _store.set_patch_state(self.meta.id, stopping=False)
+        if not ctx.dry_run:
             if not str(cfg.get("media_token") or "").strip() and not is_loopback_base(str(cfg.get("media_base") or "http://127.0.0.1:5666")):
                 return ApplyResult(ok=False, message="尚未获得飞牛影视凭据，请先在「设置」中登录或填写 Token")
             _store.set_patch_state(self.meta.id, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -220,10 +222,11 @@ class LibraryCoverSync(Patch):
             return ApplyResult(ok=True, message="（预演）停止媒体库封面同步")
         with self._worker_lock:
             self._stopping = True
+        _store.set_patch_state(self.meta.id, stopping=True)
         try:
             if not self._stop_worker():
                 return ApplyResult(ok=False, message="正在等待同步结束，尚未完成停用，请稍后重试")
-            _store.set_patch_state(self.meta.id, enabled=False)
+            _store.set_patch_state(self.meta.id, enabled=False, stopping=False)
         finally:
             with self._worker_lock:
                 self._stopping = False
@@ -233,7 +236,8 @@ class LibraryCoverSync(Patch):
         self.reconcile_worker(ctx)
 
     def reconcile_worker(self, ctx: PatchContext) -> None:
-        if workers.is_host() and _store.patch_state(self.meta.id).get("enabled"):
+        st = _store.patch_state(self.meta.id)
+        if workers.is_host() and st.get("enabled") and not st.get("stopping"):
             self._start_worker()
         elif self._stop_flag:
             self._stop_flag.set()
@@ -242,7 +246,8 @@ class LibraryCoverSync(Patch):
         self._stop_worker()
 
     def _start_worker(self) -> None:
-        if not workers.is_host() or not _store.patch_state(self.meta.id).get("enabled"):
+        st = _store.patch_state(self.meta.id)
+        if not workers.is_host() or not st.get("enabled") or st.get("stopping"):
             return
         with self._worker_lock:
             if self._stopping:

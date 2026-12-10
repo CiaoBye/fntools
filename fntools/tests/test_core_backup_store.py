@@ -282,6 +282,17 @@ class CoreBackupStoreTests(unittest.TestCase):
             self.assertEqual(f_mod.read_text(encoding="utf-8"), "v1")
             self.assertFalse(f_new.exists())
 
+            # M7: 已挂载但 src 与 target 均无法备份旧内容时拒绝卸载
+            from core import bind_mount
+            missing_src, missing_tgt = root / "missing.src", root / "missing.tgt"
+            with mock.patch.object(bind_mount, "_is_mounted_auto", return_value=True), \
+                 mock.patch.object(bind_mount, "_read_mount_entries", return_value=[]), \
+                 mock.patch.object(bind_mount, "_call_umount") as m_umount:
+                ok_r, msg_r = bind_mount.remount_replace(missing_src, missing_tgt, lambda p: p.write_bytes(b"new"))
+                self.assertFalse(ok_r)
+                self.assertIn("无法备份", msg_r)
+                m_umount.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

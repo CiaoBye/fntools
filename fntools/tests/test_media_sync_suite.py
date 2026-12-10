@@ -148,6 +148,18 @@ class MediaSyncAndPatchesTests(unittest.TestCase):
             self.assertEqual(len(plan["items"]), 1)
             self.assertEqual(plan["items"][0]["action"], "upload")
 
+            # M8: EmbyPosterSync 停用超时置 stopping=True，reconcile_worker 不再拉起线程
+            eps = emby_poster_sync.EmbyPosterSync()
+            store.set_patch_state(eps.meta.id, enabled=True)
+            with mock.patch.object(eps, "_stop_worker", return_value=False), \
+                 mock.patch.object(eps, "_start_worker") as m_start, \
+                 mock.patch.object(emby_poster_sync.workers, "is_host", return_value=True):
+                res_rev = eps.revert(patch.build_ctx(eps, with_backup=False))
+                self.assertFalse(res_rev.ok)
+                self.assertTrue(store.patch_state(eps.meta.id).get("stopping"))
+                eps.reconcile_worker(patch.build_ctx(eps, with_backup=False))
+                m_start.assert_not_called()
+
     def test_hide_no_avatar_actors_gzip_roundtrip_and_revert(self):
         with H.isolated_env() as root:
             assets = root / "assets"; assets.mkdir()

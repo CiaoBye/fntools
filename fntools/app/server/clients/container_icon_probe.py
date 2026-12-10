@@ -226,22 +226,26 @@ def _http_fetch_local(
             if declared and declared.isdigit() and int(declared) > max_bytes:
                 return None
             chunks, total = [], 0
+            resp_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
             while True:
                 rem_read = eff_deadline - time.monotonic()
                 if rem_read <= 0:
                     return None
-                if conn.sock is not None:
+                sock_obj = conn.sock or resp_sock
+                if sock_obj is not None:
                     try:
-                        conn.sock.settimeout(max(0.1, min(timeout, rem_read)))
+                        sock_obj.settimeout(max(0.05, min(timeout, rem_read)))
                     except OSError:
                         pass
-                chunk = resp.read(32768)
+                chunk = resp.read(16384)
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > max_bytes:
                     return None
                 chunks.append(chunk)
+            if eff_deadline - time.monotonic() <= 0:
+                return None
             return resp.status, current, resp.getheader("Content-Type") or "", b"".join(chunks)
         except OSError:
             return None

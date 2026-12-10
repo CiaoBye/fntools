@@ -357,6 +357,9 @@ class LocalLyricsStore:
                 except (OSError, ValueError, TypeError) as exc:
                     raise LyricsRefreshError(f"歌词备份写入失败：{exc}") from exc
                 self._check_plan(plan, check_files=True)
+            for path in paths:
+                conn = shards[path] = self._connect(path)
+                self._shard_schema(conn)
             main = self._connect(self.db_path)
             main.execute("BEGIN IMMEDIATE")
             self._main_schema(main)
@@ -364,7 +367,7 @@ class LocalLyricsStore:
                 self._identity(main, ch)
             pending = {}
             for path in paths:
-                conn = shards[path] = self._connect(path)
+                conn = shards[path]
                 conn.execute("BEGIN IMMEDIATE")
                 pending[path] = self._pending_changes(conn, groups[path], before, restoring)
             for path, group in pending.items():
