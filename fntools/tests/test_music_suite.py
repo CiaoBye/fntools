@@ -128,6 +128,44 @@ class MusicFullSuiteTests(unittest.TestCase):
                     mref.assert_not_called()
                 self.assertEqual(watcher.status().get("baseline_count"), 1)
 
+    def test_metadata_post_payload_extracts_album_name_from_object(self):
+        with H.isolated_env() as root:
+            db, _, _ = _setup_music_fixture(root)
+            loader = mae.MusicArtistEnhancer()
+            posted: list[dict] = []
+            cur_resp = {
+                "track": {
+                    "guid": "s-100", "title": "爱在西元前",
+                    "album": {"guid": "al-10", "name": "范特西", "releaseDate": None},
+                    "artists": [{"guid": "a-1", "name": "周杰伦"}], "genres": [],
+                    "coverId": "track_cov", "discNo": 1, "trackNo": 1, "year": None,
+                }
+            }
+
+            def fake_api(path: str, token: str, body: dict | None = None):
+                if body is None:
+                    return True, cur_resp
+                posted.append(body)
+                return True, None
+
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_music_api", side_effect=fake_api), \
+                 mock.patch.object(loader, "_read_audio_year", return_value="2001"), \
+                 mock.patch.object(loader, "_read_audio_tags", return_value={"title": "爱在西元前", "artist": "周杰伦", "album": "", "genre": "", "year": "2001"}), \
+                 mock.patch.object(loader, "_local_lyrics_store", return_value=None):
+                res_year = metadata_sync.refresh_missing_years(loader, ["s-100"], "tok")
+                self.assertEqual(res_year["refreshed"], 1)
+                self.assertEqual(posted[-1]["album"], "范特西")
+                self.assertEqual(posted[-1]["year"], 2001)
+
+                res_meta = metadata_sync.refresh_metadata(loader, ["s-100"], "tok")
+                self.assertEqual(res_meta["refreshed"], 1)
+                self.assertEqual(posted[-1]["album"], "范特西")
+
+            self.assertIsNone(metadata_sync._track_album_name({"guid": "al-10", "name": "  "}))
+            self.assertEqual(metadata_sync._track_album_name("  范特西  "), "范特西")
+            self.assertIsNone(metadata_sync._track_album_name(None))
+
 
 if __name__ == "__main__":
     unittest.main()

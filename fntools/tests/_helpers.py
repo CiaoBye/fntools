@@ -100,7 +100,8 @@ def make_music_db(db_path: Path) -> Path:
         CREATE TABLE album (id INTEGER PRIMARY KEY, guid TEXT, name TEXT, cover_guid TEXT, release_year INTEGER);
         CREATE TABLE audio_file (id INTEGER PRIMARY KEY, path TEXT, duration INTEGER DEFAULT 180, bitrate INTEGER DEFAULT 320);
         CREATE TABLE track (id INTEGER PRIMARY KEY, guid TEXT, title TEXT, album_id INTEGER, audio_file_id INTEGER, path TEXT, release_year INTEGER,
-                            lyric_id INTEGER, is_cue INTEGER DEFAULT 0, updated_at TEXT, created_at TEXT);
+                            year INTEGER, cover_guid TEXT, lyric_id INTEGER, is_cue INTEGER DEFAULT 0, updated_at TEXT, created_at TEXT);
+        CREATE TABLE genre (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
         CREATE TABLE track_artist (track_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
         CREATE TABLE album_artist (album_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
         CREATE TABLE cover (id INTEGER PRIMARY KEY, guid TEXT, path TEXT, hash TEXT, updated_at TEXT);

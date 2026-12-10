@@ -84,6 +84,12 @@ def year_is_missing(value: Any) -> bool:
     return value is None or str(value).strip() in ("", "0")
 
 
+def _track_album_name(value: Any) -> str | None:
+    if isinstance(value, dict):
+        value = value.get("name")
+    return value.strip() or None if isinstance(value, str) else None
+
+
 def split_names(value: str) -> list[str]:
     return [p.strip() for p in _SPLIT_RE.split(value or "") if p.strip()]
 
@@ -271,7 +277,7 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
                 missing.append(n)
         if file_names and not missing:
             return resolved, missing
-        return list(dict.fromkeys([*resolved, *(item.get("guid") for item in (cur_items or []) if item.get("guid"))])), missing
+        return list(dict.fromkeys([*resolved, *(item.get("guid") for item in (cur_items or []) if isinstance(item, dict) and item.get("guid"))])), missing
 
     for row in rows:
         guid, path = row["guid"], row["path"]
@@ -296,7 +302,7 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
             year = int(tags["year"]) if tags.get("year") else cur_track.get("year")
         except (TypeError, ValueError):
             year = cur_track.get("year")
-        body = {"guid": guid, "title": tags.get("title") or row["title"], "album": tags.get("album") or cur_track.get("album") or None,
+        body = {"guid": guid, "title": tags.get("title") or row["title"], "album": _track_album_name(tags.get("album")) or _track_album_name(cur_track.get("album")),
                 "artistGUIDs": artist_guids, "genreGUIDs": genre_guids, "coverGUID": row["cover_guid"],
                 "coverId": cur_track.get("coverId") or None, "discNo": cur_track.get("discNo"), "trackNo": cur_track.get("trackNo"), "year": year}
         lyric_plan = None
@@ -377,7 +383,7 @@ def refresh_missing_years(service: Any, guids: list[str], token: str) -> dict:
         if cur_row is None:
             return "failed", {"guid": guid, "title": row["title"], "error": "曲目已从数据库移除"}
         glist = lambda k: [str(v["guid"]) for v in (cur_track.get(k) or []) if isinstance(v, dict) and v.get("guid")]
-        body = {"guid": guid, "title": cur_track.get("title") or row["title"], "album": cur_track.get("album") or None,
+        body = {"guid": guid, "title": cur_track.get("title") or row["title"], "album": _track_album_name(cur_track.get("album")),
                 "artistGUIDs": glist("artists"), "genreGUIDs": glist("genres"), "coverGUID": cur_row[0],
                 "coverId": cur_track.get("coverId") or None, "discNo": cur_track.get("discNo"), "trackNo": cur_track.get("trackNo"), "year": year}
         ok, err = service._music_api("/track/metadata", token, body)
