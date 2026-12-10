@@ -132,6 +132,57 @@ class ServerHttpAuthTests(unittest.TestCase):
                 with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=3) as s:
                     s.sendall(b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n")
                     self.assertIn(b"413", s.recv(512))
+
+                # M4: 未鉴权带未发送请求体直接 401 + Connection: close（不等读完大请求体）
+                with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=3) as s:
+                    s.sendall(b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 65536\r\n\r\n")
+                    raw_401 = s.recv(1024)
+                    self.assertIn(b"401", raw_401)
+                    self.assertIn(b"connection: close", raw_401.lower())
+
+                # M5: 异常路径脱敏 Webhook token
+                self.assertEqual(srv._redact_path("/hook/emby/SecretTok123"), "/hook/emby/<redacted>")
+
+                # H3 (反代 HTTPS): 本机反代透传 X-Forwarded-Proto: https 签发 Secure Cookie
+                tok = srv._admin_token()
+                c_login, h_login, _ = _req(
+                    f"{base}/api/auth/session", method="POST",
+                    headers={"Authorization": f"Bearer {tok}", "X-Forwarded-Proto": "https"},
+                )
+                self.assertEqual(c_login, 200)
+                self.assertIn("Secure", h_login.get("set-cookie", ""))
+
+                # L3: 撤销表损坏时，Bearer 注销仍返回 500 而不静默报成功
+                cookie_pair = h_login["set-cookie"].split(";", 1)[0]
+                srv.SESSION_REVOKE_FILE.write_text("{broken-json", encoding="utf-8")
+                c_out, _, _ = _req(
+                    f"{base}/api/auth/logout", method="POST",
+                    headers={"Authorization": f"Bearer {tok}", "Cookie": cookie_pair},
+                )
+                self.assertEqual(c_out, 500)
+                srv.SESSION_REVOKE_FILE.unlink(missing_ok=True)
+
+                # M10 & L4: 静态目录默认页软链逃逸被拦截，且同秒同大小 gzip 资产不串缓存
+                sub_dir = srv.UI_DIR
+                with H.isolated_env() as ui_tmp:
+                    outside = ui_tmp / "secret.txt"
+                    outside.write_text("TOP_SECRET", encoding="utf-8")
+                    fake_ui = ui_tmp / "ui"
+                    (fake_ui / "sub").mkdir(parents=True)
+                    (fake_ui / "sub" / "index.html").symlink_to(outside)
+                    a_js, b_js = fake_ui / "a.js", fake_ui / "b.js"
+                    a_js.write_text("const A = '" + "x" * 1200 + "';", encoding="utf-8")
+                    b_js.write_text("const B = '" + "y" * 1200 + "';", encoding="utf-8")
+                    st_a = a_js.stat()
+                    os.utime(b_js, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
+                    with mock.patch.object(srv, "UI_DIR", fake_ui):
+                        self.assertEqual(_req(f"{base}/sub")[0], 403)
+                        ca, ha, ba = _req(f"{base}/a.js", headers={"Accept-Encoding": "gzip"})
+                        cb, hb, bb = _req(f"{base}/b.js", headers={"Accept-Encoding": "gzip"})
+                        self.assertEqual((ca, cb), (200, 200))
+                        self.assertIn("const A", gzip.decompress(ba).decode("utf-8"))
+                        self.assertIn("const B", gzip.decompress(bb).decode("utf-8"))
+                _ = sub_dir
             finally:
                 httpd.shutdown(); httpd.server_close(); t.join(timeout=2)
 

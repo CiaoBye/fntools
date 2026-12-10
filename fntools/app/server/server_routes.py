@@ -25,7 +25,7 @@ def handle_auth_session(h: Any, query: dict, srv: Any) -> None:
         _log.audit("auth.login", result="fail", detail="管理员令牌无效")
         return h.json(401, {"error": "管理员令牌无效"})
     cookie = f"{srv.SESSION_COOKIE}={srv._session_value(token)}; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=86400"
-    if isinstance(getattr(h, "connection", None), ssl.SSLSocket):
+    if srv._is_secure_request(h):
         cookie += "; Secure"
     _log.audit("auth.login", detail="管理员令牌登录成功")
     h._send(200, b'{"ok":true}', extra={"Set-Cookie": cookie})
@@ -37,14 +37,14 @@ def handle_auth_logout(h: Any, query: dict, srv: Any) -> None:
         name, sep, val = part.strip().partition("=")
         if sep and name == srv.SESSION_COOKIE and val:
             try:
-                if srv._valid_session(srv._admin_token(), val):
+                if srv._valid_session_signature(srv._admin_token(), val):
                     srv._revoke_session(val)
                     _log.audit("auth.logout", detail="已撤销当前会话")
             except (RuntimeError, OSError) as exc:
                 _log.warn(f"撤销会话失败：{exc}", tag="auth")
                 revoke_err = str(exc)
     clear = f"{srv.SESSION_COOKIE}=; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=0"
-    if isinstance(getattr(h, "connection", None), ssl.SSLSocket):
+    if srv._is_secure_request(h):
         clear += "; Secure"
     if revoke_err:
         return h._send(500, json.dumps({"ok": False, "error": f"注销失败（服务端撤销会话异常）：{revoke_err}"}, ensure_ascii=False).encode("utf-8"), extra={"Set-Cookie": clear})

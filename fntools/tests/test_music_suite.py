@@ -166,6 +166,33 @@ class MusicFullSuiteTests(unittest.TestCase):
             self.assertEqual(metadata_sync._track_album_name("  范特西  "), "范特西")
             self.assertIsNone(metadata_sync._track_album_name(None))
 
+            # M1: 刷新载荷优先取最新 cur_track 的 title 与 coverGUID，不回写旧库字段
+            posted.clear()
+            cur_resp["track"]["title"] = "最新手动标题"
+            cur_resp["track"]["coverGUID"] = "fresh_cov_guid"
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_music_api", side_effect=fake_api), \
+                 mock.patch.object(loader, "_read_audio_tags", return_value={"title": "", "artist": "周杰伦", "album": "", "genre": "", "year": "2001"}), \
+                 mock.patch.object(loader, "_local_lyrics_store", return_value=None):
+                res_m1 = metadata_sync.refresh_metadata(loader, ["s-100"], "tok")
+                self.assertEqual(res_m1["refreshed"], 1)
+                self.assertEqual(posted[-1]["title"], "最新手动标题")
+                self.assertEqual(posted[-1]["coverGUID"], "fresh_cov_guid")
+
+            # L2: 刷新 API 拒绝非列表或非字符串元素 guids
+            _, bad_str = loader._api_refresh_metadata({"guids": "s-100", "token": "tok"})
+            self.assertFalse(bad_str["ok"])
+            _, bad_elem = loader._api_refresh_missing_years({"guids": [{"a": 1}], "token": "tok"})
+            self.assertFalse(bad_elem["ok"])
+
+            # M9: 多存储卷封面跨卷识别与清理
+            vol1, vol2 = root / "vol1-cov", root / "vol2-cov"
+            vol1.mkdir(); (vol2 / "ab").mkdir(parents=True)
+            cg = "ab" + "0" * 30
+            (vol2 / "ab" / cg).write_bytes(H.make_png())
+            found = loader._find_existing_cover([vol1, vol2], cg)
+            self.assertEqual(found, vol2 / "ab" / cg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
-from core import backup as _backup, env, log as _log, patch as _patch, store as _store
+from core import backup as _backup, env, fs as _fs, log as _log, patch as _patch, store as _store
 import server_auth as _auth
 from server_lifecycle import FnToolsHTTPServer, health_loop, worker_loop
 import server_routes as _routes
@@ -55,7 +55,10 @@ def _admin_token() -> str: return _auth.read_or_create_admin_token(ADMIN_TOKEN_F
 def _ensure_auth_artifacts() -> None: _auth.ensure_auth_artifacts(ADMIN_TOKEN_FILE, _ADMIN_TOKEN_LOCK)
 def _revoked_sessions(*, strict: bool = False) -> dict | None: return _auth.revoked_sessions(SESSION_REVOKE_FILE, strict=strict)
 def _revoke_session(value: str) -> None: _auth.revoke_session(value, SESSION_REVOKE_FILE, _SESSION_LOCK, session_ttl=SESSION_TTL)
+def _valid_session_signature(token: str, value: str) -> bool: return _auth.valid_session_signature(token, value, session_ttl=SESSION_TTL)
 def _valid_session(token: str, value: str) -> bool: return _auth.valid_session(token, value, SESSION_REVOKE_FILE, session_ttl=SESSION_TTL)
+def _is_secure_request(handler: Any) -> bool: return _auth.is_secure_request(handler)
+def _redact_path(text: str) -> str: return re.sub(r"(/hook/emby/)[^ ?\"/]+", r"\1<redacted>", str(text))
 def public_config() -> dict: return _store.public_config()
 
 
@@ -261,6 +264,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         extra = dict(extra or {})
+        if getattr(self, "_body", b"") is None and getattr(self, "_body_length", 0) > 0:
+            self.close_connection = True
+            extra.setdefault("Connection", "close")
         self.send_header("Cache-Control", extra.pop("Cache-Control", "no-store"))
         path, _ = _normalize_request_target(self.path)
         if self._is_cors_allowed(path) and (origin := self._cors_origin(path)):
@@ -325,7 +331,7 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def log_message(self, fmt: str, *args) -> None:
-        text = re.sub(r"(/hook/emby/)[^ ?\"/]+", r"\1<redacted>", fmt % args)
+        text = _redact_path(fmt % args)
         if any(f'"{m} {p}' in text for p in self.QUIET_PATHS for m in ("GET", "POST")) and (" 200 " in text or " 304 " in text):
             return
         _log.info(f"{self.address_string()} {text}", tag="http")
@@ -352,10 +358,7 @@ class Handler(BaseHTTPRequestHandler):
         path, query = _normalize_request_target(self.path)
         if not self._prepare_body(path):
             return
-        if self._body is None:
-            if len(self._read_body()) < self._body_length:
-                self.close_connection = True; return
-        elif (conn := getattr(self, "connection", None)) is not None:
+        if self._body is not None and (conn := getattr(self, "connection", None)) is not None:
             _DEADLINES.disarm(conn)
         if not managed:
             return self._dispatch(method, path, query)
@@ -392,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
         except _InvalidJSON as exc:
             self.json(400, {"error": str(exc)})
         except Exception as exc:
-            _log.error(f"处理 {method} {path} 异常：{exc}")
+            _log.error(f"处理 {method} {_redact_path(path)} 异常：{exc}")
             _log.error(traceback.format_exc()[-1000:])
             self.json(500, {"error": "服务内部错误，详见应用日志"})
 
@@ -410,10 +413,14 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, rel: str, query: dict | None = None) -> None:
         if ".." in rel or rel.strip("/") == "config":
             return self.text(404 if rel.strip("/") == "config" else 400, "not found" if rel.strip("/") == "config" else "bad path")
+        ui_root = UI_DIR.resolve()
         target = (UI_DIR / rel).resolve()
-        try: target.relative_to(UI_DIR.resolve())
+        try: target.relative_to(ui_root)
         except ValueError: return self.text(403, "forbidden")
-        if target.is_dir(): target = target / "index.html"
+        if target.is_dir():
+            target = (target / "index.html").resolve()
+            try: target.relative_to(ui_root)
+            except ValueError: return self.text(403, "forbidden")
         if not target.is_file(): return self.text(404, "not found")
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
@@ -422,16 +429,18 @@ class Handler(BaseHTTPRequestHandler):
         ui_ver = _ui_asset_version() if (target.name == "index.html" or (rel.startswith("assets/") and query and "v" in query)) else ""
         asset_v = ui_ver if target.name == "index.html" else ""
         gzip_ok = _compressible(ctype) and fst.st_size >= _GZIP_MIN_BYTES and "gzip" in (self.headers.get("Accept-Encoding") or "")
-        etag = f'"{int(fst.st_mtime)}-{fst.st_size}{("-" + asset_v) if asset_v else ""}{"-gz" if gzip_ok else ""}"'
+        etag = f'"{fst.st_mtime_ns}-{fst.st_size}{("-" + asset_v) if asset_v else ""}{"-gz" if gzip_ok else ""}"'
         cc = _IMMUTABLE_CACHE if (rel.startswith("assets/") and bool(query) and query.get("v") == ui_ver) else "no-cache, must-revalidate"
         extra = {"Cache-Control": cc, "ETag": etag, "Vary": "Accept-Encoding"}
         if self.headers.get("If-None-Match") == etag:
             return self._send(304, b"", ctype, extra=extra)
-        payload = target.read_bytes()
+        payload = _fs.read_regular_nofollow(target)
+        if payload is None:
+            return self.text(403 if target.is_symlink() else 404, "forbidden" if target.is_symlink() else "not found")
         if asset_v and b"__ASSET_V__" in payload:
             payload = payload.replace(b"__ASSET_V__", asset_v.encode("ascii"))
         if gzip_ok:
-            payload = _gzip_cached(etag, payload)
+            payload = _gzip_cached(f"{target.relative_to(ui_root).as_posix()}:{etag}", payload)
             extra["Content-Encoding"] = "gzip"
         self._send(200, payload, ctype, extra=extra)
 
@@ -513,6 +522,11 @@ def _initialize(test_mode: bool) -> None:
     _log.info(f"已加载补丁：{', '.join(_patch.load_patches()) or '无'}")
     if test_mode:
         return
+    try:
+        if handed := _patch.reconcile_rollback_handoffs():
+            _log.info(f"已补完 {handed} 条回滚状态交接", tag="backup")
+    except Exception as exc:
+        _log.error(f"补完回滚状态交接失败：{exc}", tag="backup")
     startup_safe = not (_store.STATE.read_error or _store.CONFIG.read_error or _data_root_drifted())
     if startup_safe and _patch.get("music-artist-enhancer") is not None:
         try:

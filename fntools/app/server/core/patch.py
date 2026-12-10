@@ -460,6 +460,24 @@ def _sync_state_after_rollback(rec: _backup.BackupRecord, rolled_ids: set[str]) 
         _invoke_on_rollback(rec_pid, rec)
 
 
+def _complete_rollback_handoff(rec: _backup.BackupRecord) -> None:
+    rolled_ids = {rec.backup_id}
+    if isinstance(meta := getattr(rec, "meta", None), dict) and isinstance(src_id := meta.get("source_backup_id"), str) and src_id:
+        rolled_ids.add(src_id)
+    _sync_state_after_rollback(rec, rolled_ids)
+    _backup.mark_rollback_reverted(rec.backup_id)
+
+
+@operation_locked
+def reconcile_rollback_handoffs() -> int:
+    count = 0
+    for rec in _backup.list_records():
+        if not rec.reverted and rec.phase == "rollback-handoff" and isinstance(getattr(rec, "patch_id", None), str):
+            _complete_rollback_handoff(rec)
+            count += 1
+    return count
+
+
 @operation_locked
 def rollback_backup(backup_id: str, *, force: bool = False) -> dict[str, Any] | None:
     if (before := _backup.find_record(backup_id)) is None:
@@ -467,14 +485,11 @@ def rollback_backup(backup_id: str, *, force: bool = False) -> dict[str, Any] | 
     _backup.reconcile_superseded(before.patch_id)
     before = _backup.find_record(backup_id) or before
     was_reverted = bool(before.reverted)
-    res = _backup.rollback_record(backup_id, force=force)
+    res = _backup.rollback_record(backup_id, force=force, finalize_reverted=False)
     if res is None or was_reverted:
         return res
     if not (res.get("errors") or res.get("skipped")) and (rec := _backup.find_record(backup_id)) is not None and isinstance(getattr(rec, "patch_id", None), str):
-        rolled_ids = {backup_id}
-        if isinstance(meta := getattr(rec, "meta", None), dict) and isinstance(src_id := meta.get("source_backup_id"), str) and src_id:
-            rolled_ids.add(src_id)
-        _sync_state_after_rollback(rec, rolled_ids)
+        _complete_rollback_handoff(rec)
     return res
 
 
@@ -488,10 +503,10 @@ def rollback_everything(*, force: bool = False) -> dict:
         except Exception as exc:
             _log.error(f"全部还原停用补丁 {p.meta.id} 失败：{exc}")
             disabled.append({"id": p.meta.id, "ok": False, "message": str(exc)})
-    results = _backup.rollback_all(force=force)
+    results = _backup.rollback_all(force=force, finalize_reverted=False)
     for r in results:
         if not (r.get("skipped") or r.get("errors")) and isinstance(bid := r.get("backup_id"), str) and (rec := _backup.find_record(bid)) is not None:
-            _sync_state_after_rollback(rec, {bid})
+            _complete_rollback_handoff(rec)
     for p in all_patches():
         _invoke_on_rollback(p.meta.id)
 

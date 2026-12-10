@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -107,7 +108,7 @@ def revoke_session(value: str, revoke_file: Path, lock: threading.Lock, *, sessi
         _store.save_json_atomic(revoke_file, data)
 
 
-def valid_session(token: str, value: str, revoke_file: Path, *, session_ttl: int = SESSION_TTL) -> bool:
+def valid_session_signature(token: str, value: str, *, session_ttl: int = SESSION_TTL) -> bool:
     ts, sep, suffix = value.partition(".")
     if not sep or len(ts) > 12 or not ts.isascii() or not ts.isdecimal() or not 0 <= time.time() - (issued_at := int(ts)) <= session_ttl:
         return False
@@ -115,9 +116,30 @@ def valid_session(token: str, value: str, revoke_file: Path, *, session_ttl: int
     if vsep and not re.fullmatch(r"[0-9a-f]{16}", nonce):
         return False
     payload = f"{issued_at}.{nonce}" if vsep else str(issued_at)
-    if not safe_equal(value, _signed_session(token, payload, version=2 if vsep else 1)):
+    return safe_equal(value, _signed_session(token, payload, version=2 if vsep else 1))
+
+
+def valid_session(token: str, value: str, revoke_file: Path, *, session_ttl: int = SESSION_TTL) -> bool:
+    if not valid_session_signature(token, value, session_ttl=session_ttl):
         return False
     return (revoked := revoked_sessions(revoke_file, strict=False)) is not None and session_key(value) not in revoked
+
+
+def is_secure_request(handler: Any) -> bool:
+    if isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
+        return True
+    proto = str((getattr(handler, "headers", None) or {}).get("X-Forwarded-Proto", "") or "").split(",", 1)[0].strip().lower()
+    if proto != "https":
+        return False
+    client = getattr(handler, "client_address", None)
+    host = client[0] if isinstance(client, tuple) and client else ""
+    try:
+        addr = ipaddress.ip_address(str(host))
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return addr.is_loopback or addr.is_private
+    except ValueError:
+        return False
 
 
 def trusted_host(host_header: str) -> bool:

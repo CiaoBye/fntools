@@ -226,8 +226,8 @@ class BackupManager:
                 elif p.exists() and p.is_file():
                     st = p.stat()
                     item.after_sha256, item.after_size, item.after_mtime = sha256_file(p), st.st_size, st.st_mtime
-            except OSError:
-                pass
+            except OSError as exc:
+                _log.warn(f"记录写入后校验指纹失败（{p}）：{exc}", tag="backup")
         self.record.save()
 
     @operation_locked
@@ -239,7 +239,8 @@ class BackupManager:
         return self.record
 
     @operation_locked
-    def rollback(self, *, force: bool = False, retain_if: Any = None, by_id: dict[str, BackupRecord] | None = None) -> dict[str, Any]:
+    def rollback(self, *, force: bool = False, retain_if: Any = None, by_id: dict[str, BackupRecord] | None = None,
+                 finalize_reverted: bool = True) -> dict[str, Any]:
         result: dict[str, Any] = {"restored": [], "removed": [], "skipped": [], "errors": [], "retained": []}
         records, error = self._rollback_chain(by_id)
         if error:
@@ -247,10 +248,13 @@ class BackupManager:
             return result
         target = records[-1]
         if not target.reverted:
-            self._rollback_items(target, result, force=force, retain_if=retain_if)
+            self._rollback_items(target, result, force=force, retain_if=retain_if, finalize_reverted=finalize_reverted)
         if not (result["errors"] or result["skipped"]):
             for rec in reversed(records[:-1]):
-                rec.reverted, rec.phase, rec.reverted_at = True, "reverted", _now()
+                if finalize_reverted:
+                    rec.reverted, rec.phase, rec.reverted_at = True, "reverted", _now()
+                else:
+                    rec.reverted, rec.phase, rec.reverted_at = False, "rollback-handoff", None
                 rec.save()
         return result
 
@@ -273,7 +277,8 @@ class BackupManager:
             visited.add(source.backup_id)
         return records, ""
 
-    def _rollback_items(self, record: BackupRecord, result: dict[str, Any], *, force: bool, retain_if: Any) -> None:
+    def _rollback_items(self, record: BackupRecord, result: dict[str, Any], *, force: bool, retain_if: Any,
+                        finalize_reverted: bool = True) -> None:
         completed = set(record.rollback_completed)
         record.phase = "rollback-pending"
         record.save()
@@ -292,7 +297,12 @@ class BackupManager:
                     result[b].append(item.path)
         record.rollback_completed = sorted(completed)
         ok = not result["errors"] and not result["skipped"] and len(completed) == len(record.items)
-        record.reverted, record.phase, record.reverted_at = ok, ("reverted" if ok else "rollback-pending"), (_now() if ok else None)
+        if ok and finalize_reverted:
+            record.reverted, record.phase, record.reverted_at = True, "reverted", _now()
+        elif ok:
+            record.reverted, record.phase, record.reverted_at = False, "rollback-handoff", None
+        else:
+            record.reverted, record.phase, record.reverted_at = False, "rollback-pending", None
         record.save()
         _log.audit("backup.rollback", patch=record.patch_id, result="ok" if ok else "partial",
                    detail=f"backup_id={record.backup_id} restored={len(result['restored'])} removed={len(result['removed'])} skipped={len(result['skipped'])} errors={len(result['errors'])}")
@@ -391,7 +401,7 @@ class BackupManager:
                         _restore_owner(p, item)
                 return "unchanged", "文件内容已与原备份一致"
             if not preview:
-                atomic_write(p, data, mode=int(item.mode, 8) if item.mode else None)
+                _fs.atomic_write(p, data, mode=int(item.mode, 8) if item.mode else None, fsync_parent=True)
                 _restore_owner(p, item)
             return "restore", ""
         except OSError as exc:
@@ -403,6 +413,7 @@ class BackupManager:
             shutil.rmtree(path)
         else:
             path.unlink()
+        _fsync_dir(path.parent)
 
     def _preview_rollback(self) -> dict[str, Any]:
         records, error = self._rollback_chain()
@@ -428,10 +439,13 @@ class BackupManager:
                 return "新增路径已被替换为符号链接，已保留（如需强制回滚请使用 force）"
             if p.is_dir():
                 return "新增路径已被目录占用，已保留（如需强制回滚请使用 force）"
-            if item.after_sha256 and p.is_file() and sha256_file(p) != item.after_sha256:
-                return "文件在补丁应用后被外部修改，已保留（如需强制回滚请使用 force）"
+            if p.is_file():
+                if not item.after_sha256:
+                    return "新增文件缺少写入后校验指纹，无法确认是否被外部替换，已保留（如需强制回滚请使用 force）"
+                if sha256_file(p) != item.after_sha256:
+                    return "文件在补丁应用后被外部修改，已保留（如需强制回滚请使用 force）"
         except OSError:
-            return None
+            return "无法读取当前文件以验证写入后状态，已保留（如需强制回滚请使用 force）"
         return None
 
     def _drifted_restore(self, item: BackupItem, p: Path) -> str | None:
@@ -443,10 +457,12 @@ class BackupManager:
             cur_sha = sha256_file(p)
             if (item.sha256 and cur_sha == item.sha256) or (item.blob and (orig := _content_digest(env.BACKUP_DIR / item.blob)) and orig == _content_digest(p)):
                 return None
-            if item.after_sha256 and cur_sha != item.after_sha256:
+            if not item.after_sha256:
+                return "文件缺少写入后校验指纹，无法确认是否被外部修改，已跳过。确认要还原请使用 force"
+            if cur_sha != item.after_sha256:
                 return "文件在补丁应用后被外部修改（可能是系统或应用升级），还原会覆盖较新内容，已跳过。确认要还原请使用 force"
         except OSError:
-            return None
+            return "无法读取当前文件以验证写入后状态，已跳过。确认要还原请使用 force"
         return None
 
 
@@ -527,20 +543,36 @@ def preview_rollback(backup_id: str) -> dict[str, Any] | None:
 
 
 @operation_locked
-def rollback_record(backup_id: str, *, force: bool = False) -> dict[str, Any] | None:
+def rollback_record(backup_id: str, *, force: bool = False, finalize_reverted: bool = True) -> dict[str, Any] | None:
     rec = find_record(backup_id)
-    return BackupManager.for_record(rec).rollback(force=force) if rec is not None else None
+    return BackupManager.for_record(rec).rollback(force=force, finalize_reverted=finalize_reverted) if rec is not None else None
 
 
 @operation_locked
-def rollback_all(force: bool = False) -> list[dict[str, Any]]:
+def mark_rollback_reverted(backup_id: str) -> bool:
+    rec = find_record(backup_id)
+    if rec is None:
+        return False
+    records, err = BackupManager.for_record(rec)._rollback_chain()
+    if err:
+        return False
+    now = _now()
+    for item_rec in reversed(records):
+        if not item_rec.reverted:
+            item_rec.reverted, item_rec.phase, item_rec.reverted_at = True, "reverted", now
+            item_rec.save()
+    return True
+
+
+@operation_locked
+def rollback_all(force: bool = False, *, finalize_reverted: bool = True) -> list[dict[str, Any]]:
     records, corrupt = scan_records()
     by_id = {r.backup_id: r for r in records}
     reconcile_superseded(by_id=by_id)
     results = []
     for rec in records:
         if not rec.reverted:
-            res = BackupManager.for_record(rec).rollback(force=force, by_id=by_id)
+            res = BackupManager.for_record(rec).rollback(force=force, by_id=by_id, finalize_reverted=finalize_reverted)
             res.update(backup_id=rec.backup_id, patch_id=rec.patch_id)
             results.append(res)
     for bad in corrupt:
@@ -722,7 +754,7 @@ def _record_owner(rec: BackupRecord, owners: dict[str, str]) -> str | None:
 def _is_interrupted(rec: BackupRecord, patches: Any, by_id: dict[str, BackupRecord]) -> bool:
     if rec.reverted or not rec.items:
         return False
-    if rec.phase in {"pending", "rollback-pending"}:
+    if rec.phase in {"pending", "rollback-pending", "rollback-handoff"}:
         return True
     state = patches.get(rec.patch_id) if isinstance(patches, dict) else None
     bid = state.get("backup_id") if isinstance(state, dict) else None

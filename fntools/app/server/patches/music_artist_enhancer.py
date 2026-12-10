@@ -82,6 +82,17 @@ def _serialized_music_write(fn):
     return run
 
 
+def _is_reg_nofollow(path: Path) -> bool:
+    try: return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError: return False
+
+
+def _unlink_reg_nofollow(path: Path) -> bool:
+    if not _is_reg_nofollow(path): return False
+    try: path.unlink(); return True
+    except OSError: return False
+
+
 def make_inject_tag(port: int = 18080, https_port: int = 0) -> str:
     path, https_port = "/api/patch-custom/music-artist-enhancer/script.js?t=", int(https_port or 0)
     https_src = f"'https://'+location.hostname+':{https_port}{path}'+Date.now()" if https_port else "''"
@@ -228,6 +239,37 @@ class MusicArtistEnhancer(Patch):
             "/usr/local/apps/@appdata/trim.music/cover/artist", "/var/apps/trim.music/cover/artist",
         ], is_dir=True)
 
+    def _all_cover_roots(self, ctx: PatchContext | None = None) -> list[Path]:
+        cfg = ctx.settings if ctx else _store.CONFIG.all()
+        candidates = [
+            self._find_cover_root(ctx), cfg.get("cover_root"),
+            *sorted(glob.glob("/vol*/@appmeta/trim.music/cover/artist")),
+            *sorted(glob.glob("/volume*/@appmeta/trim.music/cover/artist")),
+            "/usr/local/apps/@appdata/trim.music/cover/artist", "/var/apps/trim.music/cover/artist",
+        ]
+        roots, seen = [], set()
+        for cand in candidates:
+            if not cand:
+                continue
+            p, key = Path(cand), os.path.normpath(str(cand))
+            if key not in seen and p.is_dir():
+                seen.add(key)
+                roots.append(p)
+        return roots
+
+    @staticmethod
+    def _find_existing_cover(cover_roots: list[Path], guid: str) -> Path | None:
+        if not guid or len(guid) < 2:
+            return None
+        for root in cover_roots:
+            cand = root / guid[:2] / guid
+            try:
+                if is_valid_image_file(cand):
+                    return cand
+            except Exception:
+                continue
+        return None
+
     def _find_web_html(self, ctx: PatchContext | None = None) -> Path | None:
         cfg = ctx.settings if ctx else _store.CONFIG.all()
         return self._first_existing([
@@ -361,14 +403,10 @@ class MusicArtistEnhancer(Patch):
                                     "db_cover_guid": cover_guid, "sample_path": path or "", "artist_dir": "", "local_cover": ""}
                 if path:
                     paths_by_artist.setdefault(aid, []).append(path)
-        cover_root = self._find_cover_root()
+        cover_roots = self._all_cover_roots()
         for aid, item in artists.items():
-            if (cg := item.get("cover_guid")) and cover_root:
-                try:
-                    if not is_valid_image_file(cover_root / cg[:2] / cg):
-                        item["cover_guid"] = ""
-                except Exception:
-                    item["cover_guid"] = ""
+            if (cg := item.get("cover_guid")) and cover_roots and not self._find_existing_cover(cover_roots, cg):
+                item["cover_guid"] = ""
             if not (item.get("name") or "").strip():
                 continue
             item["artist_dir"] = artist_dir = self._match_artist_dir(item["name"], paths_by_artist.get(aid, []))
@@ -388,7 +426,8 @@ class MusicArtistEnhancer(Patch):
             return self._scan_and_import_local_covers_locked(force=force, artist_id=artist_id, artist_guid=artist_guid)
 
     def _scan_and_import_local_covers_locked(self, force: bool = False, artist_id: int | None = None, artist_guid: str | None = None) -> dict:
-        db_path, cover_root = self._find_music_db(), self._find_cover_root()
+        db_path, cover_roots = self._find_music_db(), self._all_cover_roots()
+        cover_root = cover_roots[0] if cover_roots else None
         if not db_path or not cover_root:
             raise RuntimeError("无法定位飞牛音乐数据库或封面目录")
         with closing(self._connect_ro(db_path, timeout=10.0)) as conn:
@@ -409,8 +448,8 @@ class MusicArtistEnhancer(Patch):
                 continue
             if (existing := item.get("cover_guid") or "") and not force:
                 try:
-                    stored = cover_root / existing[:2] / existing
-                    if stored.is_file() and os.path.getmtime(stored) >= os.path.getmtime(local_cover):
+                    stored = self._find_existing_cover(cover_roots, existing)
+                    if stored is not None and os.path.getmtime(stored) >= os.path.getmtime(local_cover):
                         up_to_date.append(item["name"])
                         continue
                 except OSError:
@@ -453,21 +492,19 @@ class MusicArtistEnhancer(Patch):
                             conn.execute("ROLLBACK")
                         logger.warning(f"批量写入歌手封面失败（{len(batch)} 位）: {e}")
                         replaced.update(e2["cover_guid"] for e2 in batch)
-                removed = self._remove_unreferenced_covers(conn, cover_root, replaced)
+                removed = self._remove_unreferenced_covers(conn, cover_roots, replaced)
         return {"total_artists": len(artists_map), "imported_count": len(imported), "skipped_count": len(skipped),
                 "up_to_date_count": len(up_to_date), "conflict_count": len(conflicts), "force": bool(force),
                 "imported": imported, "removed_old_covers": len(removed)}
 
     @classmethod
-    def _remove_unreferenced_covers(cls, conn: sqlite3.Connection, cover_root: Path, guids) -> list[str]:
+    def _remove_unreferenced_covers(cls, conn: sqlite3.Connection, cover_root: Path | list[Path], guids) -> list[str]:
+        roots = [cover_root] if isinstance(cover_root, Path) else [Path(r) for r in (cover_root or ()) if r]
         guids = {g for g in (guids or ()) if g and cls._SAFE_COVER_GUID.fullmatch(str(g))}
         removed = []
         for guid in sorted(guids):
-            target = cover_root / guid[:2] / guid
-            try:
-                if not stat.S_ISREG(os.lstat(target).st_mode):
-                    continue
-            except OSError:
+            targets = [c for root in roots if (c := root / guid[:2] / guid) and _is_reg_nofollow(c)]
+            if not targets:
                 continue
             started_tx = False
             try:
@@ -480,8 +517,7 @@ class MusicArtistEnhancer(Patch):
                     return removed
                 if any(conn.execute(f'SELECT 1 FROM "{t.replace(chr(34), chr(34) * 2)}" WHERE cover_guid = ? LIMIT 1', (guid,)).fetchone() for t in ref_tables):
                     continue
-                if stat.S_ISREG(os.lstat(target).st_mode):
-                    target.unlink()
+                if any(_unlink_reg_nofollow(t) for t in targets):
                     removed.append(guid)
             except OSError as exc:
                 logger.debug(f"删除旧封面 {guid} 失败：{exc}")
@@ -498,7 +534,8 @@ class MusicArtistEnhancer(Patch):
 
     def save_artist_cover(self, artist_id: int | None = None, artist_name: str | None = None, artist_guid: str | None = None,
                           image_bytes: bytes | None = None, image_url: str | None = None, save_local: bool = True) -> dict:
-        db_path, cover_root = self._find_music_db(), self._find_cover_root()
+        db_path, cover_roots = self._find_music_db(), self._all_cover_roots()
+        cover_root = cover_roots[0] if cover_roots else None
         if not db_path or not cover_root:
             raise RuntimeError("无法定位飞牛音乐数据库或封面目录")
         if not image_bytes and not image_url:
@@ -575,7 +612,7 @@ class MusicArtistEnhancer(Patch):
                         logger.exception("本地 artist.jpg 写入失败后回滚也失败")
                 target_file.unlink(missing_ok=True)
                 raise
-            removed_old = self._remove_unreferenced_covers(conn, cover_root, {old_cover_guid}) if (old_cover_guid and old_cover_guid != cover_guid) else []
+            removed_old = self._remove_unreferenced_covers(conn, cover_roots, {old_cover_guid}) if (old_cover_guid and old_cover_guid != cover_guid) else []
         return {"ok": True, "id": aid, "name": name, "cover_guid": cover_guid, "saved_local_path": saved_local_path,
                 "local_backup_id": local_backup.record.backup_id if local_backup else None, "removed_old_cover": bool(removed_old)}
 
@@ -745,11 +782,29 @@ class MusicArtistEnhancer(Patch):
     def _api_ingest_watermark(self, body: dict) -> tuple[int, Any]:
         return self._api_wrap(self.get_track_ingest_watermark, "入库边界读取失败")
 
+    @staticmethod
+    def _parse_guid_list(body: dict) -> tuple[list[str] | None, str]:
+        raw = (body or {}).get("guids")
+        if not isinstance(raw, list):
+            return None, "guids 必须是非空字符串数组"
+        if len(raw) > 2000:
+            return None, "单次最多刷新 2000 个曲目"
+        out = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+        if len(out) != len(raw):
+            return None, "guids 数组元素必须是非空字符串"
+        return (out, "") if out else (None, "未指定要刷新的曲目")
+
     def _api_refresh_missing_years(self, body: dict) -> tuple[int, Any]:
-        return self._api_wrap(lambda: self.refresh_missing_years(list((body or {}).get("guids") or []), str((body or {}).get("token") or "").strip()), "缺失年份刷新失败")
+        guids, err = self._parse_guid_list(body)
+        if err:
+            return 200, {"ok": False, "error": err}
+        return self._api_wrap(lambda: self.refresh_missing_years(guids, str((body or {}).get("token") or "").strip()), "缺失年份刷新失败")
 
     def _api_refresh_metadata(self, body: dict) -> tuple[int, Any]:
-        return self._api_wrap(lambda: self.refresh_metadata(list((body or {}).get("guids") or []), str((body or {}).get("token") or "").strip()), "元数据刷新失败")
+        guids, err = self._parse_guid_list(body)
+        if err:
+            return 200, {"ok": False, "error": err}
+        return self._api_wrap(lambda: self.refresh_metadata(guids, str((body or {}).get("token") or "").strip()), "元数据刷新失败")
 
     def _api_settings(self, body: dict) -> tuple[int, Any]:
         return 200, {"ok": True, "data": {

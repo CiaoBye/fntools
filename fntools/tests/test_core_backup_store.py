@@ -235,6 +235,53 @@ class CoreBackupStoreTests(unittest.TestCase):
                     with locking.OPERATIONS:
                         pass
 
+    def test_rollback_handoff_recovery_and_unknown_fingerprint_fail_closed(self):
+        with H.isolated_env() as root:
+            # H1: 文件已回滚进入 rollback-handoff 后，重启对账可幂等完成状态交接
+            target = root / "app.conf"
+            target.write_text("orig", encoding="utf-8")
+            mgr = backup.BackupManager("p-handoff", "apply p-handoff")
+            mgr.track(target)
+            target.write_text("patched", encoding="utf-8")
+            rec = mgr.commit()
+            store.set_patch_state("p-handoff", enabled=True, backup_id=rec.backup_id)
+
+            rb = backup.rollback_record(rec.backup_id, finalize_reverted=False)
+            self.assertEqual(rb["restored"], [str(target)])
+            mid = backup.find_record(rec.backup_id)
+            self.assertFalse(mid.reverted)
+            self.assertEqual(mid.phase, "rollback-handoff")
+            self.assertIn(rec.backup_id, [r.backup_id for r in backup.interrupted_records()])
+
+            from core import patch as _patch_mod
+            self.assertEqual(_patch_mod.reconcile_rollback_handoffs(), 1)
+            done = backup.find_record(rec.backup_id)
+            self.assertTrue(done.reverted)
+            self.assertEqual(done.phase, "reverted")
+            self.assertFalse(store.patch_state("p-handoff").get("enabled"))
+
+            # H2: 写后指纹缺失时，非 force 回滚不得覆盖或删除目标文件
+            f_mod = root / "mod.conf"
+            f_mod.write_text("v1", encoding="utf-8")
+            f_new = root / "new.conf"
+            mgr2 = backup.BackupManager("p-nofp", "apply p-nofp")
+            mgr2.track(f_mod); mgr2.track(f_new)
+            f_mod.write_text("v2", encoding="utf-8"); f_new.write_text("added", encoding="utf-8")
+            rec2 = mgr2.commit()
+            raw = json.loads(rec2.path.read_text(encoding="utf-8"))
+            for it in raw["items"]:
+                it["after_sha256"] = None
+            rec2.path.write_text(json.dumps(raw), encoding="utf-8")
+
+            rb_safe = backup.rollback_record(rec2.backup_id, force=False)
+            self.assertEqual(len(rb_safe["skipped"]), 2)
+            self.assertEqual(f_mod.read_text(encoding="utf-8"), "v2")
+            self.assertTrue(f_new.exists())
+            rb_force = backup.rollback_record(rec2.backup_id, force=True)
+            self.assertEqual(rb_force["errors"], [])
+            self.assertEqual(f_mod.read_text(encoding="utf-8"), "v1")
+            self.assertFalse(f_new.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

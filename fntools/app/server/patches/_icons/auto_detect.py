@@ -158,8 +158,8 @@ def migrate_exclusive_auto_to_container(
                                   name=str(entry.get("name") or orig_cname))
     if not active():
         return False
-    mgr._restore_slugs([slug], mark_skipped=False)
-    return True
+    res = mgr._restore_slugs([slug], mark_skipped=False)
+    return bool(isinstance(res, dict) and int(res.get("restored") or 0) >= 1)
 
 
 def commit_auto_icon(
@@ -179,7 +179,7 @@ def commit_auto_icon(
     try:
         live_containers: list[Any] | None = mgr._containers(refresh=True)
     except DockerUnavailable:
-        live_containers = None
+        return False, "Docker 暂不可用，延后复核容器拓扑"
 
     if live_containers is not None and (live_containers or container_id or image_id):
         if container_id:

@@ -177,6 +177,33 @@ class IconLibraryAndCodecTests(unittest.TestCase):
                 self.assertEqual(p.meta.group, grp)
                 self.assertIsInstance(p.check(patch.build_ctx(p, with_backup=False)), patch.PatchStatus)
 
+            # M3: Docker 拓扑不可用时延后不提交；独占转共享迁移若旧镜像还原失败返回 False
+            from patches._icons import auto_detect
+            mgr = docker_icon_manager.DockerIconManager()
+            with mock.patch.object(mgr, "_enabled", return_value=True), \
+                 mock.patch.object(auto_detect, "_watch_active", return_value=True), \
+                 mock.patch.object(mgr, "_containers", side_effect=docker_api.DockerUnavailable("down")):
+                ok_c, msg_c = auto_detect.commit_auto_icon(
+                    mgr, cls=docker_icon_manager.DockerIconManager, container_name="app",
+                    slug="app", native_slug="app", exclusive_image=True, data=H.make_png(), source="auto-web",
+                )
+                self.assertFalse(ok_c)
+                self.assertIn("Docker 暂不可用", msg_c)
+
+            icons_dir = root / "icons"
+            icons_dir.mkdir()
+            png_bytes = H.make_png()
+            (icons_dir / "app.png").write_bytes(png_bytes)
+            import hashlib
+            digest = hashlib.sha256(png_bytes).hexdigest()
+            entry = {"container": "app", "source": "auto-web", "sha256": digest, "name": "app"}
+            with mock.patch.object(auto_detect, "_detection_active", return_value=True), \
+                 mock.patch.object(mgr, "_assignments", return_value={"app": entry}), \
+                 mock.patch.object(mgr, "_icons_dir", return_value=icons_dir), \
+                 mock.patch.object(mgr, "_container_assignments", return_value={"app": {}}), \
+                 mock.patch.object(mgr, "_restore_slugs", return_value={"results": [{"slug": "app", "status": "failed"}], "restored": 0}):
+                self.assertFalse(auto_detect.migrate_exclusive_auto_to_container(mgr, "app", entry, []))
+
 
 if __name__ == "__main__":
     unittest.main()

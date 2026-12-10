@@ -302,8 +302,9 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
             year = int(tags["year"]) if tags.get("year") else cur_track.get("year")
         except (TypeError, ValueError):
             year = cur_track.get("year")
-        body = {"guid": guid, "title": tags.get("title") or row["title"], "album": _track_album_name(tags.get("album")) or _track_album_name(cur_track.get("album")),
-                "artistGUIDs": artist_guids, "genreGUIDs": genre_guids, "coverGUID": row["cover_guid"],
+        latest_cover_guid = cur_track.get("coverGUID") or cur_track.get("coverGuid") or cur_track.get("cover_guid")
+        body = {"guid": guid, "title": tags.get("title") or cur_track.get("title") or row["title"], "album": _track_album_name(tags.get("album")) or _track_album_name(cur_track.get("album")),
+                "artistGUIDs": artist_guids, "genreGUIDs": genre_guids, "coverGUID": latest_cover_guid if latest_cover_guid is not None else row["cover_guid"],
                 "coverId": cur_track.get("coverId") or None, "discNo": cur_track.get("discNo"), "trackNo": cur_track.get("trackNo"), "year": year}
         lyric_plan = None
         if lyrics_store is not None and "lyrics" in tags:
