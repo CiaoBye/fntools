@@ -14,6 +14,7 @@ let NAV = [];
 const VIEW_KEY = 'fntools.view';
 let currentView = (() => { try { return localStorage.getItem(VIEW_KEY) || 'home'; } catch (_) { return 'home'; } })();
 const openRows = new Set();
+let pendingRowFocus = null;
 const groupItems = (id) => visiblePatches().filter(p => patchGroupOf(p) === id || (id === 'other' && !NAV_GROUPS.some(g => g.id === patchGroupOf(p))));
 
 const SECRET_FIELDS = new Set(['emby_token', 'media_token', 'tmdb_token', 'fanart_token', 'webhook_token']);
@@ -162,6 +163,25 @@ function renderNav() {
   }).join('');
 }
 
+function preserveRowState(render) {
+  const drafts = new Map(), focus = pendingRowFocus;
+  pendingRowFocus = null;
+  document.querySelectorAll('#patch-list .feature-row.is-open [data-fk][data-draft]').forEach(el => {
+    drafts.set(`${el.closest('.feature-row').dataset.feature}|${el.dataset.fk}`, { v: el.value, c: el.dataset.cleared || '', p: el.placeholder });
+  });
+  render();
+  document.querySelectorAll('#patch-list .feature-row.is-open [data-fk]').forEach(el => {
+    const d = drafts.get(`${el.closest('.feature-row').dataset.feature}|${el.dataset.fk}`);
+    if (!d) return;
+    el.value = d.v; el.dataset.draft = '1';
+    if (!d.c) return;
+    el.dataset.cleared = d.c; el.placeholder = d.p;
+    el.closest('.secret-input-wrap')?.querySelector('[data-clear-secret]')?.classList.add('hidden');
+  });
+  const next = focus && document.querySelector(`#patch-list [data-feature="${focus.id}"]`);
+  (focus?.act ? next?.querySelector(`[data-act="${focus.act}"]`) : next?.querySelector(`[data-fk="${focus.fk}"]`))?.focus();
+}
+
 function renderPatchGroup() {
   const id = currentView.startsWith('group:') ? currentView.slice(6) : '', g = NAV.find(x => x.id === id) || NAV[0];
   $('#btn-video-nfo').classList.toggle('hidden', g?.id !== 'media');
@@ -175,5 +195,9 @@ function renderPatchGroup() {
   $('#recommend-banner').classList.toggle('hidden', !(!vis.some(patchEnabled) && vis.some(p => p.meta.default_enabled && p.status?.available)));
   const main = items.filter(p => !isExperimentalPatch(p)), exp = items.filter(isExperimentalPatch);
   const list = (xs) => `<div class="feature-list panel">${xs.map(featureRow).join('')}</div>`;
-  $('#patch-list').innerHTML = (main.length ? list(main) : '') + (exp.length ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span><span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}` : '');
+  preserveRowState(() => { $('#patch-list').innerHTML = (main.length ? list(main) : '') + (exp.length ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span><span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}` : ''); });
 }
+document.addEventListener('focusin', (e) => {
+  const row = e.target.closest?.('#patch-list .feature-row');
+  pendingRowFocus = row ? { id: row.dataset.feature, act: e.target.dataset.act || '', fk: e.target.dataset.fk || '' } : null;
+});

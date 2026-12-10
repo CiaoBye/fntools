@@ -115,7 +115,7 @@ function ensureIconWorkbench() {
   const recWrapEl = q('#wb-rec-wrap'), recRowEl = q('#wb-rec-row'), libSectionLabelEl = q('#wb-lib-section-label'), gridEl = q('#wb-lib-grid');
   const summaryEl = q('#wb-lib-summary'), pageEl = q('#wb-lib-page'), prevBtn = q('#wb-lib-prev'), nextBtn = q('#wb-lib-next');
   const libSearchEl = q('#wb-lib-search'), toggleImportBtn = q('#wb-toggle-import'), importDrawerEl = q('#wb-import-drawer'), urlInputEl = q('#wb-lib-url');
-  const autoDetectBtn = q('#wb-auto-detect'), autoBtn = q('#wb-auto'), settingsBtn = q('#wb-settings-btn'), gearDotEl = q('#wb-gear-dot');
+  const autoDetectBtn = q('#wb-auto-detect'), autoBtn = q('#wb-auto'), settingsBtn = q('#wb-settings-btn'), gearDotEl = q('#wb-gear-dot'), pickerBarEl = q('.ic-picker-bar'), progressEl = q('#wb-progress'), progressTextEl = q('#wb-progress-text'), progressBarEl = q('#wb-progress-bar');
 
   let activeTab = 'images', composeMounted = true, showDangling = false, listFilter = '', statusFilter = 'all';
   const itemsByTab = { images: [], containers: [], compose: [], apps: [] };
@@ -125,6 +125,13 @@ function ensureIconWorkbench() {
   const selectedKeys = new Set(), recCache = new Map();
   let lib = { q: '', source: 'hd', page: 1, pages: 1, total: 0, items: [] }, libBooted = false, usedIcons = [], usedBooted = false;
   let recItems = [], probeState = { key: '', label: '', items: [] }, libSeq = 0, recSeq = 0, usedSeq = 0, applying = false;
+  const busyEls = [targetEl, pickerBarEl, gridEl, recRowEl, probeRowEl, importDrawerEl];
+  const setBusy = (on, text = '', done = 0, total = 1) => {
+    section.classList.toggle('is-busy', on); section.setAttribute('aria-busy', String(on));
+    busyEls.forEach(el => { el.inert = on; });
+    progressEl.classList.toggle('hidden', !on);
+    if (on) { progressTextEl.textContent = text; progressBarEl.max = Math.max(1, total); progressBarEl.value = done; }
+  };
 
   const isPatchOn = (tab = activeTab) => { const p = PATCHES.find(x => x.meta.id === TAB_META[tab].patchId); return !p || patchEnabled(p); };
   const isDanglingImage = (it) => Boolean(it.fallback) && !it.icon?.assigned && !(it.raw?.used_by?.length);
@@ -210,7 +217,7 @@ function ensureIconWorkbench() {
     renderGearDot();
     const meta = TAB_META[activeTab];
     if (!isPatchOn(activeTab)) {
-      return showAlert(`<span><b>未开启</b> · 开启「${esc(meta.patchName)}」后可替换图标</span><button class="ic-btn sm primary" id="wb-enable-patch" type="button">立即开启</button>`, '#wb-enable-patch', async () => {
+      return showAlert(`<span><b>未开启</b> · 开启「${esc(meta.patchName)}」后可替换图标</span><button class="btn btn-sm primary" id="wb-enable-patch" type="button">立即开启</button>`, '#wb-enable-patch', async () => {
         try {
           const r = await api(`/api/patches/${encodeURIComponent(meta.patchId)}/enable`, { method: 'POST', body: {} });
           toast(r.ok ? `已开启${meta.patchName}` : (r.message || '开启失败'), r.ok ? 'ok' : 'err');
@@ -219,7 +226,7 @@ function ensureIconWorkbench() {
       });
     }
     if (activeTab === 'compose' && loadedByTab.compose && !composeMounted) {
-      return showAlert('<span><b>未挂载</b> · Docker 页面只读挂载未生效</span><button class="ic-btn sm primary" id="wb-remount-compose" type="button">恢复挂载</button>', '#wb-remount-compose', async () => {
+      return showAlert('<span><b>未挂载</b> · Docker 页面只读挂载未生效</span><button class="btn btn-sm primary" id="wb-remount-compose" type="button">恢复挂载</button>', '#wb-remount-compose', async () => {
         try {
           const r = await api('/api/patches/compose-icons/enable', { method: 'POST', body: {} });
           toast(r.ok ? '已恢复挂载' : (r.message || '挂载失败'), r.ok ? 'ok' : 'err');
@@ -230,7 +237,7 @@ function ensureIconWorkbench() {
     if (activeTab === 'apps' && loadedByTab.apps) {
       const unmounted = itemsByTab.apps.filter(isAppUnmounted).length;
       if (unmounted > 0) {
-        return showAlert(`<span><b>${unmounted} 个未挂载</b> · 系统更新后需重新挂载图标</span><button class="ic-btn sm primary" id="wb-remount-apps" type="button">恢复挂载</button>`, '#wb-remount-apps', async () => {
+        return showAlert(`<span><b>${unmounted} 个未挂载</b> · 系统更新后需重新挂载图标</span><button class="btn btn-sm primary" id="wb-remount-apps" type="button">恢复挂载</button>`, '#wb-remount-apps', async () => {
           try {
             const res = await api(`${APPICON_PATCH}/reapply`, { method: 'POST', body: { all: true } });
             toast(res.reapplied ? `已恢复 ${res.reapplied} 个挂载` : '无需恢复', res.reapplied ? 'ok' : 'warn');
@@ -285,7 +292,7 @@ function ensureIconWorkbench() {
     batchFloatEl.classList.toggle('hidden', selectedKeys.size === 0);
     batchCountEl.textContent = `已选 ${selectedKeys.size} 项`;
     if (!rows.length) {
-      listEl.innerHTML = `<div class="ic-empty-note">${listFilter || statusFilter !== 'all' ? '当前筛选下没有匹配项 <button type="button" class="ic-btn sm subtle ic-mt-sm" id="wb-reset-filter">重置筛选</button>' : '暂无项目'}</div>`;
+      listEl.innerHTML = `<div class="ic-empty-note">${listFilter || statusFilter !== 'all' ? '当前筛选下没有匹配项 <button type="button" class="btn btn-sm ghost ic-mt-sm" id="wb-reset-filter">重置筛选</button>' : '暂无项目'}</div>`;
       const resetBtn = listEl.querySelector('#wb-reset-filter');
       if (resetBtn) resetBtn.onclick = () => { listFilter = listSearchEl.value = ''; statusFilter = 'all'; renderList(); };
       return;
@@ -311,7 +318,7 @@ function ensureIconWorkbench() {
     const checkedItems = selectedKeys.size ? (itemsByTab[activeTab] || []).filter(x => selectedKeys.has(x.key)) : [];
     if (checkedItems.length) {
       const names = checkedItems.slice(0, 4).map(x => x.title).join('、') + (checkedItems.length > 4 ? ` 等 ${checkedItems.length} 项` : '');
-      targetEl.innerHTML = `<div class="ic-target-text"><h3>批量套用 · 已选 ${checkedItems.length} 项</h3><p>${esc(names)}</p></div><div class="ic-target-acts"><button class="ic-btn sm" id="wb-batch-top-cancel" type="button">退出批量</button></div>`;
+      targetEl.innerHTML = `<div class="ic-target-text"><h3>批量套用 · 已选 ${checkedItems.length} 项</h3><p>${esc(names)}</p></div><div class="ic-target-acts"><button class="btn btn-sm" id="wb-batch-top-cancel" type="button">退出批量</button></div>`;
       targetEl.querySelector('#wb-batch-top-cancel').onclick = () => { selectedKeys.clear(); refreshSelectionViews(); };
       renderProbeCandidates(); return;
     }
@@ -323,23 +330,23 @@ function ensureIconWorkbench() {
     if (cur.kind === 'image') {
       const assigned = Boolean(cur.icon?.assigned), usedCount = cur.raw?.used_by?.length || 0;
       sub = `${cur.slug}${usedCount ? ` · ${usedCount} 个容器共用` : ''} · ${cur.icon?.overridden ? '已被系统覆盖' : assigned ? '已替换' : cur.icon?.external ? '外部图标' : '默认图标'}`;
-      if (usedCount > 0) acts += '<button class="ic-btn sm" id="wb-act-probe" type="button" title="从该镜像运行中的容器读取 LABEL 或网页图标">抓取网页图标</button>';
-      if (cur.icon?.overridden) acts += '<button class="ic-btn sm" id="wb-act-reapply" type="button">重应用</button><button class="ic-btn sm subtle" id="wb-act-forget" type="button">放弃</button>';
-      if (assigned) acts += '<button class="ic-btn sm" id="wb-act-restore" type="button">还原</button>';
+      if (usedCount > 0) acts += '<button class="btn btn-sm" id="wb-act-probe" type="button" title="从该镜像运行中的容器读取 LABEL 或网页图标">抓取网页图标</button>';
+      if (cur.icon?.overridden) acts += '<button class="btn btn-sm" id="wb-act-reapply" type="button">重应用</button><button class="btn btn-sm ghost" id="wb-act-forget" type="button">放弃</button>';
+      if (assigned) acts += '<button class="btn btn-sm" id="wb-act-restore" type="button">还原</button>';
     } else if (cur.kind === 'container') {
       sub = `${cur.raw?.image || ''} · ${cur.custom ? '容器独立图标' : (cur.imageIcon ? '继承镜像图标' : '默认图标')}`;
-      acts += '<button class="ic-btn sm" id="wb-act-probe" type="button" title="从该容器读取 LABEL 或本机网页图标">抓取网页图标</button>';
-      if (cur.custom) acts += '<button class="ic-btn sm" id="wb-act-restore" type="button">恢复继承</button>';
+      acts += '<button class="btn btn-sm" id="wb-act-probe" type="button" title="从该容器读取 LABEL 或本机网页图标">抓取网页图标</button>';
+      if (cur.custom) acts += '<button class="btn btn-sm" id="wb-act-restore" type="button">恢复继承</button>';
     } else if (cur.kind === 'compose') {
       const folder = (cur.folder || '').split('/').pop() || cur.projectName;
       sub = cur.icon?.assigned ? `${folder} · 独立图标` : cur.icon?.inherited ? `自动继承 ${cur.icon.inherited_image || cur.icon.inherited_slug}` : `${folder} · 默认图标`;
-      acts += '<button class="ic-btn sm" id="wb-act-probe" type="button" title="从该 Compose 项目运行中的容器抓取网页图标">抓取网页图标</button>';
-      if (cur.icon?.assigned) acts += `<button class="ic-btn sm" id="wb-act-restore" type="button">${cur.icon?.inherited_slug ? '恢复继承' : '还原'}</button>`;
+      acts += '<button class="btn btn-sm" id="wb-act-probe" type="button" title="从该 Compose 项目运行中的容器抓取网页图标">抓取网页图标</button>';
+      if (cur.icon?.assigned) acts += `<button class="btn btn-sm" id="wb-act-restore" type="button">${cur.icon?.inherited_slug ? '恢复继承' : '还原'}</button>`;
     } else if (cur.kind === 'app') {
       const unmounted = isAppUnmounted(cur);
       sub = `${cur.appId} · ${unmounted ? '未挂载' : (cur.assigned ? '已替换' : '默认图标')}`;
-      if (unmounted) acts += '<button class="ic-btn sm" id="wb-act-reapply" type="button">恢复挂载</button><button class="ic-btn sm subtle" id="wb-act-forget" type="button">放弃</button>';
-      if (cur.assigned) acts += '<button class="ic-btn sm" id="wb-act-restore" type="button">还原</button>';
+      if (unmounted) acts += '<button class="btn btn-sm" id="wb-act-reapply" type="button">恢复挂载</button><button class="btn btn-sm ghost" id="wb-act-forget" type="button">放弃</button>';
+      if (cur.assigned) acts += '<button class="btn btn-sm" id="wb-act-restore" type="button">还原</button>';
     }
     targetEl.innerHTML = `${thumb}<div class="ic-target-text"><h3>${esc(cur.title)}</h3>${sub ? `<p>${esc(sub)}</p>` : ''}</div>${acts ? `<div class="ic-target-acts">${acts}</div>` : ''}`;
     renderProbeCandidates();
@@ -495,7 +502,10 @@ function ensureIconWorkbench() {
     try {
       let okCount = 0, failCount = 0, lastErr = '', cachedReuse = null;
       const failedNames = [];
-      for (const target of targets) {
+      setBusy(true, `正在应用 0 / ${targets.length}…`, 0, targets.length);
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        setBusy(true, `正在应用 ${i + 1} / ${targets.length}…`, i, targets.length);
         try {
           const out = await applyOne(target, (payload.url && cachedReuse) ? { ...cachedReuse, name: payload.name || 'url.png' } : payload);
           if (payload.url && !cachedReuse && out.reuse) cachedReuse = out.reuse;
@@ -506,8 +516,9 @@ function ensureIconWorkbench() {
       if (targets.length === 1) toast(okCount ? `已替换「${targets[0].title}」为 ${label}` : '替换失败：' + lastErr, okCount ? 'ok' : 'err');
       else toast(`批量应用完成：成功 ${okCount} 项${failCount ? `，失败 ${failCount} 项（已保留勾选：${failedNames.slice(0, 3).join('、')}${failedNames.length > 3 ? '…' : ''}；${lastErr}）` : ''}`, failCount ? 'warn' : 'ok');
       if (targetTab === 'images' && okCount) loadedByTab.containers = loadedByTab.compose = false;
+      setBusy(true, '应用完成，正在刷新列表…', targets.length, targets.length);
       await Promise.all([loadTab(targetTab, true), loadUsedIcons()]); loadPatches().catch(() => {});
-    } finally { applying = false; }
+    } finally { applying = false; setBusy(false); }
   };
 
   const renderLibrary = () => {
@@ -594,7 +605,7 @@ function ensureIconWorkbench() {
   };
 
   const syncTabUI = (resetFilter = false) => {
-    section.querySelectorAll('[data-wb-tab]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.wbTab === activeTab)));
+    section.querySelectorAll('[data-wb-tab]').forEach(b => { const on = b.dataset.wbTab === activeTab; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; });
     autoBtn.classList.toggle('hidden', activeTab !== 'images');
     autoDetectBtn.classList.toggle('hidden', activeTab !== 'images' && activeTab !== 'containers');
     listSearchEl.placeholder = TAB_META[activeTab].searchPh;
@@ -646,10 +657,10 @@ function ensureIconWorkbench() {
       { id: 'compose-icons', title: 'Compose 项目图标', desc: '只读挂载生效，未单独设图时自动继承镜像' },
       { id: 'fnos-app-icons', title: '系统应用图标', desc: '只读挂载生效，飞牛大版本升级前建议先关闭' },
     ];
-    overlay.innerHTML = `<div class="card ic-settings-panel"><div class="ic-drawer-head"><h3>图标设置与开关</h3><button type="button" class="ic-btn sm subtle" id="ic-set-close" aria-label="关闭">✕</button></div><div class="ic-drawer-body"><div><div class="ic-set-title">功能开关</div>${engineDefs.map(d => {
+    overlay.innerHTML = `<div class="card ic-settings-panel"><div class="ic-drawer-head"><h3>图标设置与开关</h3><button type="button" class="btn btn-sm ghost icon-only" id="ic-set-close" aria-label="关闭">✕</button></div><div class="ic-drawer-body"><div><div class="ic-set-title">功能开关</div>${engineDefs.map(d => {
       const p = PATCHES.find(x => x.meta.id === d.id), on = p ? patchEnabled(p) : false, canToggle = (p ? Boolean(p.status?.available) : true) || on;
       return `<div class="ic-switch-row"><div><strong>${esc(d.title)}</strong><span>${esc(p?.status?.message || d.desc)}</span></div><label class="switch" title="${on ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-ic-engine="${esc(d.id)}"${on ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div>`;
-    }).join('')}<div class="ic-switch-row"><div><strong>自动识别自建容器图标</strong><span>容器启动时自动读取 LABEL 或本机网页图标（PNG/ICO）并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" id="ic-auto-detect-cb"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span class="ic-sub-text">立即扫描当前未设图的运行中容器</span><button type="button" class="ic-btn sm" id="ic-auto-detect-now">立即扫描</button></div><div class="ic-switch-row ic-mt-sm"><div><strong>自动更新图标库索引</strong><span>每 7 天自动同步 HD-Icons / Selfh.st / Dashboard 最新图标列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" id="ic-index-auto-cb"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span id="ic-index-status" class="ic-sub-text">检查图标索引状态…</span><button type="button" class="ic-btn sm" id="ic-refresh-index">更新索引</button></div></div><div><div class="ic-set-title">离线缓存</div><div class="ic-cache-row"><span data-cache-progress class="ic-sub-text">检查缓存状态…</span><button type="button" class="ic-btn sm" id="wb-lib-cache">下载图标库</button></div></div><div><div class="ic-set-title">自定义目录</div><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label><div class="ic-dir-foot"><button type="button" class="ic-btn sm primary" id="ic-dir-save">保存目录</button></div></div></div></div>`;
+    }).join('')}<div class="ic-switch-row"><div><strong>自动识别自建容器图标</strong><span>容器启动时自动读取 LABEL 或本机网页图标（PNG/ICO）并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" id="ic-auto-detect-cb"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span class="ic-sub-text">立即扫描当前未设图的运行中容器</span><button type="button" class="btn btn-sm" id="ic-auto-detect-now">立即扫描</button></div><div class="ic-switch-row ic-mt-sm"><div><strong>自动更新图标库索引</strong><span>每 7 天自动同步 HD-Icons / Selfh.st / Dashboard 最新图标列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" id="ic-index-auto-cb"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span id="ic-index-status" class="ic-sub-text">检查图标索引状态…</span><button type="button" class="btn btn-sm" id="ic-refresh-index">更新索引</button></div></div><div><div class="ic-set-title">离线缓存</div><div class="ic-cache-row"><span data-cache-progress class="ic-sub-text">检查缓存状态…</span><button type="button" class="btn btn-sm" id="wb-lib-cache">下载图标库</button></div></div><div><div class="ic-set-title">自定义目录</div><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label><div class="ic-dir-foot"><button type="button" class="btn btn-sm primary" id="ic-dir-save">保存目录</button></div></div></div></div>`;
     overlay.querySelector('#ic-set-close').onclick = setupDrawerModal(overlay, '图标设置与开关');
     overlay.querySelectorAll('[data-ic-engine]').forEach(cb => {
       cb.onchange = async () => {
@@ -684,7 +695,7 @@ function ensureIconWorkbench() {
     bindConfigToggle('#ic-auto-detect-cb', 'docker_auto_detect_icons', '已开启自建容器图标自动识别', '已关闭自建容器图标自动识别', true);
     bindConfigToggle('#ic-index-auto-cb', 'icon_index_auto_update', '已开启图标库索引自动更新', '已关闭图标库索引自动更新');
     const autoDetectNowBtn = overlay.querySelector('#ic-auto-detect-now');
-    if (autoDetectNowBtn) autoDetectNowBtn.onclick = () => runAutoDetectSelfHosted(autoDetectNowBtn);
+    if (autoDetectNowBtn) autoDetectNowBtn.onclick = () => { if (!applying) runAutoDetectSelfHosted(autoDetectNowBtn); };
     const indexStatusEl = overlay.querySelector('#ic-index-status');
     const renderIndexMeta = (st) => {
       if (!indexStatusEl) return;
@@ -730,8 +741,18 @@ function ensureIconWorkbench() {
     b.onclick = () => {
       const next = b.dataset.wbSrc; if (next === lib.source) return;
       lib.source = next;
-      section.querySelectorAll('[data-wb-src]').forEach(x => x.setAttribute('aria-selected', String(x.dataset.wbSrc === lib.source)));
+      section.querySelectorAll('[data-wb-src]').forEach(x => { const on = x.dataset.wbSrc === lib.source; x.setAttribute('aria-selected', String(on)); x.tabIndex = on ? 0 : -1; });
       loadLibrary(1); loadRecommendations();
+    };
+  });
+  section.querySelectorAll('[role="tablist"]').forEach(tl => {
+    tl.onkeydown = (e) => {
+      const tabs = [...tl.querySelectorAll('[role="tab"]')], i = tabs.indexOf(document.activeElement);
+      const n = ({ ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 })[e.key];
+      if (i < 0 || n === undefined) return;
+      e.preventDefault();
+      const next = tabs[(n + tabs.length) % tabs.length];
+      next.focus(); next.click();
     };
   });
   const closePop = () => { filterPopEl.classList.add('hidden'); filterBtn.setAttribute('aria-expanded', 'false'); };
@@ -742,13 +763,15 @@ function ensureIconWorkbench() {
   danglingCbEl.onchange = (e) => { showDangling = Boolean(e.target.checked); renderList(); };
   selAllBtn.onclick = () => { visibleRows().forEach(r => selectedKeys.add(r.key)); closePop(); refreshSelectionViews(); };
   batchCancelEl.onclick = () => { selectedKeys.clear(); refreshSelectionViews(); };
-  autoDetectBtn.onclick = () => runAutoDetectSelfHosted(autoDetectBtn);
-  autoBtn.onclick = () => dockerAutoMatch().then(() => { loadedByTab.containers = loadedByTab.compose = false; return Promise.all([loadTab('images', true), loadUsedIcons()]); }).catch(err => toast('自动匹配失败：' + err.message, 'err'));
+  autoDetectBtn.onclick = () => { if (!applying) runAutoDetectSelfHosted(autoDetectBtn); };
+  autoBtn.onclick = () => { if (applying) return; dockerAutoMatch().then(() => { loadedByTab.containers = loadedByTab.compose = false; return Promise.all([loadTab('images', true), loadUsedIcons()]); }).catch(err => toast('自动匹配失败：' + err.message, 'err')); };
   settingsBtn.onclick = () => openSettingsDrawer().catch(() => {});
 
   let listTimer = null, libTimer = null;
   listSearchEl.oninput = (e) => { clearTimeout(listTimer); const v = e.target.value; listTimer = setTimeout(() => { listFilter = v; renderList(); }, 180); };
   libSearchEl.oninput = (e) => { clearTimeout(libTimer); const v = e.target.value; libTimer = setTimeout(() => { lib.q = v; renderRecommendations(); loadLibrary(1); }, 260); };
+  q('#wb-list-clear').onclick = () => { clearTimeout(listTimer); listSearchEl.value = listFilter = ''; renderList(); listSearchEl.focus(); };
+  q('#wb-lib-clear').onclick = () => { clearTimeout(libTimer); libSearchEl.value = lib.q = ''; renderRecommendations(); loadLibrary(1); libSearchEl.focus(); };
   prevBtn.onclick = () => { if (lib.page > 1) loadLibrary(lib.page - 1); };
   nextBtn.onclick = () => { if (lib.page < lib.pages) loadLibrary(lib.page + 1); };
   toggleImportBtn.onclick = () => { const hidden = importDrawerEl.classList.toggle('hidden'); toggleImportBtn.setAttribute('aria-expanded', String(!hidden)); if (!hidden) urlInputEl.focus(); };

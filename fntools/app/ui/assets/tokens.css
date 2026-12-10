@@ -1,49 +1,45 @@
 /* FnTools 设计令牌与侧栏框架 */
 :root {
-  --bg: #121316; --bg2: #1b1d23; --bg3: #262832; --bg-card-hover: #22242c;
-  --line: #323542; --line-light: #3e4252; --fg: #f1f2f6; --fg2: #a5a9b8; --fg3: #8b90a3;
-  --acc: #3b82f6; --acc-hover: #2563eb; --acc-subtle: rgba(59, 130, 246, 0.12);
+  --bg: #101114; --bg2: #181a1f; --bg3: #23262d; --bg-card-hover: #1f2229; --ctl-hover: #2c3039; --seg-thumb: #30343e;
+  --line: #2b2e38; --line-light: #3a3e4b; --fg: #f2f3f7; --fg2: #a9adbb; --fg3: #868b9c;
+  --acc: #3b82f6; --acc-hover: #2563eb; --acc-subtle: rgba(59, 130, 246, 0.13);
   --ok: #10b981; --ok-subtle: rgba(16, 185, 129, 0.12);
   --warn: #f59e0b; --warn-subtle: rgba(245, 158, 11, 0.12);
   --err: #ef4444; --err-subtle: rgba(239, 68, 68, 0.12);
-  --radius: 12px; --radius-sm: 8px;
-  --shadow: 0 4px 14px rgba(0, 0, 0, 0.25); --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.18);
+  --radius-xs: 6px; --radius-sm: 8px; --radius: 12px; --radius-lg: 16px;
+  --control-h: 32px; --control-h-sm: 28px; --sidebar-w: 216px;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28); --shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
   --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
-  --shadow-drawer: -8px 0 28px rgba(0, 0, 0, 0.28);
-  --scrim: rgba(8, 9, 12, 0.58);
-  --surface-soft: rgba(255, 255, 255, 0.04); --surface-hover: rgba(255, 255, 255, 0.07);
-  --line-soft: rgba(255, 255, 255, 0.08); --line-strong: rgba(255, 255, 255, 0.14);
-  --tile-bg: rgba(255, 255, 255, 0.035);
+  --shadow-drawer: -10px 0 32px rgba(0, 0, 0, 0.34); --scrim: rgba(8, 9, 12, 0.6);
+  --surface-soft: rgba(255, 255, 255, 0.04); --surface-hover: rgba(255, 255, 255, 0.075);
+  --line-soft: rgba(255, 255, 255, 0.075); --line-strong: rgba(255, 255, 255, 0.14);
+  --tile-bg: rgba(255, 255, 255, 0.045);
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ring: 0 0 0 3px rgba(59, 130, 246, 0.32);
   --banner-offset: 0px;
   color-scheme: dark;
-  --border: var(--line); --bg-card: var(--bg2); --text-dim: var(--fg3);
 }
 @media (prefers-color-scheme: light) {
   :root {
     color-scheme: light;
-    --bg: #f5f6fa; --bg2: #ffffff; --bg3: #edf0f6; --bg-card-hover: #fafbfe;
-    --line: #e2e5ee; --line-light: #cbcfdd; --fg: #18191f; --fg2: #585c6d; --fg3: #64687a;
+    --bg: #f3f4f8; --bg2: #ffffff; --bg3: #eef0f5; --bg-card-hover: #f8f9fc; --ctl-hover: #e3e6ee; --seg-thumb: #ffffff;
+    --line: #e1e4ec; --line-light: #c9cedb; --fg: #17181d; --fg2: #555a6b; --fg3: #6b7083;
     --acc: #2563eb; --acc-hover: #1d4ed8; --acc-subtle: rgba(37, 99, 235, 0.08);
     --ok: #059669; --ok-subtle: rgba(5, 150, 105, 0.08);
-    --warn: #d97706; --warn-subtle: rgba(217, 119, 6, 0.08);
+    --warn: #b45309; --warn-subtle: rgba(217, 119, 6, 0.09);
     --err: #dc2626; --err-subtle: rgba(220, 38, 38, 0.08);
-    --shadow: 0 4px 14px rgba(0, 0, 0, 0.06); --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.04);
-    --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.06) inset;
-    --shadow-drawer: -8px 0 28px rgba(15, 23, 42, 0.12);
-    --scrim: rgba(15, 23, 42, 0.38);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06); --shadow: 0 6px 18px rgba(15, 23, 42, 0.09);
+    --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.05) inset;
+    --shadow-drawer: -10px 0 32px rgba(15, 23, 42, 0.14); --scrim: rgba(15, 23, 42, 0.4);
     --ring: 0 0 0 3px rgba(37, 99, 235, 0.24);
-    --surface-soft: rgba(15, 23, 42, 0.035); --surface-hover: rgba(15, 23, 42, 0.06);
-    --line-soft: rgba(15, 23, 42, 0.075); --line-strong: rgba(15, 23, 42, 0.13); --tile-bg: #f4f6fb;
+    --surface-soft: rgba(15, 23, 42, 0.035); --surface-hover: rgba(15, 23, 42, 0.065);
+    --line-soft: rgba(15, 23, 42, 0.08); --line-strong: rgba(15, 23, 42, 0.14); --tile-bg: #f4f6fb;
   }
 }
-@supports (color: color-mix(in srgb, red 50%, blue)) {
-  :root { --ring: 0 0 0 3px color-mix(in srgb, var(--acc) 30%, transparent); }
-}
+@supports (color: color-mix(in srgb, red 50%, blue)) { :root { --ring: 0 0 0 3px color-mix(in srgb, var(--acc) 30%, transparent); } }
 .hidden { display: none !important; }
-.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 html.has-version-banner { --banner-offset: 44px; }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; scrollbar-color: var(--line-light) transparent; scrollbar-width: thin; }
@@ -56,21 +52,20 @@ p { text-wrap: pretty; }
 a { color: var(--acc); text-decoration: none; }
 a:hover { text-decoration: underline; text-underline-offset: 3px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
-.app { display: grid; grid-template-columns: 216px minmax(0, 1fr); min-height: 100vh; }
-.sidebar { position: sticky; top: var(--banner-offset); height: calc(100vh - var(--banner-offset)); display: flex; flex-direction: column; padding: 16px 12px; background: var(--bg2); border-right: 1px solid var(--line); overflow-y: auto; }
+.app { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); min-height: 100vh; }
+@media (min-width: 721px) { html.embedded .app { grid-template-columns: 200px minmax(0, 1fr); } }
+.sidebar { position: sticky; top: var(--banner-offset); height: calc(100vh - var(--banner-offset)); display: flex; flex-direction: column; padding: 16px 12px 12px; background: var(--bg2); border-right: 1px solid var(--line); overflow-y: auto; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 14px; }
 .brand img { width: 30px; height: 30px; border-radius: 8px; display: block; }
 .brand h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
 html.embedded .brand { display: none; }
 .sidebar nav, #nav-groups { display: flex; flex-direction: column; gap: 2px; }
-.nav-label { font-size: 11px; font-weight: 600; color: var(--fg3); padding: 14px 10px 5px; }
-.nav-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg2); font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; transition: background-color .15s ease, color .15s ease, transform .15s var(--ease-out); }
+.nav-label { font-size: 11px; font-weight: 600; color: var(--fg3); padding: 14px 10px 5px; letter-spacing: .2px; }
+.nav-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg2); font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; transition: background-color .15s ease, color .15s ease, box-shadow .15s ease, transform .15s var(--ease-out); }
 .nav-item:hover { background: var(--surface-hover); color: var(--fg); }
-.nav-item[aria-current="page"] { background: var(--acc-subtle); color: var(--acc); font-weight: 600; }
+.nav-item[aria-current="page"] { background: var(--acc-subtle); color: var(--acc); font-weight: 600; box-shadow: inset 2px 0 0 var(--acc); }
 .nav-item:active { transform: scale(.985); }
 .nav-item svg { flex-shrink: 0; }
-.sidebar-foot { margin-top: auto; display: flex; align-items: center; gap: 8px; padding: 12px 8px 0; border-top: 1px solid var(--line); }
+.sidebar-foot { margin-top: auto; display: flex; align-items: center; gap: 8px; padding: 12px 6px 0; border-top: 1px solid var(--line); }
 .sidebar-foot .ver { font-size: 12px; color: var(--fg3); font-family: var(--font-mono); }
-.icon-btn { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--fg2); cursor: pointer; }
-.icon-btn:hover { color: var(--fg); background: var(--bg3); }
 .spacer { flex: 1; }

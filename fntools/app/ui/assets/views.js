@@ -19,8 +19,8 @@ function renderOverview() {
       ? `<button class="btn btn-sm" data-act="${esc(pr.act)}" data-id="${esc(p.meta.id)}">${esc(ui.title || p.meta.name)}：${esc(pr.label)}</button>` : '';
   }).join('');
   const embyOn = Boolean(CONFIG.emby_url && CONFIG.emby_token_set) || PATCHES.some(p => ['emby-poster-sync', 'library-cover-sync'].includes(p.meta.id) && patchEnabled(p));
-  const kpi = (label, id, value) => `<div class="ov-kpi"><span class="ov-kpi__label">${label}</span><span class="ov-kpi__value" id="${id}">${value}</span></div>`;
-  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="panel ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`)}${kpi('Emby 连接', 'ov-emby', embyOn ? '检测中…' : '未配置')}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>')}</div><div class="ov-actions"><span class="ov-actions__label">常用操作</span>${quick}<button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button></div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
+  const kpi = (label, id, value, ic) => `<div class="ov-kpi"><span class="ov-kpi__label">${icon(ic, 15)}${label}</span><span class="ov-kpi__value" id="${id}">${value}</span></div>`;
+  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="panel ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check')}${kpi('Emby 连接', 'ov-emby', embyOn ? '检测中…' : '未配置', 'film')}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield')}</div><div class="ov-actions"><span class="ov-actions__label">常用操作</span>${quick}<button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button></div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
   const live = () => seq === overviewSeq && currentView === 'home';
   const setKpi = (id, text, cls, title = '') => {
     const el = live() && $(id);
@@ -125,10 +125,10 @@ async function loadBackups() {
   if (seq !== backupsReqSeq) return;
   const nameOf = (id) => (PATCHES.find(p => p.meta.id === id)?.meta.name) || id;
   const rows = (res.backups || []).map(b => `<tr>
-    <td class="muted nowrap cell-mono" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
-    <td><b>${esc(nameOf(b.patch_id))}</b></td><td class="muted nowrap">${esc(b.created_at)}</td>
-    <td class="nowrap">${esc(b.items)} 项</td><td class="nowrap">${backupStatus(b)}</td>
-    <td class="nowrap"><div class="cell-actions">${b.reverted ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button class="btn btn-sm ghost" disabled title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：停用该功能或先回滚后才能删除">删除</button>` : `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></td>
+    <td class="muted nowrap cell-mono" data-label="编号" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
+    <td data-label="功能"><b>${esc(nameOf(b.patch_id))}</b></td><td class="muted nowrap" data-label="创建时间">${esc(b.created_at)}</td>
+    <td class="nowrap" data-label="项数">${esc(b.items)} 项</td><td class="nowrap" data-label="状态">${backupStatus(b)}</td>
+    <td class="nowrap" data-label="操作"><div class="cell-actions">${b.reverted ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button class="btn btn-sm ghost" disabled title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：停用该功能或先回滚后才能删除">删除</button>` : `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></td>
   </tr>`).join('');
   $('#backup-body').innerHTML = rows || '<tr><td colspan="6"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></td></tr>';
 }
@@ -144,17 +144,18 @@ const LOG_RE = /^\[([\d\-: ]+)\]\s*\[(\w+)\]\s*(?:\[([^\]]+)\])?\s*([\s\S]*)$/;
 function renderLogs(lines) {
   const view = $('#log-view');
   if (!lines.length) { view.innerHTML = '<div class="log-empty">暂无日志</div>'; return; }
-  const filter = (view.dataset.filter || '').toUpperCase(), rows = [];
+  const filter = (view.dataset.filter || '').toUpperCase(), q = (view.dataset.q || '').trim().toLowerCase(), rows = [];
   for (const raw of lines) {
     const m = LOG_RE.exec(String(raw).trim());
     let time = '', level = 'INFO', tag = '', msg = String(raw);
     if (m) { time = m[1]; level = (m[2] || 'INFO').toUpperCase(); tag = m[3] || ''; msg = m[4] || ''; }
     const kind = level === 'WARN' ? 'WARNING' : level;
     if (filter && kind !== filter) continue;
+    if (q && !String(raw).toLowerCase().includes(q)) continue;
     const cls = ({ ERROR: 'err', WARNING: 'warn', INFO: 'info', DEBUG: 'dbg' })[kind] || 'dbg';
-    rows.push(`<div class="log-row ${cls}"><span class="log-time" title="${esc(time)}">${esc(time.slice(11) || time)}</span><span class="log-lv">${esc(kind === 'WARNING' ? 'WARN' : kind)}</span><span class="log-msg">${tag ? '<span class="log-tag">' + esc(tag) + '</span>' : ''}${highlightLog(esc(msg))}</span></div>`);
+    rows.push(`<div class="log-row ${cls}"><span class="log-time" title="${esc(time)}">${esc(time.slice(11) || time)}</span><span class="log-lv">${esc(kind === 'WARNING' ? 'WARN' : kind)}</span><span class="log-msg">${tag ? '<span class="log-tag">' + esc(tag) + '</span>' : ''}${markKeyword(highlightLog(esc(msg)), q)}</span></div>`);
   }
-  view.innerHTML = rows.join('') || `<div class="log-empty">${filter ? `最近 300 行内没有 ${esc(filter)} 级别日志` : '当前筛选下没有日志'}</div>`;
+  view.innerHTML = rows.join('') || `<div class="log-empty">${filter && q ? '当前筛选条件下没有匹配的日志' : filter ? `最近 300 行内没有 ${esc(filter)} 级别日志` : '没有包含该关键词的日志'}</div>`;
   view.scrollTop = 0;
 }
 
@@ -165,6 +166,12 @@ function highlightLog(text) {
     .replace(/(&quot;\s+)(200|204|304)\b/g, '$1<b class="log-hl ok">$2</b>')
     .replace(/(失败|错误|异常|未找到|不支持)/g, '<b class="log-hl err">$1</b>')
     .replace(/(已启用|已生效|已启动|已停止|成功|就绪)/g, '<b class="log-hl ok">$1</b>');
+}
+
+function markKeyword(html, q) {
+  if (!q) return html;
+  const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  return html.split(/(&(?:#\d+|#x[\da-fA-F]+|[a-zA-Z]+);|<[^>]+>)/).map((seg, i) => i % 2 ? seg : seg.replace(re, m => `<mark class="log-mark">${m}</mark>`)).join('');
 }
 
 async function loadEnv() {
@@ -183,6 +190,7 @@ window.addEventListener('beforeunload', (e) => { if (configDirty) { e.preventDef
 
 document.addEventListener('input', (e) => {
   if (e.target.closest('#tab-config')) setConfigDirty(true);
+  if (e.target.matches?.('#patch-list [data-fk]')) e.target.dataset.draft = '1';
   const input = e.target.closest('input[data-k], input[data-fk]');
   if (input && SECRET_FIELDS.has(input.dataset.k || input.dataset.fk) && input.value !== '') delete input.dataset.cleared;
 });
@@ -197,7 +205,7 @@ document.addEventListener('click', async (e) => {
   if (clearSecretBtn) {
     const input = clearSecretBtn.closest('.secret-input-wrap')?.querySelector('input');
     if (input) {
-      input.value = ''; input.dataset.cleared = '1'; setConfigDirty(true);
+      input.value = ''; input.dataset.cleared = '1'; input.dataset.draft = '1'; setConfigDirty(true);
       input.placeholder = '已标记清除，保存后生效'; clearSecretBtn.classList.add('hidden'); input.focus();
     }
     return;
@@ -402,6 +410,7 @@ document.addEventListener('click', async (e) => {
         if (!r.ok) throw new Error(r.error || '保存失败');
         CONFIG = r.config || { ...CONFIG, ...body };
         row.querySelectorAll('[data-secret]').forEach(syncSecretInput);
+        row.querySelectorAll('[data-fk]').forEach(el => { delete el.dataset.draft; });
         if (PATCHES.find(x => x.meta.id === pid)?.status?.enabled) {
           const res = await api(`/api/patches/${pid}/enable`, { method: 'POST', body: {} });
           if (!res.ok) throw new Error(res.message || '重新应用失败');
@@ -433,6 +442,7 @@ function musicWebOrigin() {
 }
 
 document.addEventListener('change', async (e) => {
+  if (e.target.matches?.('#patch-list [data-fk]')) e.target.dataset.draft = '1';
   const toggle = e.target.closest('[data-act="toggle"]');
   if (!toggle) return;
   const pid = toggle.dataset.id, wantEnable = toggle.checked, confirmRule = FEATURE_UI[pid]?.confirmToggle;
@@ -547,3 +557,6 @@ $('#log-filters').onclick = (e) => {
   $('#log-view').dataset.filter = chip.dataset.level || '';
   renderLogs(lastLogLines);
 };
+const logQuery = $('#log-q'), applyLogQuery = (v) => { $('#log-view').dataset.q = v; renderLogs(lastLogLines); };
+logQuery.oninput = (e) => applyLogQuery(e.target.value);
+$('#log-q-clear').onclick = () => { logQuery.value = ''; applyLogQuery(''); logQuery.focus(); };

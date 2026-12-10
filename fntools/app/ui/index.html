@@ -6,9 +6,9 @@
 <title>飞牛工具箱</title>
 <link rel="icon" href="images/logo.svg" type="image/svg+xml">
 <style>
-:root { --bg:#121316; --fg:#f1f2f6; --fg2:#a5a9b8; --acc:#3b82f6; --warn:#f59e0b; --line-light:#3e4252; }
+:root { --bg:#101114; --fg:#f2f3f7; --fg2:#a9adbb; --acc:#3b82f6; --warn:#f59e0b; --line-light:#3a3e4b; }
 @media (prefers-color-scheme: light) {
-  :root { --bg:#f5f6fa; --fg:#18191f; --fg2:#585c6d; --acc:#2563eb; --warn:#d97706; --line-light:#cbcfdd; }
+  :root { --bg:#f3f4f8; --fg:#17181d; --fg2:#555a6b; --acc:#2563eb; --warn:#b45309; --line-light:#c9cedb; }
 }
 .hidden { display:none !important; }
 #boot-mask { position:fixed; inset:0; z-index:99999; display:flex; align-items:center; justify-content:center; background:var(--bg); }
@@ -23,9 +23,9 @@
 </style>
 <link rel="stylesheet" href="/assets/tokens.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/layout.css?v=__ASSET_V__">
-<link rel="stylesheet" href="/assets/workbench.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/components.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/pages.css?v=__ASSET_V__">
+<link rel="stylesheet" href="/assets/workbench.css?v=__ASSET_V__">
 </head>
 <body>
 <div id="boot-mask" class="is-loading">
@@ -51,7 +51,7 @@
   </nav>
   <div class="sidebar-foot">
     <span class="ver" id="ver">加载中...</span>
-    <button type="button" class="icon-btn" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
+    <button type="button" class="btn icon-only ghost" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
   </div>
 </aside>
 <main>
@@ -63,31 +63,32 @@
     <header class="ic-topbar">
       <div class="ic-topbar-left">
         <h2 class="ic-topbar-title">图标</h2>
-        <div class="ic-seg" role="tablist" aria-label="图标分类">
+        <div class="seg" role="tablist" aria-label="图标分类">
           <button type="button" role="tab" data-wb-tab="images" aria-selected="true">镜像</button>
-          <button type="button" role="tab" data-wb-tab="containers" aria-selected="false">容器</button>
-          <button type="button" role="tab" data-wb-tab="compose" aria-selected="false">Compose</button>
-          <button type="button" role="tab" data-wb-tab="apps" aria-selected="false">系统应用</button>
+          <button type="button" role="tab" data-wb-tab="containers" aria-selected="false" tabindex="-1">容器</button>
+          <button type="button" role="tab" data-wb-tab="compose" aria-selected="false" tabindex="-1">Compose</button>
+          <button type="button" role="tab" data-wb-tab="apps" aria-selected="false" tabindex="-1">系统应用</button>
         </div>
       </div>
       <div class="ic-topbar-right">
-        <button type="button" class="ic-btn" id="wb-auto-detect" title="扫描未设图的自建容器，自动读取 LABEL 或网页图标">识别自建</button>
-        <button type="button" class="ic-btn primary" id="wb-auto">自动匹配</button>
-        <button type="button" class="ic-btn icon-only" id="wb-settings-btn" title="功能开关、离线缓存与目录设置" aria-label="图标设置与开关">
+        <button type="button" class="btn" id="wb-auto-detect" title="扫描未设图的自建容器，自动读取 LABEL 或网页图标">识别自建</button>
+        <button type="button" class="btn primary" id="wb-auto">自动匹配</button>
+        <button type="button" class="btn icon-only" id="wb-settings-btn" title="功能开关、离线缓存与目录设置" aria-label="图标设置与开关">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.09a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span class="ic-dot-ind hidden" id="wb-gear-dot"></span>
         </button>
       </div>
     </header>
+    <div id="wb-progress" class="wb-progress hidden" role="status" aria-live="polite"><span class="wb-progress__text" id="wb-progress-text"></span><progress class="wb-progress__bar" id="wb-progress-bar" value="0" max="1"></progress></div>
     <div id="wb-alert" class="ic-notice hidden"></div>
     <div class="ic-workspace">
       <div class="ic-pane-left" id="wb-pane-left">
         <div class="ic-left-search">
-          <div class="ic-input-wrap">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-            <input type="text" id="wb-list-search" class="ic-quiet-input" placeholder="筛选镜像…" aria-label="筛选目标列表">
+          <div class="field-search" data-icon="search" data-icon-size="15">
+            <input type="text" id="wb-list-search" placeholder="筛选镜像…" aria-label="筛选目标列表">
+            <button type="button" class="field-clear" id="wb-list-clear" aria-label="清除筛选">×</button>
           </div>
-          <button type="button" class="ic-btn icon-only subtle" id="wb-filter-btn" title="筛选与批量选择" aria-label="筛选与批量选择" aria-expanded="false">
+          <button type="button" class="btn icon-only ghost" id="wb-filter-btn" title="筛选与批量选择" aria-label="筛选与批量选择" aria-expanded="false">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
             <span class="ic-dot-ind acc hidden" id="wb-filter-dot"></span>
           </button>
@@ -104,31 +105,31 @@
         <div id="wb-list" class="ic-target-scroll"><div class="ic-empty-note">加载中…</div></div>
         <div id="wb-batch-float" class="ic-batch-float hidden">
           <span id="wb-batch-count">已选 0 项</span>
-          <button type="button" class="ic-btn sm subtle" id="wb-batch-cancel">取消</button>
+          <button type="button" class="btn btn-sm ghost" id="wb-batch-cancel">取消</button>
         </div>
       </div>
       <div class="ic-pane-right">
         <div id="wb-target" class="ic-target-head"><div class="ic-target-text"><p>请在左侧选择目标</p></div></div>
         <div class="ic-picker-bar">
           <div class="ic-picker-left">
-            <div class="ic-input-wrap">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-              <input type="text" id="wb-lib-search" class="ic-quiet-input" placeholder="搜索图标（中英文，如 emby / 下载）" aria-label="搜索图标库">
+            <div class="field-search" data-icon="search" data-icon-size="15">
+              <input type="text" id="wb-lib-search" placeholder="搜索图标（中英文，如 emby / 下载）" aria-label="搜索图标库">
+              <button type="button" class="field-clear" id="wb-lib-clear" aria-label="清除搜索">×</button>
             </div>
-            <div class="ic-seg" role="tablist" aria-label="图标来源">
+            <div class="seg" role="tablist" aria-label="图标来源">
               <button type="button" role="tab" data-wb-src="hd" aria-selected="true">高清库</button>
-              <button type="button" role="tab" data-wb-src="selfhst" aria-selected="false">Selfh.st</button>
-              <button type="button" role="tab" data-wb-src="dash" aria-selected="false">极简库</button>
-              <button type="button" role="tab" data-wb-src="local" aria-selected="false">本地</button>
-              <button type="button" role="tab" data-wb-src="used" aria-selected="false">已用</button>
+              <button type="button" role="tab" data-wb-src="selfhst" aria-selected="false" tabindex="-1">Selfh.st</button>
+              <button type="button" role="tab" data-wb-src="dash" aria-selected="false" tabindex="-1">极简库</button>
+              <button type="button" role="tab" data-wb-src="local" aria-selected="false" tabindex="-1">本地</button>
+              <button type="button" role="tab" data-wb-src="used" aria-selected="false" tabindex="-1">已用</button>
             </div>
           </div>
-          <button type="button" class="ic-btn sm" id="wb-toggle-import">上传 / 直链</button>
+          <button type="button" class="btn btn-sm" id="wb-toggle-import">上传 / 直链</button>
         </div>
         <div id="wb-import-drawer" class="ic-import-drawer hidden">
-          <label class="ic-btn sm">选择 PNG<input type="file" id="wb-lib-upload" accept="image/png" class="sr-only"></label>
+          <label class="btn btn-sm">选择 PNG<input type="file" id="wb-lib-upload" accept="image/png" class="sr-only"></label>
           <input type="text" id="wb-lib-url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链（切换目标保留）" aria-label="PNG 图标直链地址">
-          <button type="button" class="ic-btn sm primary" id="wb-lib-url-apply">应用</button>
+          <button type="button" class="btn btn-sm primary" id="wb-lib-url-apply">应用</button>
         </div>
         <div id="wb-grid-scroll" class="ic-grid-scroll">
           <div id="wb-probe-wrap" class="hidden"><div class="ic-section-label" id="wb-probe-label">从容器探测到的图标</div><div id="wb-probe-row" class="ic-rec-row"></div></div>
@@ -139,9 +140,9 @@
         <footer class="ic-pager-foot">
           <span id="wb-lib-summary"></span>
           <div class="ic-pager-btns">
-            <button type="button" class="ic-btn sm subtle" id="wb-lib-prev">上一页</button>
+            <button type="button" class="btn btn-sm ghost" id="wb-lib-prev">上一页</button>
             <span id="wb-lib-page"></span>
-            <button type="button" class="ic-btn sm subtle" id="wb-lib-next">下一页</button>
+            <button type="button" class="btn btn-sm ghost" id="wb-lib-next">下一页</button>
           </div>
         </footer>
       </div>
@@ -216,11 +217,15 @@
     <div class="page-head"><h2>日志</h2><div class="page-sub">仅显示最近 300 行。</div></div>
     <div class="toolbar">
       <select id="log-type" aria-label="日志类型"><option value="app">应用服务日志</option><option value="audit">安全审计日志</option></select>
-      <div class="log-filters" id="log-filters">
-        <button class="log-chip active" data-level="">全部</button>
-        <button class="log-chip err" data-level="ERROR">错误</button>
-        <button class="log-chip warn" data-level="WARNING">警告</button>
-        <button class="log-chip info" data-level="INFO">信息</button>
+      <div class="seg" id="log-filters" role="group" aria-label="日志级别">
+        <button type="button" class="log-chip active" data-level="">全部</button>
+        <button type="button" class="log-chip err" data-level="ERROR">错误</button>
+        <button type="button" class="log-chip warn" data-level="WARNING">警告</button>
+        <button type="button" class="log-chip info" data-level="INFO">信息</button>
+      </div>
+      <div class="field-search" data-icon="search" data-icon-size="15">
+        <input type="text" id="log-q" placeholder="过滤关键词…" aria-label="按关键词过滤日志" autocomplete="off">
+        <button type="button" class="field-clear" id="log-q-clear" aria-label="清除关键词">×</button>
       </div>
       <span class="spacer"></span>
       <button class="btn" id="load-logs">刷新日志</button>
