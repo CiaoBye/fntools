@@ -85,16 +85,16 @@
         <div class="ic-left-search">
           <div class="ic-input-wrap">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-            <input type="text" id="wb-list-search" class="ic-quiet-input" placeholder="筛选镜像…">
+            <input type="text" id="wb-list-search" class="ic-quiet-input" placeholder="筛选镜像…" aria-label="筛选目标列表">
           </div>
           <button type="button" class="ic-btn icon-only subtle" id="wb-filter-btn" title="筛选与批量选择" aria-label="筛选与批量选择" aria-expanded="false">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
             <span class="ic-dot-ind acc hidden" id="wb-filter-dot"></span>
           </button>
-          <div class="ic-filter-pop hidden" id="wb-filter-pop" role="menu">
-            <button type="button" class="ic-pop-item" data-wb-filter="all" aria-checked="true"><span>全部</span><span>✓</span></button>
-            <button type="button" class="ic-pop-item" data-wb-filter="unset" aria-checked="false"><span>仅未设图</span><span></span></button>
-            <button type="button" class="ic-pop-item" data-wb-filter="custom" aria-checked="false"><span>仅已替换</span><span></span></button>
+          <div class="ic-filter-pop hidden" id="wb-filter-pop" role="group" aria-label="筛选与批量选项">
+            <button type="button" class="ic-pop-item" data-wb-filter="all" aria-pressed="true"><span>全部</span><span>✓</span></button>
+            <button type="button" class="ic-pop-item" data-wb-filter="unset" aria-pressed="false"><span>仅未设图</span><span></span></button>
+            <button type="button" class="ic-pop-item" data-wb-filter="custom" aria-pressed="false"><span>仅已替换</span><span></span></button>
             <div class="ic-pop-sep" id="wb-dangling-sep"></div>
             <label class="ic-pop-check" id="wb-dangling-wrap" title="显示无标签的悬空旧镜像"><span id="wb-dangling-label">显示无标签镜像</span><input type="checkbox" id="wb-toggle-dangling"></label>
             <div class="ic-pop-sep"></div>
@@ -113,7 +113,7 @@
           <div class="ic-picker-left">
             <div class="ic-input-wrap">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-              <input type="text" id="wb-lib-search" class="ic-quiet-input" placeholder="搜索图标（中英文，如 emby / 下载）">
+              <input type="text" id="wb-lib-search" class="ic-quiet-input" placeholder="搜索图标（中英文，如 emby / 下载）" aria-label="搜索图标库">
             </div>
             <div class="ic-seg" role="tablist" aria-label="图标来源">
               <button type="button" role="tab" data-wb-src="hd" aria-selected="true">高清库</button>
@@ -126,8 +126,8 @@
           <button type="button" class="ic-btn sm" id="wb-toggle-import">上传 / 直链</button>
         </div>
         <div id="wb-import-drawer" class="ic-import-drawer hidden">
-          <label class="ic-btn sm">选择 PNG<input type="file" id="wb-lib-upload" accept="image/png" class="hidden"></label>
-          <input type="text" id="wb-lib-url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链（切换目标保留）">
+          <label class="ic-btn sm">选择 PNG<input type="file" id="wb-lib-upload" accept="image/png" class="sr-only"></label>
+          <input type="text" id="wb-lib-url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链（切换目标保留）" aria-label="PNG 图标直链地址">
           <button type="button" class="ic-btn sm primary" id="wb-lib-url-apply">应用</button>
         </div>
         <div id="wb-grid-scroll" class="ic-grid-scroll">
@@ -154,7 +154,7 @@
     </div>
     <div class="recommend-banner hidden" id="recommend-banner">
       <span>还没有开启任何功能。推荐功能都可以随时关闭并还原。</span>
-      <button class="btn btn-sm primary" id="btn-enable-recommended">开启推荐功能</button>
+      <button class="btn btn-sm primary" id="btn-enable-recommended" data-act="enable-recommended">开启推荐功能</button>
     </div>
     <div id="patch-list"></div>
   </section>
@@ -229,7 +229,7 @@
   </section>
 </main>
 </div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="false"></div>
 <script defer src="/assets/core.js?v=__ASSET_V__"></script>
 <script defer src="/assets/patches.js?v=__ASSET_V__"></script>
 <script defer src="/assets/views.js?v=__ASSET_V__"></script>

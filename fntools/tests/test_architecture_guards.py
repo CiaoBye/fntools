@@ -523,7 +523,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
     def test_ui_inline_styles_only_shrink(self) -> None:
         """静态样式一律写进 CSS 类；index.html 与各脚本禁止新增内联 style，图标工作台的存量棘轮只减不增。"""
         pattern = re.compile(r'style="|\.style\.|cssText')
-        ceilings = {"index.html": 0, "assets/icon-workbench.js": 15}
+        ceilings = {"index.html": 0, "assets/icon-workbench.js": 0}
         targets = [UI_DIR / "index.html", *sorted(ASSETS_DIR.glob("*.js"))]
         violations = []
         for path in targets:

@@ -27,6 +27,7 @@ function showVersionBanner(runningVersion, codeVersion, state) {
     bar.className = 'version-banner';
     document.body.insertBefore(bar, document.body.firstChild);
   }
+  document.documentElement.classList.add('has-version-banner');
   const html = auto
     ? `<span>正在自动应用新版本 <b>v${esc(codeVersion)}</b>…</span><span class="muted">服务重启期间无需操作，恢复后页面会自动刷新。</span>`
     : `<span>已安装新版本 <b>v${esc(codeVersion)}</b>，但服务仍在运行 v${esc(runningVersion)}。</span><span class="muted">自动重启未生效，可点右侧按钮手动重启。</span><button class="btn primary btn-sm" id="version-restart-btn">立即重启服务</button>`;
@@ -55,7 +56,7 @@ async function manualRestart(btn, codeVersion) {
   if (!await restartAndWait(btn, codeVersion)) toast('重启后版本仍未切换，请到应用中心停用再启用一次', 'err');
 }
 
-function hideVersionBanner() { $('#version-banner')?.remove(); }
+function hideVersionBanner() { $('#version-banner')?.remove(); document.documentElement.classList.remove('has-version-banner'); }
 
 function startVersionWatch() {
   clearInterval(versionTimer);
@@ -89,7 +90,7 @@ async function boot() {
   bootRunning = true;
   let ok = false, reason = '';
   try {
-    const [config, patches] = await Promise.all([api('/api/config'), api('/api/patches'), loadEnv()]);
+    const [config, patches] = await Promise.all([api('/api/config'), api('/api/patches'), loadEnv().catch(() => {})]);
     CONFIG = config;
     renderConfigForm();
     await loadPatches(patches);

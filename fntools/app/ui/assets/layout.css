@@ -11,16 +11,9 @@ main > section:not(.hidden) { animation: view-in .22s var(--ease-out); }
 .card { background: var(--bg2); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; margin-bottom: 16px; box-shadow: var(--shadow-sm); transition: border-color .2s, box-shadow .2s, transform .2s; }
 .card h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
 .card h2 .icon { font-size: 18px; }
-.card.highlight { animation: flashHighlight 1.6s ease; }
-@keyframes flashHighlight { 0%, 100% { border-color: var(--line); } 30%, 70% { border-color: var(--acc); box-shadow: 0 0 14px var(--acc-subtle); } }
 .patch-desc { color: var(--fg2); font-size: 13px; line-height: 1.5; margin-bottom: 4px; flex-grow: 1; }
-button.btn.primary-ghost { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 42%, transparent); background: var(--acc-subtle); font-weight: 500; }
-button.btn.primary-ghost:hover { background: color-mix(in srgb, var(--acc) 18%, transparent); border-color: var(--acc); }
-.fn-drawer-scrim { position: fixed; inset: 0; z-index: 999; display: flex; justify-content: flex-end; background: rgba(0, 0, 0, .5); animation: fn-fade .15s ease-out; }
-.fn-drawer { width: min(1060px, 96vw); height: 100vh; max-width: none; margin: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0; border-radius: var(--radius) 0 0 var(--radius); border-width: 0 0 0 1px; box-shadow: -8px 0 28px rgba(0, 0, 0, .25); animation: fn-slide .2s ease-out; }
-.seg-tabs { display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
-.seg-tabs button { border: 0; background: transparent; color: var(--fg2); font: inherit; font-size: 12.5px; padding: 4px 12px; border-radius: 6px; cursor: pointer; font-weight: 500; }
-.seg-tabs button:hover { color: var(--fg); }
-.seg-tabs button[aria-selected="true"] { background: var(--acc-subtle); color: var(--acc); font-weight: 600; }
+.btn.primary-ghost { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 42%, transparent); background: var(--acc-subtle); font-weight: 500; }
+.btn.primary-ghost:hover { background: color-mix(in srgb, var(--acc) 18%, transparent); border-color: var(--acc); }
+.fn-drawer-scrim { position: fixed; inset: 0; z-index: 999; display: flex; justify-content: flex-end; background: var(--scrim); animation: fn-fade .15s ease-out; }
 .state-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--fg3); }
 .state-dot.on { background: var(--ok); }

@@ -49,9 +49,6 @@ tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover td { background: var(--surface-soft); }
 .cell-mono { font-family: var(--font-mono); font-size: 12px; }
 .cell-actions { display: flex; flex-wrap: nowrap; gap: 6px; }
-.kv { display: grid; grid-template-columns: 140px 1fr; gap: 8px 14px; font-size: 13px; }
-.kv dt { color: var(--fg3); font-weight: 500; }
-.kv dd { margin: 0; word-break: break-all; font-family: var(--font-mono); font-size: 12px; }
 .log { background: var(--bg2); border: 1px solid var(--line); border-radius: var(--radius); min-height: 240px; max-height: calc(100dvh - 230px); overflow: auto; margin: 0; font-family: var(--font-mono); font-size: 12px; box-shadow: var(--shadow-sm); }
 .log-empty { padding: 44px 20px; text-align: center; color: var(--fg3); font-size: 13px; font-family: inherit; }
 .log-row { display: grid; grid-template-columns: 62px 52px 1fr; gap: 10px; align-items: baseline; padding: 6px 14px; line-height: 1.55; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }

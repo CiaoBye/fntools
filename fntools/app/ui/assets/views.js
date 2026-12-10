@@ -4,7 +4,7 @@ function formatBackupDate(ts) {
   return m ? `${m[1]} ${m[2]}` : String(ts);
 }
 
-let overviewSeq = 0, navBooted = false, patchesReqSeq = 0, backupsReqSeq = 0, lastLogLines = [], MUSIC_WEB = null;
+let overviewSeq = 0, navBooted = false, patchesReqSeq = 0, backupsReqSeq = 0, lastLogLines = [], MUSIC_WEB = null, configDirty = false;
 
 function renderOverview() {
   const seq = ++overviewSeq, vis = visiblePatches(), enabled = vis.filter(patchEnabled), broken = vis.filter(p => rowState(p) === 'error');
@@ -12,7 +12,7 @@ function renderOverview() {
   const alerts = broken.map(p => `<div class="ov-alert">${icon('alert', 18)}<b>${esc(FEATURE_UI[p.meta.id]?.title || p.meta.name)} · 需处理</b><span>${esc(patchStatusText(p))}</span><button class="btn btn-sm" data-nav="logs">查看日志</button>${canReapply(p) ? `<button class="btn btn-sm primary" data-act="reapply" data-id="${esc(p.meta.id)}">预演并重新应用</button>` : `<button class="btn btn-sm primary" data-patch-open="${esc(p.meta.id)}" data-nav="group:${esc(patchGroupOf(p))}">去处理</button>`}</div>`).join('');
   const banner = broken.length ? '' : (enabled.length
     ? `<div class="ov-ok">${icon('check', 18)}所有已开启的功能运行正常</div>`
-    : `<div class="recommend-banner"><span>还没有开启任何功能。推荐功能都可以随时关闭并还原。</span><button class="btn btn-sm primary" id="btn-enable-recommended">开启推荐功能</button></div>`);
+    : `<div class="recommend-banner"><span>还没有开启任何功能。推荐功能都可以随时关闭并还原。</span><button class="btn btn-sm primary" data-act="enable-recommended">开启推荐功能</button></div>`);
   const quick = enabled.filter(p => p.status?.enabled && p.status?.available).map(p => {
     const ui = FEATURE_UI[p.meta.id] || {}, pr = typeof ui.primary === 'function' ? ui.primary(p) : ui.primary;
     return pr && !pr.act.endsWith('manage') && !pr.act.endsWith('open-web')
@@ -154,7 +154,7 @@ function renderLogs(lines) {
     const cls = ({ ERROR: 'err', WARNING: 'warn', INFO: 'info', DEBUG: 'dbg' })[kind] || 'dbg';
     rows.push(`<div class="log-row ${cls}"><span class="log-time" title="${esc(time)}">${esc(time.slice(11) || time)}</span><span class="log-lv">${esc(kind === 'WARNING' ? 'WARN' : kind)}</span><span class="log-msg">${tag ? '<span class="log-tag">' + esc(tag) + '</span>' : ''}${highlightLog(esc(msg))}</span></div>`);
   }
-  view.innerHTML = rows.join('') || '<div class="log-empty">当前筛选下没有日志</div>';
+  view.innerHTML = rows.join('') || `<div class="log-empty">${filter ? `最近 300 行内没有 ${esc(filter)} 级别日志` : '当前筛选下没有日志'}</div>`;
   view.scrollTop = 0;
 }
 
@@ -173,11 +173,13 @@ async function loadEnv() {
 }
 
 function setConfigDirty(dirty) {
+  configDirty = Boolean(dirty);
   const hint = $('#save-hint');
   if (!hint) return;
-  hint.classList.toggle('is-dirty', dirty);
-  hint.textContent = dirty ? '有未保存的修改' : '修改后点击保存生效';
+  hint.classList.toggle('is-dirty', configDirty);
+  hint.textContent = configDirty ? '有未保存的修改' : '修改后点击保存生效';
 }
+window.addEventListener('beforeunload', (e) => { if (configDirty) { e.preventDefault(); e.returnValue = ''; } });
 
 document.addEventListener('input', (e) => {
   if (e.target.closest('#tab-config')) setConfigDirty(true);
@@ -203,13 +205,19 @@ document.addEventListener('click', async (e) => {
   const navBtn = e.target.closest('[data-nav], [data-nav-link]');
   if (navBtn) {
     e.preventDefault();
+    const targetView = navBtn.dataset.nav || navBtn.dataset.navLink;
+    if (currentView === 'config' && configDirty && targetView !== 'config') {
+      const leave = await askConfirm({ title: '有未保存的设置', desc: '当前设置页有尚未保存的修改，离开后这些修改将丢失。', confirmText: '放弃修改并离开', cancelText: '留在设置' });
+      if (!leave) return;
+      renderConfigForm();
+    }
     const patchOpen = navBtn.dataset.patchOpen;
     if (patchOpen) {
       openRows.add(patchOpen);
       const tab = ({ 'docker-icon-manager': 'images', 'compose-icons': 'compose', 'fnos-app-icons': 'apps' })[patchOpen];
       if (tab) { openIconWorkbench(tab).catch(() => {}); return; }
     }
-    navigate(navBtn.dataset.nav || navBtn.dataset.navLink); return;
+    navigate(targetView); return;
   }
   const head = e.target.closest('.feature-head');
   if (head && (e.target.closest('[data-expand]') || !e.target.closest('button, label, input, select, a'))) {
@@ -224,7 +232,7 @@ document.addEventListener('click', async (e) => {
     if (chevron) { chevron.setAttribute('aria-expanded', String(!isOpen)); chevron.setAttribute('aria-label', `${!isOpen ? '收起' : '展开'}${pName}`); }
     return;
   }
-  const recBtn = e.target.closest('#btn-enable-recommended');
+  const recBtn = e.target.closest('[data-act="enable-recommended"], #btn-enable-recommended');
   if (recBtn) { enableRecommended(recBtn); return; }
   const pruneBtn = e.target.closest('#btn-prune-reverted');
   if (pruneBtn) {

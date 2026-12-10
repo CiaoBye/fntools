@@ -38,11 +38,13 @@ function renderDockerCacheProgress(st) {
   els.forEach(el => {
     if (st.running) {
       el.textContent = `下载中 ${st.done}/${st.total}（${st.total ? Math.round(st.done * 100 / st.total) : 0}%${st.failed ? ` · 失败 ${st.failed}` : ''}）`;
-      el.style.color = 'var(--acc)';
+      el.classList.add('ic-cache-running'); el.classList.remove('ic-cache-idle');
     } else if (total) {
       el.textContent = `已缓存 ${cached}/${total}${st.message ? ' · ' + st.message : ''}`;
-      el.style.color = 'var(--text-dim)';
-    } else el.textContent = '';
+      el.classList.remove('ic-cache-running'); el.classList.add('ic-cache-idle');
+    } else {
+      el.textContent = ''; el.classList.remove('ic-cache-running', 'ic-cache-idle');
+    }
   });
 }
 
@@ -170,7 +172,7 @@ function ensureIconWorkbench() {
     if (!(img instanceof HTMLImageElement)) return;
     const wrap = img.closest('.ic-t-thumb, .ic-target-preview');
     if (wrap) { wrap.classList.add('is-empty'); wrap.innerHTML = wrap.classList.contains('ic-target-preview') ? EMPTY_HERO_SVG : EMPTY_THUMB_SVG; return; }
-    img.style.opacity = '0.18';
+    img.classList.add('ic-img-broken');
   }, true);
 
   const visibleRows = () => {
@@ -247,12 +249,12 @@ function ensureIconWorkbench() {
     danglingLabelEl.textContent = `无标签镜像 (${danglingCount})`; danglingCbEl.checked = showDangling;
     filterPopEl.querySelectorAll('[data-wb-filter]').forEach(btn => {
       const on = btn.dataset.wbFilter === statusFilter;
-      btn.setAttribute('aria-checked', String(on)); btn.lastElementChild.textContent = on ? '✓' : '';
+      btn.setAttribute('aria-pressed', String(on)); btn.lastElementChild.textContent = on ? '✓' : '';
     });
     filterDotEl.classList.toggle('hidden', statusFilter === 'all' && !(showDangRow && showDangling));
   };
 
-  const mark = (cls, title) => `<span class="ic-state-mark ${cls}" title="${title}"></span>`;
+  const mark = (cls, title) => `<span class="ic-state-mark ${cls}" title="${title}" role="img" aria-label="${title}"></span>`;
   const rowMarkHtml = (it) => {
     if (it.kind === 'container') return it.custom ? mark('custom', '容器独立图标') : (it.imageIcon ? mark('inherited', '继承镜像图标') : '');
     if (it.kind === 'compose') return it.icon?.assigned ? mark('custom', '独立图标') : (it.icon?.inherited ? mark('inherited', '继承镜像图标') : '');
@@ -260,7 +262,21 @@ function ensureIconWorkbench() {
     return it.icon?.overridden ? mark('warn', '已被系统覆盖') : it.icon?.assigned ? mark('custom', '已替换') : it.icon?.external ? mark('ext', '外部已有图标') : '';
   };
 
-  const refreshSelectionViews = () => { renderList(); renderTargetHead(); renderRecommendations(); renderLibrary(); };
+  const syncListSelectionState = () => {
+    const cur = getCurrent();
+    paneLeftEl.classList.toggle('has-checks', selectedKeys.size > 0);
+    batchFloatEl.classList.toggle('hidden', selectedKeys.size === 0);
+    batchCountEl.textContent = `已选 ${selectedKeys.size} 项`;
+    listEl.querySelectorAll('.ic-t-row').forEach(row => {
+      const btn = row.querySelector('[data-key]'), cb = row.querySelector('[data-check-key]');
+      const key = btn?.dataset.key || '', active = Boolean(cur && cur.key === key), checked = selectedKeys.has(key);
+      row.classList.toggle('is-active', active);
+      row.classList.toggle('is-checked', checked);
+      if (btn) btn.setAttribute('aria-pressed', String(active));
+      if (cb && cb.checked !== checked) cb.checked = checked;
+    });
+  };
+  const refreshSelectionViews = () => { syncListSelectionState(); renderTargetHead(); renderRecommendations(); renderLibrary(); };
 
   const renderList = () => {
     renderFilterMenu();
@@ -269,14 +285,14 @@ function ensureIconWorkbench() {
     batchFloatEl.classList.toggle('hidden', selectedKeys.size === 0);
     batchCountEl.textContent = `已选 ${selectedKeys.size} 项`;
     if (!rows.length) {
-      listEl.innerHTML = `<div class="ic-empty-note">${listFilter || statusFilter !== 'all' ? '当前筛选下没有匹配项 <button type="button" class="ic-btn sm subtle" id="wb-reset-filter" style="margin-top:8px">重置筛选</button>' : '暂无项目'}</div>`;
+      listEl.innerHTML = `<div class="ic-empty-note">${listFilter || statusFilter !== 'all' ? '当前筛选下没有匹配项 <button type="button" class="ic-btn sm subtle ic-mt-sm" id="wb-reset-filter">重置筛选</button>' : '暂无项目'}</div>`;
       const resetBtn = listEl.querySelector('#wb-reset-filter');
       if (resetBtn) resetBtn.onclick = () => { listFilter = listSearchEl.value = ''; statusFilter = 'all'; renderList(); };
       return;
     }
     listEl.innerHTML = rows.map(it => {
       const active = cur && cur.key === it.key, checked = selectedKeys.has(it.key), url = itemThumbUrl(it);
-      const thumb = url ? `<div class="ic-t-thumb${it.icon?.external ? ' is-ext' : ''}"><img src="${url}" alt=""></div>` : `<div class="ic-t-thumb is-empty">${EMPTY_THUMB_SVG}</div>`;
+      const thumb = url ? `<div class="ic-t-thumb${it.icon?.external ? ' is-ext' : ''}"><img src="${url}" alt="" loading="lazy" decoding="async"></div>` : `<div class="ic-t-thumb is-empty">${EMPTY_THUMB_SVG}</div>`;
       const stateDot = it.kind === 'container' ? `<span class="state-dot ${it.state === 'running' ? 'on' : ''}" title="${esc(it.status || it.state || '')}"></span>` : '';
       return `<div class="ic-t-row${active ? ' is-active' : ''}${checked ? ' is-checked' : ''}"><input type="checkbox" class="ic-t-check" data-check-key="${esc(it.key)}" aria-label="勾选 ${esc(it.title)}"${checked ? ' checked' : ''}><button type="button" class="ic-t-btn" data-key="${esc(it.key)}" aria-pressed="${Boolean(active)}">${thumb}<div class="ic-t-meta"><div class="ic-t-name">${stateDot}<span class="txt">${esc(it.title)}</span></div><div class="ic-t-sub">${esc(it.subtitle || '')}</div></div>${rowMarkHtml(it)}</button></div>`;
     }).join('');
@@ -286,7 +302,7 @@ function ensureIconWorkbench() {
     listEl.querySelectorAll('[data-key]').forEach(btn => {
       btn.onclick = () => {
         setCurrent((itemsByTab[activeTab] || []).find(x => x.key === btn.dataset.key) || null);
-        renderList(); renderTargetHead(); renderLibrary(); loadRecommendations();
+        syncListSelectionState(); renderTargetHead(); renderLibrary(); loadRecommendations();
       };
     });
   };
@@ -465,6 +481,16 @@ function ensureIconWorkbench() {
     const snap = frozen || snapshotTargets(), targetTab = snap.tab, targets = snap.targets || [];
     if (!isPatchOn(targetTab)) { toast(`请先开启「${TAB_META[targetTab].patchName}」`, 'warn'); return; }
     if (!targets.length) { toast('请先在左侧选择目标', 'warn'); return; }
+    if (targets.length > 1) {
+      const ok = await askConfirm({
+        title: `批量替换 ${targets.length} 项图标`,
+        desc: `将把图标「${label}」应用到已勾选的 ${targets.length} 个目标。`,
+        list: targets.slice(0, 6).map(t => t.title || t.key),
+        note: targets.length > 6 ? `仅展示前 6 项，共 ${targets.length} 项。` : '',
+        confirmText: '确认替换',
+      });
+      if (!ok) return;
+    }
     applying = true;
     try {
       let okCount = 0, failCount = 0, lastErr = '', cachedReuse = null;
@@ -490,7 +516,7 @@ function ensureIconWorkbench() {
       libSectionLabelEl.textContent = '可复用图标';
       const needle = lib.q.trim().toLowerCase();
       const filtered = usedIcons.filter(it => !needle || (it.label || '').toLowerCase().includes(needle) || (it.name || '').toLowerCase().includes(needle) || (it.used_in || []).some(u => String(u).toLowerCase().includes(needle)));
-      if (!filtered.length) gridEl.innerHTML = `<div class="ic-empty-note" style="grid-column:1/-1">${usedIcons.length ? '没有匹配的已用图标' : '暂无已用图标'}</div>`;
+      if (!filtered.length) gridEl.innerHTML = `<div class="ic-empty-note ic-grid-span">${usedIcons.length ? '没有匹配的已用图标' : '暂无已用图标'}</div>`;
       else {
         gridEl.innerHTML = filtered.map((it, idx) => `<button type="button" class="ic-tile" data-used-idx="${idx}" title="${esc(it.used_in?.length ? `${it.label}（用于 ${it.used_in.join('、')}）` : it.label)}"><div class="ic-tile-box"><img src="/api/docker-icon?source=${encodeURIComponent(it.reuse_source)}&name=${encodeURIComponent(it.reuse_name)}${it.at ? '&v=' + encodeURIComponent(it.at) : ''}" alt="" loading="lazy"></div><span class="ic-tile-name">${esc(it.label)}</span></button>`).join('');
         gridEl.querySelectorAll('[data-used-idx]').forEach(btn => {
@@ -505,7 +531,7 @@ function ensureIconWorkbench() {
       prevBtn.disabled = nextBtn.disabled = true; return;
     }
     libSectionLabelEl.textContent = ({ hd: 'HD-Icons 高清圆角库', selfhst: 'Selfh.st 自托管超全库', dash: 'Dashboard Icons 极简库', local: '本地自备图标目录' })[lib.source] || '图标库';
-    if (!lib.items.length) gridEl.innerHTML = `<div class="ic-empty-note" style="grid-column:1/-1">${lib.source === 'local' ? '本地自备目录暂无 PNG 图标（可在右上角「设置 → 自备图标目录」放入自定义 PNG 后刷新）' : '没有找到图标'}</div>`;
+    if (!lib.items.length) gridEl.innerHTML = `<div class="ic-empty-note ic-grid-span">${lib.source === 'local' ? '本地自备目录暂无 PNG 图标（可在右上角「设置 → 自备图标目录」放入自定义 PNG 后刷新）' : '没有找到图标'}</div>`;
     else {
       gridEl.innerHTML = lib.items.map(it => `<button type="button" class="ic-tile${!selectedKeys.size && currentMatchesIcon(cur, it.source, it.name) ? ' is-current' : ''}" data-icon-item="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"><div class="ic-tile-box"><img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy"></div><span class="ic-tile-name">${esc(it.label)}</span></button>`).join('');
       gridEl.querySelectorAll('[data-icon-item]').forEach(btn => {
@@ -520,7 +546,7 @@ function ensureIconWorkbench() {
     libBooted = true;
     if (lib.source === 'used') { renderLibrary(); return; }
     const seq = ++libSeq;
-    gridEl.innerHTML = '<div class="ic-empty-note" style="grid-column:1/-1">加载图标库…</div>';
+    gridEl.innerHTML = '<div class="ic-empty-note ic-grid-span">加载图标库…</div>';
     try {
       const res = await api(`${DOCKER_PATCH}/library?q=${encodeURIComponent(lib.q)}&source=${encodeURIComponent(lib.source)}&page=${page}&limit=60`);
       if (seq !== libSeq || !section.isConnected) return;
@@ -623,7 +649,7 @@ function ensureIconWorkbench() {
     overlay.innerHTML = `<div class="card ic-settings-panel"><div class="ic-drawer-head"><h3>图标设置与开关</h3><button type="button" class="ic-btn sm subtle" id="ic-set-close" aria-label="关闭">✕</button></div><div class="ic-drawer-body"><div><div class="ic-set-title">功能开关</div>${engineDefs.map(d => {
       const p = PATCHES.find(x => x.meta.id === d.id), on = p ? patchEnabled(p) : false, canToggle = (p ? Boolean(p.status?.available) : true) || on;
       return `<div class="ic-switch-row"><div><strong>${esc(d.title)}</strong><span>${esc(p?.status?.message || d.desc)}</span></div><label class="switch" title="${on ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-ic-engine="${esc(d.id)}"${on ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div>`;
-    }).join('')}<div class="ic-switch-row"><div><strong>自动识别自建容器图标</strong><span>容器启动时自动读取 LABEL 或本机网页图标（PNG/ICO）并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" id="ic-auto-detect-cb"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row" style="margin-top:8px"><span style="font-size:12.5px;color:var(--fg2)">立即扫描当前未设图的运行中容器</span><button type="button" class="ic-btn sm" id="ic-auto-detect-now">立即扫描</button></div><div class="ic-switch-row" style="margin-top:8px"><div><strong>自动更新图标库索引</strong><span>每 7 天自动同步 HD-Icons / Selfh.st / Dashboard 最新图标列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" id="ic-index-auto-cb"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row" style="margin-top:8px"><span id="ic-index-status" style="font-size:12.5px;color:var(--fg2)">检查图标索引状态…</span><button type="button" class="ic-btn sm" id="ic-refresh-index">更新索引</button></div></div><div><div class="ic-set-title">离线缓存</div><div class="ic-cache-row"><span data-cache-progress style="font-size:12.5px;color:var(--fg2)">检查缓存状态…</span><button type="button" class="ic-btn sm" id="wb-lib-cache">下载图标库</button></div></div><div><div class="ic-set-title">自定义目录</div><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label><div style="display:flex;justify-content:flex-end"><button type="button" class="ic-btn sm primary" id="ic-dir-save">保存目录</button></div></div></div></div>`;
+    }).join('')}<div class="ic-switch-row"><div><strong>自动识别自建容器图标</strong><span>容器启动时自动读取 LABEL 或本机网页图标（PNG/ICO）并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" id="ic-auto-detect-cb"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span class="ic-sub-text">立即扫描当前未设图的运行中容器</span><button type="button" class="ic-btn sm" id="ic-auto-detect-now">立即扫描</button></div><div class="ic-switch-row ic-mt-sm"><div><strong>自动更新图标库索引</strong><span>每 7 天自动同步 HD-Icons / Selfh.st / Dashboard 最新图标列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" id="ic-index-auto-cb"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span id="ic-index-status" class="ic-sub-text">检查图标索引状态…</span><button type="button" class="ic-btn sm" id="ic-refresh-index">更新索引</button></div></div><div><div class="ic-set-title">离线缓存</div><div class="ic-cache-row"><span data-cache-progress class="ic-sub-text">检查缓存状态…</span><button type="button" class="ic-btn sm" id="wb-lib-cache">下载图标库</button></div></div><div><div class="ic-set-title">自定义目录</div><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label><div class="ic-dir-foot"><button type="button" class="ic-btn sm primary" id="ic-dir-save">保存目录</button></div></div></div></div>`;
     overlay.querySelector('#ic-set-close').onclick = setupDrawerModal(overlay, '图标设置与开关');
     overlay.querySelectorAll('[data-ic-engine]').forEach(cb => {
       cb.onchange = async () => {
@@ -711,6 +737,7 @@ function ensureIconWorkbench() {
   const closePop = () => { filterPopEl.classList.add('hidden'); filterBtn.setAttribute('aria-expanded', 'false'); };
   filterBtn.onclick = (e) => { e.stopPropagation(); filterBtn.setAttribute('aria-expanded', String(!filterPopEl.classList.toggle('hidden'))); };
   document.addEventListener('click', (e) => { if (!filterPopEl.classList.contains('hidden') && !filterPopEl.contains(e.target) && !filterBtn.contains(e.target)) closePop(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !filterPopEl.classList.contains('hidden')) { e.preventDefault(); closePop(); filterBtn.focus(); } });
   filterPopEl.querySelectorAll('[data-wb-filter]').forEach(btn => { btn.onclick = () => { statusFilter = btn.dataset.wbFilter; closePop(); renderList(); renderTargetHead(); }; });
   danglingCbEl.onchange = (e) => { showDangling = Boolean(e.target.checked); renderList(); };
   selAllBtn.onclick = () => { visibleRows().forEach(r => selectedKeys.add(r.key)); closePop(); refreshSelectionViews(); };

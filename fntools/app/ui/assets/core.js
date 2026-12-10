@@ -122,9 +122,26 @@ const api = async (path, opts = {}, retryAuth = true) => {
 };
 
 const toast = (msg, kind = '') => {
-  const el = mkEl('div', kind, msg);
-  $('#toast').appendChild(el);
-  setTimeout(() => el.remove(), 4600);
+  const host = $('#toast');
+  if (!host) return;
+  while (host.children.length >= 6) host.firstElementChild?.remove();
+  const el = mkEl('div', 'toast-item' + (kind ? ' ' + kind : ''));
+  if (kind === 'err') el.setAttribute('role', 'alert');
+  el.appendChild(mkEl('span', 'toast-msg', msg));
+  const closeBtn = Object.assign(mkEl('button', 'toast-close', '×'), { type: 'button', title: '关闭提示' });
+  closeBtn.setAttribute('aria-label', '关闭提示');
+  el.appendChild(closeBtn);
+  const ttl = kind === 'err' || kind === 'warn' ? 6500 : 4200;
+  let timer = null;
+  const dismiss = () => { clearTimeout(timer); el.remove(); };
+  const arm = (ms = ttl) => { clearTimeout(timer); timer = setTimeout(dismiss, ms); };
+  closeBtn.onclick = dismiss;
+  el.addEventListener('mouseenter', () => clearTimeout(timer));
+  el.addEventListener('mouseleave', () => arm(1800));
+  el.addEventListener('focusin', () => clearTimeout(timer));
+  el.addEventListener('focusout', () => arm(1800));
+  host.appendChild(el);
+  arm();
 };
 
 function askConfirm(opts = {}) {
@@ -148,9 +165,17 @@ function askConfirm(opts = {}) {
     mask.appendChild(panel);
     const close = attachModalBehavior(mask, {
       label: title, markInert: false, useDocumentKeydown: true,
-      focusables: () => [cancelBtn, okBtn], initialFocus: okBtn,
+      focusables: () => [cancelBtn, okBtn], initialFocus: danger ? cancelBtn : okBtn,
       onClose: (result = false) => resolve(Boolean(result)),
-      onKeyExtra: (e, doClose) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doClose(document.activeElement !== cancelBtn); return true; } },
+      onKeyExtra: (e, doClose) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          if (document.activeElement === okBtn) doClose(true);
+          else if (document.activeElement === cancelBtn) doClose(false);
+          else if (!danger) doClose(true);
+          return true;
+        }
+      },
     });
     cancelBtn.onclick = () => close(false);
     okBtn.onclick = () => close(true);
