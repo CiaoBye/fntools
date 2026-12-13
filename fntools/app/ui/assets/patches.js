@@ -54,14 +54,23 @@ const FEATURE_UI = {
   },
   'music-metadata-sync': {
     icon: 'tag', primary: { act: 'music-metadata-drift', label: '检测差异' },
-    ops: [{ act: 'music-metadata-drift', label: '检测元数据差异' }, { act: 'music-fill-missing-years', label: '补齐空缺年份' }, { act: 'lyrics-import-candidates', label: '本地歌词待导入', readOnly: true }],
-    note: '开关控制扫描后自动补年份；差异检测与手动补齐随时可用。',
+    ops: [{ act: 'music-metadata-drift', label: '检测元数据差异' }, { act: 'music-fill-missing-years', label: '补齐空缺年份' }, { act: 'music-album-maintenance', label: '整理重复专辑' }, { act: 'lyrics-import-candidates', label: '本地歌词待导入', readOnly: true }],
+    note: '开关控制扫描后自动补年份；差异检测、专辑整理与手动补齐随时可用。',
   },
   'music-auto-refresh': {
     icon: 'tag', settings: [{ k: 'music_auto_refresh_interval', label: '检测间隔（秒，默认 300）', type: 'number', min: 30 }],
-    note: '开启后按间隔检测变更并自动刷新，连续失败自动停止。',
+    note: '开启后按间隔检测变更并自动刷新、兜底年份与合并重复专辑，连续失败自动停止。',
   },
-  'music-artist-align': { icon: 'users', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true, note: '开启净化、关闭按记录还原，切换前会再次确认。' },
+  'music-artist-align': {
+    icon: 'users', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
+    primary: (p) => {
+      const a = p.status?.details?.align;
+      return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0)
+        ? { act: 'music-align-now', label: '立即再净化' } : null;
+    },
+    ops: [{ act: 'music-align-now', label: '立即增量净化' }],
+    note: '开启后自动持续净化新入库曲目，关闭按记录还原；切换前会再次确认。',
+  },
   'docker-icon-manager': {
     icon: 'docker', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },
     ops: [{ act: 'docker-manage', label: '管理图标' }, { act: 'docker-auto', label: '自动匹配' }, { act: 'docker-cache-all', label: '下载图标库' }],

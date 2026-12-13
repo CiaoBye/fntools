@@ -14,7 +14,7 @@ import _helpers as H  # noqa: E402
 
 from core import patch, store  # noqa: E402
 from patches import music_artist_enhancer as mae, music_auto_refresh as mar, music_features as mf, music_lyrics_refresh as mlr  # noqa: E402
-from patches._music import album_align, metadata_sync  # noqa: E402
+from patches._music import album_align, album_dedup, metadata_sync  # noqa: E402
 
 
 def _setup_music_fixture(root: Path) -> tuple[Path, Path, Path]:
@@ -209,6 +209,220 @@ class MusicFullSuiteTests(unittest.TestCase):
             (vol2 / "ab" / cg).write_bytes(H.make_png())
             found = loader._find_existing_cover([vol1, vol2], cg)
             self.assertEqual(found, vol2 / "ab" / cg)
+
+    def test_album_artist_incremental_align_semantic_revert_and_force_close(self):
+        with H.isolated_env() as root:
+            db = root / "music_real.db"
+            conn = sqlite3.connect(str(db))
+            conn.executescript("""
+                CREATE TABLE artist (id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE, name TEXT, cover_guid TEXT, updated_at TEXT DEFAULT '2026-01-01');
+                CREATE TABLE album (id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE, name TEXT, release_date TEXT, metadata_mode INTEGER DEFAULT 1, cover_guid TEXT, updated_at TEXT DEFAULT '2026-01-01');
+                CREATE TABLE album_artist (id INTEGER PRIMARY KEY AUTOINCREMENT, album_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0, created_at TEXT DEFAULT '2026-01-01', updated_at TEXT DEFAULT '2026-01-01');
+                CREATE TABLE audio_file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT);
+                CREATE TABLE track (id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE, title TEXT, album_id INTEGER, audio_file_id INTEGER, cover_guid TEXT, year INTEGER, is_cue INTEGER DEFAULT 0, updated_at TEXT DEFAULT '2026-01-01');
+                CREATE TABLE genre (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE track_artist (id INTEGER PRIMARY KEY AUTOINCREMENT, track_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0, created_at TEXT DEFAULT '2026-01-01', updated_at TEXT DEFAULT '2026-01-01');
+                INSERT INTO artist (id, guid, name) VALUES (1, 'a-1', '主歌手'), (2, 'a-2', '客串一');
+                INSERT INTO album (id, guid, name) VALUES (10, 'al-10', '专辑一');
+                INSERT INTO album_artist (album_id, artist_id, artist_order) VALUES (10, 1, 0);
+                INSERT INTO audio_file (id, path) VALUES (50, '/m/1.flac'), (51, '/m/2.flac');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id) VALUES (100, 't-100', '歌1', 10, 50), (101, 't-101', '歌2', 10, 51);
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (100, 1, 0), (100, 2, 1), (101, 1, 0), (101, 2, 1);
+            """)
+            conn.commit(); conn.close()
+
+            # 首次净化
+            r1 = album_align.align_album_artists(db, mae._music_write_lock)
+            self.assertTrue(r1["ok"])
+            self.assertEqual((r1["aligned_tracks_count"], r1["removed_artists_count"]), (2, 1))
+
+            # 新入库合唱曲目与客串歌手 → 增量再净化生效且保留首次原始快照
+            conn = sqlite3.connect(str(db))
+            conn.executescript("""
+                INSERT INTO artist (id, guid, name) VALUES (3, 'a-3', '新客串');
+                INSERT INTO audio_file (id, path) VALUES (52, '/m/3.flac');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id) VALUES (102, 't-102', '新歌3', 10, 52);
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (102, 1, 0), (102, 3, 1);
+            """)
+            conn.commit(); conn.close()
+            self.assertTrue(album_align.needs_align(db))
+            r2 = album_align.align_album_artists(db, mae._music_write_lock)
+            self.assertTrue(r2["ok"])
+            self.assertTrue(r2["incremental"])
+            self.assertEqual((r2["aligned_tracks_count"], r2["removed_artists_count"]), (1, 1))
+
+            # 模拟刷新元数据重写 track_artist 自增 id/时间戳（语义未变）以及删除 track 101
+            conn = sqlite3.connect(str(db))
+            conn.execute("DELETE FROM track_artist WHERE track_id = 100")
+            conn.execute("INSERT INTO track_artist (id, track_id, artist_id, artist_order, created_at, updated_at) VALUES (999, 100, 1, 0, '2026-12-12', '2026-12-12')")
+            conn.execute("DELETE FROM track WHERE id = 101")
+            conn.execute("DELETE FROM track_artist WHERE track_id = 101")
+            conn.commit(); conn.close()
+
+            # 语义还原应一次性成功并删掉 journal，不因自增 id/时间戳变动或删歌卡死
+            rev = album_align.revert_album_artists(db, mae._music_write_lock)
+            self.assertTrue(rev["ok"], rev)
+            self.assertEqual(rev["obsolete_count"], 1)
+            self.assertFalse(album_align.align_journal_status(db)[0])
+            conn = sqlite3.connect(str(db))
+            t100 = sorted(conn.execute("SELECT artist_id FROM track_artist WHERE track_id = 100").fetchall())
+            t102 = sorted(conn.execute("SELECT artist_id FROM track_artist WHERE track_id = 102").fetchall())
+            conn.close()
+            self.assertEqual(t100, [(1,), (2,)])
+            self.assertEqual(t102, [(1,), (3,)])
+
+            # 外部真实修改为第三位歌手 → 非 force 报错可强关，force=True 保留现曲库并清空记录
+            album_align.align_album_artists(db, mae._music_write_lock)
+            conn = sqlite3.connect(str(db))
+            conn.execute("INSERT INTO artist (id, guid, name) VALUES (88, 'a-88', '手动改歌手')")
+            conn.execute("UPDATE track_artist SET artist_id = 88 WHERE track_id = 100")
+            conn.commit(); conn.close()
+            rev_blocked = album_align.revert_album_artists(db, mae._music_write_lock, force=False)
+            self.assertFalse(rev_blocked["ok"])
+            self.assertTrue(rev_blocked["can_force"])
+            self.assertGreater(rev_blocked["pending_count"], 0)
+
+            rev_force = album_align.revert_album_artists(db, mae._music_write_lock, force=True)
+            self.assertTrue(rev_force["ok"])
+            self.assertGreater(rev_force["abandoned_count"], 0)
+            self.assertFalse(album_align.align_journal_status(db)[0])
+            conn = sqlite3.connect(str(db))
+            self.assertEqual(conn.execute("SELECT artist_id FROM track_artist WHERE track_id = 100").fetchall(), [(88,)])
+            conn.close()
+
+            # can_write 返回 False 时锁内直接取消写入，不重建 _fntools_align_journal
+            r_cancel = album_align.align_album_artists(db, mae._music_write_lock, can_write=lambda: False)
+            self.assertFalse(r_cancel["ok"])
+            self.assertTrue(r_cancel.get("cancelled"))
+            self.assertFalse(album_align.align_journal_status(db)[0])
+
+            # 净化开启时 refresh_metadata 保留专辑艺术家，不把客串写回库里
+            store.set_patch_state(mf.ALIGN_ID, enabled=True)
+            loader = mae.MusicArtistEnhancer()
+            posted = []
+            def fake_api(path, token, body=None):
+                if body is None:
+                    return True, {"track": {"guid": "t-100", "title": "歌1", "album": {"name": "专辑一"},
+                                            "artists": [{"guid": "a-1", "name": "主歌手"}], "genres": [], "year": None}}
+                posted.append(body)
+                return True, None
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_music_api", side_effect=fake_api), \
+                 mock.patch.object(loader, "_read_audio_tags", return_value={"title": "歌1", "artist": "主歌手 / 客串一", "album": "专辑一", "genre": "", "year": "2020"}), \
+                 mock.patch.object(loader, "_local_lyrics_store", return_value=None):
+                res_m = metadata_sync.refresh_metadata(loader, ["t-100"], "tok")
+                self.assertEqual(res_m["refreshed"], 1)
+                self.assertEqual(posted[-1]["artistGUIDs"], ["a-1"])
+                self.assertEqual(res_m["missing_names"], [])
+
+    def test_album_dedup_merge_backfill_zombies_and_preserve_listening_data(self):
+        with H.isolated_env() as root:
+            db = root / "music_dedup.db"
+            conn = sqlite3.connect(str(db))
+            conn.executescript("""
+                CREATE TABLE artist (id INTEGER PRIMARY KEY, guid TEXT, name TEXT);
+                CREATE TABLE album (id INTEGER PRIMARY KEY, guid TEXT, name TEXT, release_date TEXT, cover_guid TEXT, total_track INTEGER, metadata_mode INTEGER DEFAULT 1, updated_at TEXT);
+                CREATE TABLE album_artist (id INTEGER PRIMARY KEY AUTOINCREMENT, album_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
+                CREATE TABLE audio_file (id INTEGER PRIMARY KEY, path TEXT);
+                CREATE TABLE track (id INTEGER PRIMARY KEY, guid TEXT, title TEXT, album_id INTEGER, audio_file_id INTEGER, shared_library_id INTEGER DEFAULT 1,
+                                    year INTEGER, is_cue INTEGER DEFAULT 0, is_audio_file_deleted INTEGER DEFAULT 0, is_admin_deleted INTEGER DEFAULT 0, updated_at TEXT);
+                CREATE TABLE track_artist (track_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
+                CREATE TABLE play_history (user_id INTEGER, track_id INTEGER, play_count INTEGER);
+                CREATE TABLE favorite_track (user_id INTEGER, track_id INTEGER);
+                CREATE TABLE playlist_track (playlist_id INTEGER, track_id INTEGER);
+
+                INSERT INTO artist VALUES (1, 'ar-1', '歌手甲');
+                -- 3 张同名分裂专辑：#1 无日期无封面，#2 2020 有封面，#3 2020-07-22 无封面
+                INSERT INTO album VALUES
+                    (1, 'al-1', '同名专', NULL, NULL, 1, 1, '2026-01-01'),
+                    (2, 'al-2', '同名专', '2020', 'cov-ok', 1, 1, '2026-01-01'),
+                    (3, 'al-3', '同名专', '2020-07-22', NULL, 1, 1, '2026-01-01'),
+                    -- #4 0曲目僵尸，#5 仅软删除曲目（不得删），#6 待回填历史老专，#7 日期冲突老专
+                    (4, 'al-4', '空僵尸专', NULL, NULL, 0, 1, '2026-01-01'),
+                    (5, 'al-5', '软删保留专', NULL, NULL, 0, 1, '2026-01-01'),
+                    (6, 'al-6', '历史老专', NULL, NULL, 1, 1, '2026-01-01'),
+                    (7, 'al-7', '日期冲突专', NULL, NULL, 2, 1, '2026-01-01');
+                INSERT INTO album_artist (album_id, artist_id) VALUES (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1);
+                INSERT INTO audio_file VALUES
+                    (1, '/m/s1.flac'), (2, '/m/s2.flac'), (3, '/m/s3.flac'),
+                    (5, '/m/soft.flac'), (6, '/m/old.flac'), (7, '/m/c1.flac'), (8, '/m/c2.flac');
+                INSERT INTO track VALUES
+                    (10, 'tr-10', '曲1', 1, 1, 1, 2020, 0, 0, 0, '2026-01-01'),
+                    (11, 'tr-11', '曲2', 2, 2, 1, 2020, 0, 0, 0, '2026-01-01'),
+                    (12, 'tr-12', '曲3', 3, 3, 1, 2020, 0, 0, 0, '2026-01-01'),
+                    (15, 'tr-15', '已软删', 5, 5, 1, 2020, 0, 1, 0, '2026-01-01'),
+                    (16, 'tr-16', '老歌', 6, 6, 1, 2019, 0, 0, 0, '2026-01-01'),
+                    (17, 'tr-17', '冲突1', 7, 7, 1, 2018, 0, 0, 0, '2026-01-01'),
+                    (18, 'tr-18', '冲突2', 7, 8, 1, 2019, 0, 0, 0, '2026-01-01');
+                INSERT INTO play_history VALUES (1, 10, 5), (1, 11, 3), (1, 12, 8);
+                INSERT INTO favorite_track VALUES (1, 10), (1, 12);
+                INSERT INTO playlist_track VALUES (9, 10), (9, 11);
+            """)
+            conn.commit(); conn.close()
+
+            fake_tags = {"/m/old.flac": {"DATE": "2019-05-01"}, "/m/c1.flac": {"YEAR": "2018"}, "/m/c2.flac": {"YEAR": "2019"}}
+            def fake_ffprobe(cmd, **kw):
+                tags = fake_tags.get(cmd[-1], {})
+                return mock.Mock(returncode=0, stdout=json.dumps({"format": {"tags": tags}}))
+
+            self.assertTrue(album_dedup.has_album_dedup_work(db))
+            plan = album_dedup.plan_album_maintenance(db, include_backfill=True, runner=fake_ffprobe)
+            self.assertEqual(plan["summary"]["duplicate_groups"], 1)
+            self.assertEqual(plan["summary"]["zombies"], 1)
+            self.assertEqual(plan["summary"]["backfill_albums"], 1)
+            self.assertEqual(plan["summary"]["backfill_conflicts"], 1)
+
+            rebuilt = []
+            fake_svc = mock.Mock()
+            fake_svc._music_api.side_effect = lambda p, tok, b=None: (rebuilt.append((p, tok)), (True, None))[1]
+            res = album_dedup.apply_album_maintenance(db, mae._music_write_lock, service=fake_svc, token="adm-tok",
+                                                      merge_duplicates=True, clean_zombies=True, backfill_dates=True, runner=fake_ffprobe)
+            self.assertTrue(res["ok"])
+            self.assertEqual((res["merged_groups"], res["dropped_albums"], res["cleaned_zombies"], res["backfilled_albums"]), (1, 2, 1, 1))
+            self.assertTrue(res["index_rebuilt"])
+            self.assertEqual(rebuilt, [("/search/index/rebuild", "adm-tok")])
+
+            conn = sqlite3.connect(str(db))
+            # 3 张同名专合并到带封面的 #2，日期升级为 2020-07-22，3 首曲目都在 #2
+            kept = conn.execute("SELECT id, release_date, cover_guid, total_track FROM album WHERE name = '同名专'").fetchall()
+            self.assertEqual(kept, [(2, "2020-07-22", "cov-ok", 3)])
+            self.assertEqual({r[0] for r in conn.execute("SELECT album_id FROM track WHERE id IN (10, 11, 12)").fetchall()}, {2})
+            # 僵尸 #4 已删，软删专 #5 完好保留，历史老专 #6 回填 2019-05-01，冲突专 #7 保持 NULL
+            self.assertIsNone(conn.execute("SELECT 1 FROM album WHERE id = 4").fetchone())
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM album WHERE id = 5").fetchone())
+            self.assertEqual(conn.execute("SELECT release_date FROM album WHERE id = 6").fetchone()[0], "2019-05-01")
+            self.assertIsNone(conn.execute("SELECT release_date FROM album WHERE id = 7").fetchone()[0])
+            # 听歌数据 100% 不变
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM play_history").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM favorite_track").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM playlist_track").fetchone()[0], 2)
+            conn.close()
+            self.assertFalse(album_dedup.has_album_dedup_work(db))
+
+            # 验证自动刷新巡检兜底：FLAC 原生重扫清空 year 后自动触发 refresh_missing_years + 自动合并新分裂专辑
+            audio_dir = root / "watch_audio"; audio_dir.mkdir()
+            song = audio_dir / "s1.flac"; song.write_bytes(b"fLaC-fake")
+            conn = sqlite3.connect(str(db))
+            conn.execute("UPDATE audio_file SET path = ? WHERE id = 1", (str(song),))
+            conn.execute("DELETE FROM track WHERE id != 10")
+            conn.execute("INSERT INTO album VALUES (99, 'al-99', '空僵尸2', NULL, NULL, 0, 1, '2026-01-01')")
+            conn.commit(); conn.close()
+
+            loader = mae.MusicArtistEnhancer()
+            watcher = mar.MusicFileWatcher(loader, root / "watch-state.json")
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "refresh_missing_years", return_value={"refreshed": 1}) as m_yr, \
+                 mock.patch.object(loader, "_music_api", return_value=(True, None)):
+                watcher.poll_once("adm-tok")
+                m_yr.assert_not_called()
+                # 首轮末尾自动清掉空僵尸 #99
+                conn = sqlite3.connect(str(db))
+                self.assertIsNone(conn.execute("SELECT 1 FROM album WHERE id = 99").fetchone())
+                # 模拟飞牛原生重扫把 track #10 的 year 刷回 NULL（文件签名未变）
+                conn.execute("UPDATE track SET year = NULL WHERE id = 10")
+                conn.commit(); conn.close()
+                watcher.poll_once("adm-tok")
+                m_yr.assert_called_once_with(["tr-10"], "adm-tok")
 
 
 if __name__ == "__main__":

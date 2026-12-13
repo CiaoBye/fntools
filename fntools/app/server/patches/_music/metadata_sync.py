@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from clients.http_ipv4 import is_loopback_url, open_with_no_redirect
-from core import env as _env
+from core import env as _env, store as _store
 from patches._music.common import connect_ro, track_sidecar_paths
 from patches.music_lyrics_refresh import LocalLyricsStore
 
@@ -169,17 +169,37 @@ def scan_missing_years(service: Any, after_id: int | None = None) -> dict:
             "elapsed_ms": int((time.time() - started) * 1000), "items": items}
 
 
+def _align_active() -> bool:
+    return bool(_store.patch_state("music-artist-align").get("enabled"))
+
+
+def _album_artist_guids(db_path: Path, track_guids: list[str]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    with closing(connect_ro(db_path, timeout=10.0)) as conn:
+        for i in range(0, len(track_guids), 400):
+            chunk = track_guids[i:i + 400]
+            for tg, ag in conn.execute(
+                f"SELECT t.guid, ar.guid FROM track t JOIN album_artist aa ON aa.album_id = t.album_id "
+                f"JOIN artist ar ON ar.id = aa.artist_id WHERE t.guid IN ({','.join('?' for _ in chunk)}) "
+                f"ORDER BY t.id, aa.artist_order, ar.id", chunk,
+            ).fetchall():
+                if tg and ag and ag not in out.setdefault(str(tg), []):
+                    out[str(tg)].append(str(ag))
+    return out
+
+
 def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dict:
     if not (db_path := service._find_music_db()):
         return {"error": "未找到飞牛音乐数据库"}
     if not shutil.which("ffprobe"):
         return {"error": "未找到 ffprobe，无法读取音频文件的内嵌标签（飞牛音乐自带的 ffmpeg 目录或系统 PATH 中需有它）"}
-    started, lyrics_store = time.time(), service._local_lyrics_store(db_path)
+    started, lyrics_store, align_on = time.time(), service._local_lyrics_store(db_path), _align_active()
     with closing(connect_ro(db_path, timeout=10.0, row_factory=sqlite3.Row)) as conn:
         rows = conn.execute("""
             SELECT t.id AS track_id, t.guid, t.title, COALESCE(t.year, '') AS year, strftime('%s', t.updated_at) AS updated_ts,
                    af.path AS path, af.size AS size, COALESCE(a.name, '') AS album_name,
                    COALESCE((SELECT group_concat(ar.name, ' / ') FROM track_artist ta JOIN artist ar ON ar.id = ta.artist_id WHERE ta.track_id = t.id), '') AS artist_names,
+                   COALESCE((SELECT group_concat(ar.name, ' / ') FROM album_artist aa JOIN artist ar ON ar.id = aa.artist_id WHERE aa.album_id = t.album_id), '') AS album_artist_names,
                    COALESCE((SELECT group_concat(g.name, ' / ') FROM track_genre tg JOIN genre g ON g.id = tg.genre_id WHERE tg.track_id = t.id), '') AS genre_names
             FROM track t JOIN audio_file af ON af.id = t.audio_file_id LEFT JOIN album a ON a.id = t.album_id WHERE t.is_cue = 0
         """).fetchall()
@@ -207,7 +227,8 @@ def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dic
                 skipped += 1
                 continue
         candidates.append({"track_id": r["track_id"], "guid": r["guid"], "path": path, "title": r["title"],
-                           "album": r["album_name"], "artists": r["artist_names"], "genres": r["genre_names"], "year": r["year"]})
+                           "album": r["album_name"], "artists": r["artist_names"], "album_artists": r["album_artist_names"],
+                           "genres": r["genre_names"], "year": r["year"]})
     if limit and len(candidates) > limit:
         candidates = candidates[:limit]
     tags_map = {}
@@ -223,8 +244,9 @@ def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dic
         diffs = []
         if (ft := tags.get("title", "")) and ft.strip() != (c["title"] or "").strip():
             diffs.append({"field": "标题", "db": c["title"], "file": ft})
-        if not same_names(c["artists"], tags.get("artist", "")) and (tags.get("artist") or c["artists"]):
-            diffs.append({"field": "艺术家", "db": c["artists"], "file": tags.get("artist", "")})
+        if not (align_on and c["album_artists"] and same_names(c["artists"], c["album_artists"])):
+            if not same_names(c["artists"], tags.get("artist", "")) and (tags.get("artist") or c["artists"]):
+                diffs.append({"field": "艺术家", "db": c["artists"], "file": tags.get("artist", "")})
         if (fa := tags.get("album", "")) and fa.strip() != (c["album"] or "").strip():
             diffs.append({"field": "专辑", "db": c["album"], "file": fa})
         if not same_names(c["genres"], tags.get("genre", "")) and (tags.get("genre") or c["genres"]):
@@ -264,6 +286,7 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
             ).fetchall())
 
     artist_map, genre_map, lyrics_store = service._name_guid_map("artist"), service._name_guid_map("genre"), service._local_lyrics_store(db_path)
+    align_guids = _album_artist_guids(db_path, [str(r["guid"]) for r in rows]) if _align_active() and rows else {}
     refreshed, failed, missing_names, lyric_issues, lyric_backups = [], [], set(), [], []
     metadata_refreshed = lyrics_updated = 0
 
@@ -295,7 +318,10 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
         if not isinstance(cur_track, dict) or cur_track.get("guid") != guid:
             failed.append({"guid": guid, "title": row["title"], "error": "读取曲目现状失败（响应为空），已跳过以免覆盖字段"})
             continue
-        artist_guids, a_miss = merge_guids(split_names(tags.get("artist", "")), artist_map, cur_track.get("artists"))
+        if pinned_artists := align_guids.get(guid):
+            artist_guids, a_miss = pinned_artists, []
+        else:
+            artist_guids, a_miss = merge_guids(split_names(tags.get("artist", "")), artist_map, cur_track.get("artists"))
         genre_guids, g_miss = merge_guids(split_names(tags.get("genre", "")), genre_map, cur_track.get("genres"))
         missing_names.update(a_miss, g_miss)
         try:

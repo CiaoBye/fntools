@@ -24,7 +24,7 @@ from core import backup as _backup, env as _env, fs as _fs, locking as _locking,
 from core.backup import BackupManager
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
 from patches._music import (
-    album_align as _album_align, common as _music_common, diagnostics as _diagnostics,
+    album_align as _album_align, album_dedup as _album_dedup, common as _music_common, diagnostics as _diagnostics,
     metadata_sync as _metadata_sync, online_search as _online_search,
 )
 from patches._music.common import setting_enabled as _setting_enabled
@@ -617,14 +617,11 @@ class MusicArtistEnhancer(Patch):
         return {"ok": True, "id": aid, "name": name, "cover_guid": cover_guid, "saved_local_path": saved_local_path,
                 "local_backup_id": local_backup.record.backup_id if local_backup else None, "removed_old_cover": bool(removed_old)}
 
-    def get_album_artist_stats(self, db_path: Path | None = None) -> dict:
-        return _album_align.get_album_artist_stats(db_path or self._find_music_db())
-
-    def align_album_artists(self) -> dict:
-        return _album_align.align_album_artists(self._find_music_db(), _music_write_lock)
-
-    def revert_album_artists(self) -> dict:
-        return _album_align.revert_album_artists(self._find_music_db(), _music_write_lock)
+    def get_album_artist_stats(self, db_path: Path | None = None) -> dict: return _album_align.get_album_artist_stats(db_path or self._find_music_db())
+    def align_album_artists(self, *, can_write: Any = None) -> dict: return _album_align.align_album_artists(self._find_music_db(), _music_write_lock, can_write=can_write)
+    def revert_album_artists(self, *, force: bool = False) -> dict: return _album_align.revert_album_artists(self._find_music_db(), _music_write_lock, force=force)
+    def plan_album_maintenance(self, *, include_backfill: bool = True) -> dict: return _album_dedup.plan_album_maintenance(self._find_music_db(), include_backfill=include_backfill)
+    def apply_album_maintenance(self, **kw) -> dict: return _album_dedup.apply_album_maintenance(self._find_music_db(), _music_write_lock, service=self, **kw)
 
     def _read_audio_tags(self, path: str) -> dict[str, Any]:
         return _metadata_sync.read_audio_tags(path, runner=subprocess.run)
@@ -816,6 +813,7 @@ class MusicArtistEnhancer(Patch):
         return 200, {"ok": True, "data": {
             "cover_button": bool(_store.patch_state("music-artist-cover").get("enabled")) and _setting_enabled(_store.CONFIG.get("inject_web_button", True)),
             "auto_fill_year": bool(_store.patch_state("music-metadata-sync").get("enabled")),
+            "artist_align": bool(_store.patch_state("music-artist-align").get("enabled")),
         }}
 
     def _api_status(self, body: dict) -> tuple[int, Any]:
@@ -838,7 +836,7 @@ class MusicArtistEnhancer(Patch):
 
     def _api_revert_album_artists(self, body: dict) -> tuple[int, Any]:
         try:
-            res = self.revert_album_artists()
+            res = self.revert_album_artists(force=bool((body or {}).get("force")))
             return 200, {"ok": bool(res.get("ok")), "data": res}
         except Exception as e:
             return 500, {"error": str(e)}

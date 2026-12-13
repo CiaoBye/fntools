@@ -293,6 +293,57 @@ class CoreBackupStoreTests(unittest.TestCase):
                 self.assertIn("无法备份", msg_r)
                 m_umount.assert_not_called()
 
+    def test_backup_delete_unlocks_disabled_pending_corrupt_and_force_detaches(self):
+        with H.isolated_env() as root:
+            # 1) 补丁停用后清空 backup_id，原备份可直接删除且不再被 in_use_by 锁死
+            f = root / "cfg.txt"; f.write_text("v0", encoding="utf-8")
+            class _P(patch.Patch):
+                meta = patch.PatchMeta(id="p-del", name="PDel", mode="inject")
+                def apply(self, ctx):
+                    ctx.write(f, "v1")
+                    return patch.ApplyResult(ok=True, message="ok")
+            p = _P()
+            r_en = patch.enable(p)
+            self.assertTrue(r_en.ok and r_en.backup_id)
+            self.assertEqual(backup.in_use_by(r_en.backup_id), "p-del")
+            self.assertTrue(patch.disable(p).ok)
+            self.assertIsNone(store.patch_state("p-del").get("backup_id"))
+            self.assertIsNone(backup.in_use_by(r_en.backup_id))
+            self.assertTrue(backup.delete_record(r_en.backup_id))
+
+            # 2) 未关联活跃补丁的 pending / rollback-pending 中断记录不再永久锁死删除
+            f2 = root / "pend.txt"; f2.write_text("a", encoding="utf-8")
+            mgr = backup.BackupManager("p-pend", "apply p-pend")
+            mgr.track(f2)
+            self.assertEqual(mgr.record.phase, "pending")
+            self.assertIsNone(backup.in_use_by(mgr.record.backup_id))
+            self.assertTrue(backup.delete_record(mgr.record.backup_id))
+
+            # 3) 活跃恢复点 force=True 删除会同步清理 state.backup_id 与 assignments 引用
+            f3 = root / "live.txt"; f3.write_text("x", encoding="utf-8")
+            m3 = backup.BackupManager("docker-icon-manager", "icon")
+            backup.write_file_tracked(m3, f3, "y")
+            rec3 = m3.commit()
+            store.set_patch_state("docker-icon-manager", enabled=True, backup_id=rec3.backup_id,
+                                  assignments={"nginx": {"backup_id": rec3.backup_id, "file": "nginx.png"}})
+            self.assertEqual(backup.in_use_by(rec3.backup_id), "docker-icon-manager")
+            self.assertTrue(backup.delete_record(rec3.backup_id, force=True))
+            self.assertIsNone(backup.find_record(rec3.backup_id))
+            st3 = store.patch_state("docker-icon-manager")
+            self.assertIsNone(st3.get("backup_id"))
+            self.assertIsNone(st3["assignments"]["nginx"]["backup_id"])
+
+            # 4) 损坏的备份 .json 文件也可被 delete_record 安全删除，但拒绝 "." 等点号路径防误删 trees/
+            bad = env.BACKUP_DIR / "broken-rec.json"
+            bad.write_text("{corrupt", encoding="utf-8")
+            self.assertTrue(backup.delete_record("broken-rec"))
+            self.assertFalse(bad.exists())
+            tree_guard = env.BACKUP_DIR / "trees" / "keep-me"
+            tree_guard.mkdir(parents=True)
+            (env.BACKUP_DIR / "..json").write_text("{bad", encoding="utf-8")
+            self.assertFalse(backup.delete_record("."))
+            self.assertTrue(tree_guard.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,8 +10,9 @@ from typing import Callable
 
 from core import fs as _fs
 from core import log as _log
+from core import store as _store
 from core import workers
-from patches._music import common as _music_common
+from patches._music import album_align as _album_align, album_dedup as _album_dedup, common as _music_common, metadata_sync as _metadata_sync
 
 DEFAULT_INTERVAL = 300
 MAX_BACKOFF_SECONDS = 6 * 3600
@@ -39,6 +40,7 @@ class MusicFileWatcher:
         self._issues: dict[str, dict] = {}
         self._logged_reason: dict[str, str] = {}
         self._needs_save, self._last_logged_failure = False, ""
+        self._last_housekeep_stamp: tuple = ()
         self._status = {"running": False, "baseline_count": 0, "pending": 0, "last_result": None, "last_success": None,
                         "last_failure": None, "missing_files": 0, "error": "", "checked_at": None, "interval": self.interval,
                         "issues": [], "issues_count": 0, "needs_attention": [], "needs_attention_count": 0}
@@ -139,12 +141,16 @@ class MusicFileWatcher:
             if isinstance(self._stop, workers.Run) and self._stop.activation != self._generation:
                 self.reset_baseline(self._stop.activation)
             now, errors, updated, lyrics_updated, dirty, attempts, checked, missing_files = self.clock(), [], [], 0, False, 0, 0, 0
+            year_repair_guids: list[str] = []
+            db_path = None
             try:
                 if not (db_path := self.service._find_music_db()):
                     raise OSError("未找到飞牛音乐数据库")
                 database = str(Path(db_path).resolve())
                 with closing(_music_common.connect_ro(db_path, timeout=10.0)) as conn:
-                    rows = conn.execute("SELECT t.guid, af.path FROM track t JOIN audio_file af ON af.id = t.audio_file_id WHERE t.is_cue = 0 ORDER BY t.id").fetchall()
+                    has_year = any(r[1] == "year" for r in conn.execute("PRAGMA table_info(track)").fetchall())
+                    year_col = "t.year" if has_year else "NULL"
+                    rows = conn.execute(f"SELECT t.guid, af.path, {year_col} FROM track t JOIN audio_file af ON af.id = t.audio_file_id WHERE t.is_cue = 0 ORDER BY t.id").fetchall()
                 if database != self._db:
                     self._db, self._baseline, self._pending, dirty = database, {}, {}, True
                 directories, current_guids = {}, {str(r[0]) for r in rows if r[0] and r[1]}
@@ -156,7 +162,7 @@ class MusicFileWatcher:
                     self._gave_up.pop(g, None)
                     self._issues.pop(g, None)
                     self._logged_reason.pop(g, None)
-                for raw_guid, path in rows:
+                for raw_guid, path, cur_year in rows:
                     if self._stop.is_set():
                         break
                     if not raw_guid or not path:
@@ -182,11 +188,17 @@ class MusicFileWatcher:
                         continue
                     old = self._baseline.get(guid)
                     if old is None:
-                        self._baseline[guid], dirty = snapshot, True
+                        self._baseline[guid], dirty = {**snapshot, **({"year": int(cur_year)} if not _metadata_sync.year_is_missing(cur_year) else {})}, True
                         continue
-                    if snapshot == old:
+                    old_year = old.get("year")
+                    old_cmp = {"path": old["path"], "audio": old["audio"], "sidecars": old["sidecars"]}
+                    if snapshot == old_cmp:
                         self._pending.pop(guid, None)
                         self._gave_up.pop(guid, None)
+                        if not _metadata_sync.year_is_missing(cur_year) and old_year != int(cur_year):
+                            old["year"], dirty = int(cur_year), True
+                        elif old_year and _metadata_sync.year_is_missing(cur_year) and len(year_repair_guids) < 20:
+                            year_repair_guids.append(guid)
                         continue
                     if (gave_up := self._gave_up.get(guid)) is not None:
                         if gave_up["snapshot"] == snapshot:
@@ -239,10 +251,19 @@ class MusicFileWatcher:
                         missing_files += 1
                     except Exception as exc:
                         errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": f"自动刷新失败：{type(exc).__name__}"}, now))
+                if year_repair_guids and token and self._active():
+                    yr_res = self.service.refresh_missing_years(year_repair_guids, token)
+                    if isinstance(yr_res, dict) and yr_res.get("refreshed"):
+                        _log.info(f"兜底补回被原生重扫清空的年份：{yr_res['refreshed']} 首", tag="music-auto-refresh")
                 self._needs_save = self._needs_save or dirty
                 if self._needs_save and self._active():
                     self._persist()
                     self._needs_save = False
+                if db_path is not None and self._active():
+                    cur_stamp = self.service._db_stamp(db_path) if hasattr(self.service, "_db_stamp") else ()
+                    if updated or year_repair_guids or cur_stamp != self._last_housekeep_stamp:
+                        self._post_poll_housekeep(db_path, token)
+                        self._last_housekeep_stamp = self.service._db_stamp(db_path) if hasattr(self.service, "_db_stamp") else cur_stamp
             except Exception as exc:
                 errors.append({"error": f"自动检测失败：{type(exc).__name__}: {exc}"})
 
@@ -271,6 +292,21 @@ class MusicFileWatcher:
             elif not pending_failures:
                 self._last_logged_failure = ""
             return self.status()
+
+    def _post_poll_housekeep(self, db_path: Path, token: str) -> None:
+        try:
+            if self._active() and _album_dedup.has_album_dedup_work(db_path):
+                self.service.apply_album_maintenance(token=token, merge_duplicates=True, clean_zombies=True, backfill_dates=False)
+        except Exception as exc:
+            _log.warn(f"自动刷新后专辑整理失败：{exc}", tag="music-auto-refresh")
+        try:
+            align_live = lambda: self._active() and bool((st := _store.patch_state("music-artist-align")).get("enabled")) and not st.get("stopping")
+            if align_live() and _album_align.needs_align(db_path):
+                res = self.service.align_album_artists(can_write=align_live)
+                if res.get("ok") and (res.get("aligned_tracks_count") or res.get("removed_artists_count")):
+                    _log.info(f"自动刷新后增量净化歌手：{res.get('aligned_tracks_count', 0)} 首曲目 / {res.get('removed_artists_count', 0)} 位客串歌手", tag="music-auto-refresh")
+        except Exception as exc:
+            _log.warn(f"自动刷新后增量净化失败：{exc}", tag="music-auto-refresh")
 
     def _active(self) -> bool:
         return (workers.is_host() and workers.active(self.patch_id, self._stop)) if self.patch_id else not self._stop.is_set()

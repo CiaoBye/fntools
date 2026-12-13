@@ -81,6 +81,7 @@ class PatchContext:
     backup: _backup.BackupManager | None = None
     settings: dict = field(default_factory=dict)
     planned: list[str] = field(default_factory=list)
+    force: bool = False
 
     def __post_init__(self) -> None:
         if self.runner is None: self.runner = Runner(dry_run=self.dry_run)
@@ -190,9 +191,9 @@ def load_patches() -> list[str]:
     return loaded
 
 
-def build_ctx(patch: Patch, *, dry_run: bool = False, with_backup: bool = True) -> PatchContext:
+def build_ctx(patch: Patch, *, dry_run: bool = False, with_backup: bool = True, force: bool = False) -> PatchContext:
     mgr = _backup.BackupManager(patch.meta.id, reason=f"{'dry-run' if dry_run else 'apply'} {patch.meta.name}", meta={"dry_run": dry_run}) if with_backup else None
-    return PatchContext(dry_run=dry_run, runner=Runner(dry_run=dry_run, patch=patch.meta.id), backup=mgr, settings=_store.CONFIG.all())
+    return PatchContext(dry_run=dry_run, runner=Runner(dry_run=dry_run, patch=patch.meta.id), backup=mgr, settings=_store.CONFIG.all(), force=force)
 
 
 def _finish_dry_run(ctx: PatchContext, result: ApplyResult, patch: Patch) -> None:
@@ -364,7 +365,7 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
     if not dry_run:
         _backup.reconcile_superseded(patch.meta.id)
     st = _store.patch_state(patch.meta.id)
-    ctx = build_ctx(patch, dry_run=dry_run, with_backup=True)
+    ctx = build_ctx(patch, dry_run=dry_run, with_backup=True, force=force)
     ctx.backup.note("recovery_role", "revert")
     ctx.backup.note("source_backup_id", st.get("backup_id"))
     _log.audit("patch.disable.start", patch=patch.meta.id, detail=f"dry_run={dry_run}")
@@ -414,6 +415,8 @@ def disable(patch: Patch, *, dry_run: bool = False, force: bool = False) -> Appl
         }
         if revert_ok:
             upd.update(degraded=False, degraded_reason="", degraded_at="")
+            if not rollback_pending:
+                upd["backup_id"] = None
         _store.set_patch_state(patch.meta.id, **upd)
     detail = result.message
     if rolled_back:

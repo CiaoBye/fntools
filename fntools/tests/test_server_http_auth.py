@@ -228,6 +228,45 @@ class ServerHttpAuthTests(unittest.TestCase):
         self.assertIn("artistId", enhancer)
         self.assertIn("aria-label", enhancer)
 
+    def test_backup_delete_http_post_force_and_corrupt_listing(self):
+        with H.isolated_env() as root:
+            from core import backup
+            store.CONFIG.set("require_admin_token", False)
+            f = root / "target.txt"; f.write_text("orig", encoding="utf-8")
+            mgr = backup.BackupManager("p-http", "apply p-http")
+            backup.write_file_tracked(mgr, f, "patched")
+            rec = mgr.commit()
+            store.set_patch_state("p-http", enabled=True, backup_id=rec.backup_id)
+            (env.BACKUP_DIR / "bad-json.json").write_text("{bad", encoding="utf-8")
+
+            httpd = srv.make_server(0, host="127.0.0.1")
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            hdrs = {"Origin": base, "Content-Type": "application/json"}
+            try:
+                status, _, raw = _req(f"{base}/api/backups")
+                self.assertEqual(status, 200)
+                by_id = {b["backup_id"]: b for b in json.loads(raw)["backups"]}
+                self.assertEqual(by_id[rec.backup_id]["in_use_by"], "p-http")
+                self.assertEqual(by_id["bad-json"]["phase"], "corrupt")
+
+                # 普通删除活跃备份返回 409 并标明 can_force；force=True 强制删除成功
+                s409, _, r409 = _req(f"{base}/api/backups/{rec.backup_id}/delete", method="POST", headers=hdrs, body=b"{}")
+                self.assertEqual(s409, 409)
+                self.assertTrue(json.loads(r409).get("can_force"))
+                s200, _, r200 = _req(f"{base}/api/backups/{rec.backup_id}/delete", method="POST", headers=hdrs, body=b'{"force":true}')
+                self.assertEqual(s200, 200)
+                self.assertTrue(json.loads(r200).get("ok"))
+                self.assertIsNone(backup.find_record(rec.backup_id))
+
+                # 损坏记录可直接删除
+                sb, _, _ = _req(f"{base}/api/backups/bad-json/delete", method="POST", headers=hdrs, body=b"{}")
+                self.assertEqual(sb, 200)
+                self.assertFalse((env.BACKUP_DIR / "bad-json.json").exists())
+            finally:
+                httpd.shutdown(); httpd.server_close(); t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

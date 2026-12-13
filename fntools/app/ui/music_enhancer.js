@@ -571,20 +571,30 @@
         state.isBatchOperating = true;
         showToast('正在按逐行记录还原歌手关联...');
         try {
-            const data = await postJson(`${API_BASE}/revert-album-artists`);
+            const data = await postJson(`${API_BASE}/revert-album-artists`, {});
             if (data.data?.ok === false) {
                 const pending = data.data?.pending_count;
-                showToast('还原未完成：' + (data.data?.error || data.data?.message || (pending ? `${pending} 项仍待处理` : '请检查冲突条目')));
+                const reason = data.data?.error || data.data?.message || (pending ? `${pending} 项仍待处理` : '请检查冲突条目');
+                if (data.data?.can_force && await askConfirm({
+                    title: '部分条目还原受阻，是否保留现状并结束净化？', desc: reason,
+                    note: '将清理剩余净化记录，不会覆盖净化后已被修改的曲目。', danger: true, confirmText: '保留现状并结束',
+                })) {
+                    const rf = await postJson(`${API_BASE}/revert-album-artists`, { force: true });
+                    showToast(rf.data?.message || '已结束歌手列表净化。');
+                    await loadArtistsAndStats();
+                    return;
+                }
+                showToast('还原未完成：' + reason);
                 await loadArtistsAndStats();
                 return;
             }
-            showToast('已还原本次对齐的歌手关联。');
+            showToast(data.data?.message || '已还原本次对齐的歌手关联。');
             await loadArtistsAndStats();
         } catch (e) { showToast('还原失败：' + e.message); }
         finally { state.isBatchOperating = false; }
     }
 
-    const WEB_FEATURES = { cover_button: true, auto_fill_year: true };
+    const WEB_FEATURES = { cover_button: true, auto_fill_year: true, artist_align: false };
     async function refreshWebFeatures() {
         try {
             const resp = await fetch(`${API_BASE}/settings`, { credentials: 'include' });
@@ -592,6 +602,7 @@
             if (resp.ok && data.ok && data.data) {
                 WEB_FEATURES.cover_button = data.data.cover_button !== false;
                 WEB_FEATURES.auto_fill_year = data.data.auto_fill_year !== false;
+                WEB_FEATURES.artist_align = data.data.artist_align === true;
             }
         } catch (_) {}
     }
@@ -889,6 +900,19 @@
                 showToast(`日期兼容补齐：写入 ${updated} 首${skipped ? `，跳过已有年份 ${skipped} 首` : ''}${failed ? `，失败 ${failed} 首` : ''}`, failed ? 6000 : 4500);
             }
         }
+        async function postScanAlignIfEnabled() {
+            try {
+                const resp = await nativeFetch(`${API_BASE}/settings`, { credentials: 'include' });
+                const data = await responseJson(resp);
+                if (!resp.ok || data?.ok !== true || data?.data?.artist_align !== true) return;
+                const res = await nativeFetch(`${API_BASE}/align-album-artists`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const payload = await responseJson(res);
+                const aligned = Number(payload?.data?.aligned_tracks_count || 0), removed = Number(payload?.data?.removed_artists_count || 0);
+                if (res.ok && payload?.ok && (aligned || removed)) {
+                    showToast(`扫描后已自动增量净化 ${aligned} 首合唱曲目，清理 ${removed} 位客串歌手`, 4500);
+                }
+            } catch (err) { console.warn('[FnTools] 扫描后增量净化歌手失败：', err); }
+        }
         function finishScan(watch) {
             if (!watch || scanWatch !== watch || watch.repairStarted) return;
             watch.repairStarted = true; clearTimeout(watch.fallbackTimer);
@@ -896,7 +920,7 @@
                 repairEmptyYears(Number.isSafeInteger(watch.afterId) && watch.afterId >= 0 ? watch.afterId : null).catch(err => {
                     console.error('[FnTools] 扫描后日期兼容补齐失败：', err);
                     showToast('扫描后日期补齐失败：' + (err.message || err), 6000);
-                });
+                }).finally(() => { postScanAlignIfEnabled(); });
             }, 1800);
         }
         function observeTaskResponse(response, watch) {

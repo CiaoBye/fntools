@@ -5,6 +5,7 @@ from contextlib import closing
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,17 @@ LOADER_ID, COVER_ID, METADATA_ID, ALIGN_ID, AUTO_REFRESH_ID = (
 )
 AUTO_REFRESH_INTERVAL_KEY = "music_auto_refresh_interval"
 _AUTO_REFRESH_MIN_INTERVAL, _AUTO_REFRESH_MAX_INTERVAL = 30, 24 * 3600
+
+
+def _admin_music_token() -> str:
+    if not (db := _music_service()._find_music_db()):
+        return ""
+    try:
+        with closing(_music_common.connect_ro(db, timeout=5.0)) as conn:
+            rows = conn.execute("SELECT ut.token FROM user_token ut JOIN user u ON u.id=ut.user_id WHERE u.role='admin' AND u.status='active' AND julianday(ut.expired_at)>julianday('now') ORDER BY ut.updated_at DESC, ut.id DESC LIMIT 5").fetchall()
+        return next((t for (t,) in rows if isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9._~-]{16,512}", t)), "")
+    except sqlite3.Error:
+        return ""
 
 
 def _music_service() -> MusicArtistEnhancer:
@@ -160,6 +172,26 @@ class MusicMetadataSync(_MusicFeature):
     def revert(self, ctx: PatchContext) -> ApplyResult:
         return self._sync(ctx, False, ApplyResult(ok=True, message="已关闭扫描后自动补齐年份"))
 
+    def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
+        svc = _music_service()
+        if path == "/album-maintenance/plan" and method in ("GET", "POST"):
+            inc = str((body or {}).get("include_backfill", "1")).lower() not in ("0", "false", "no")
+            res = svc._run_heavy_scan(None, lambda: svc.plan_album_maintenance(include_backfill=inc))
+            if res is None:
+                return 200, {"ok": False, "busy": True, "error": "已有曲库扫描正在进行，请稍候再试"}
+            return 200, {"ok": "error" not in res, "data": res, **({"error": res["error"]} if "error" in res else {})}
+        if path == "/album-maintenance/apply" and method == "POST":
+            b = body or {}
+            token = str(b.get("token") or "").strip() or _admin_music_token()
+            res = svc.apply_album_maintenance(
+                token=token,
+                merge_duplicates=b.get("merge_duplicates", True) not in (False, "false", "0", 0),
+                clean_zombies=b.get("clean_zombies", True) not in (False, "false", "0", 0),
+                backfill_dates=b.get("backfill_dates", False) in (True, "true", "1", 1),
+            )
+            return 200, {"ok": bool(res.get("ok")), "data": res, **({"error": res["error"]} if res.get("error") else {})}
+        return None
+
 
 @register
 class MusicAutoRefresh(_MusicFeature):
@@ -183,14 +215,7 @@ class MusicAutoRefresh(_MusicFeature):
             return self._watcher
 
     def _token(self) -> str:
-        if not (db := _music_service()._find_music_db()):
-            return ""
-        try:
-            with closing(_music_common.connect_ro(db, timeout=5.0)) as conn:
-                rows = conn.execute("SELECT ut.token FROM user_token ut JOIN user u ON u.id=ut.user_id WHERE u.role='admin' AND u.status='active' AND julianday(ut.expired_at)>julianday('now') ORDER BY ut.updated_at DESC, ut.id DESC LIMIT 5").fetchall()
-            return next((t for (t,) in rows if isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9._~-]{16,512}", t)), "")
-        except sqlite3.Error:
-            return ""
+        return _admin_music_token()
 
     def check(self, ctx: PatchContext) -> PatchStatus:
         if missing := self._unavailable(ctx):
@@ -242,9 +267,19 @@ class MusicAutoRefresh(_MusicFeature):
 @register
 class MusicArtistAlign(_MusicFeature):
     _NOOP_MESSAGE = "没有需要净化的合唱曲目或客串歌手，歌手列表保持不变"
+    _SETTLE_SECONDS = 10.0
+    _MIN_RUN_GAP = 15.0
     meta = PatchMeta(id=ALIGN_ID, group="music", name="歌手列表净化",
-                     desc="合唱曲目归入专辑艺术家，移除无独立专辑的客串歌手；关闭即还原。",
-                     version="1.0.0", mode="inject", risk="medium", needs_root=True, default_enabled=False)
+                     desc="合唱曲目归入专辑艺术家，移除无独立专辑的客串歌手，新入库曲目自动持续保持净化；关闭即还原。",
+                     version="1.1.0", mode="inject", risk="medium", needs_root=True, default_enabled=False)
+
+    def __init__(self):
+        self._bg_lock = threading.Lock()
+        self._bg_running = False
+        self._stop_ev = threading.Event()
+        self._last_stamp: tuple = ()
+        self._dirty_since = 0.0
+        self._last_run = 0.0
 
     def check(self, ctx: PatchContext) -> PatchStatus:
         if missing := self._unavailable(ctx):
@@ -256,39 +291,138 @@ class MusicArtistAlign(_MusicFeature):
             aligned, legacy = _align_journal(db_path)
         except sqlite3.Error as exc:
             return PatchStatus(available=True, enabled=_enabled(self.meta.id), healthy=False, message=f"无法读取歌手净化记录：{exc}")
-        if not aligned:
-            st = _store.patch_state(self.meta.id)
-            if st.get("enabled") and st.get("message") == self._NOOP_MESSAGE:
-                _store.set_patch_state(self.meta.id, enabled=False, degraded=False, degraded_reason="")
-        album, guests = stats.get("album_artists_count", 0), stats.get("guest_artists_count", 0)
-        msg = (f"已净化：{album} 位专辑艺术家，关闭开关即可还原" if aligned else f"{album} 位专辑艺术家，{guests} 位客串歌手")
+        enabled = bool(aligned or _enabled(self.meta.id))
+        album, guests, pending_tracks = (
+            stats.get("album_artists_count", 0), stats.get("guest_artists_count", 0), stats.get("pending_tracks_count", 0),
+        )
+        if enabled:
+            if guests or pending_tracks:
+                extra = f"另有 {guests} 位新增客串歌手待净化" if guests else f"另有 {pending_tracks} 首曲目待对齐"
+                msg = f"已开启：{album} 位专辑艺术家，{extra}"
+            else:
+                msg = f"已净化：{album} 位专辑艺术家" + ("，关闭开关即可还原" if aligned else "（持续生效中）")
+        else:
+            msg = f"{album} 位专辑艺术家，{guests} 位客串歌手"
         if legacy and not aligned:
             msg += "；存在旧版全表快照（无法自动还原，已保留）"
-        return PatchStatus(available=True, enabled=aligned, healthy=True if aligned else None, message=msg,
+        return PatchStatus(available=True, enabled=enabled, healthy=True if enabled else None, message=msg,
                            details={"align": {**stats, "has_journal": aligned, "legacy_snapshot": legacy}})
+
+    def _bg_can_write(self) -> bool:
+        st = _store.patch_state(self.meta.id)
+        return not self._stop_ev.is_set() and workers.is_host() and bool(st.get("enabled")) and not st.get("stopping")
 
     def apply(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
-            return ApplyResult(ok=True, message="预演：将把合唱曲目归入专辑艺术家")
-        if _align_journal(_music_service()._find_music_db(ctx))[0]:
-            return ApplyResult(ok=True, message="歌手列表已处于净化状态")
+            return ApplyResult(ok=True, message="预演：将把合唱曲目归入专辑艺术家并持续保持净化")
+        _store.set_patch_state(self.meta.id, stopping=False)
+        self._stop_ev.clear()
         res: dict[str, Any] = _music_service().align_album_artists()
         if not res.get("ok"):
             return ApplyResult(ok=False, message=str(res.get("error") or "净化未完成"))
-        if not res.get("aligned_tracks_count") and not res.get("removed_artists_count"):
-            return ApplyResult(ok=True, message=self._NOOP_MESSAGE)
-        return ApplyResult(ok=True, message=f"已对齐 {res.get('aligned_tracks_count', 0)} 首合唱曲目，清理 {res.get('removed_artists_count', 0)} 位客串歌手，当前 {res.get('total_artists_now', 0)} 位专辑艺术家")
+        with self._bg_lock:
+            self._last_stamp = _music_service()._db_stamp(_music_service()._find_music_db(ctx))
+            self._dirty_since = 0.0
+            self._last_run = time.monotonic()
+        aligned_n, removed_n, total_now = res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0), res.get("total_artists_now", 0)
+        if not aligned_n and not removed_n:
+            return ApplyResult(ok=True, message=f"已开启歌手列表净化，当前 {total_now} 位专辑艺术家无需调整，后续新入库将自动保持净化")
+        return ApplyResult(ok=True, message=f"已对齐 {aligned_n} 首合唱曲目，清理 {removed_n} 位客串歌手，当前 {total_now} 位专辑艺术家")
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
             return ApplyResult(ok=True, message="预演：将按逐行记录还原歌手关联")
+        _store.set_patch_state(self.meta.id, stopping=True)
+        self._stop_ev.set()
         try:
-            if not _align_journal(_music_service()._find_music_db(ctx))[0]:
-                return ApplyResult(ok=True, message="没有待还原的净化记录")
-            res: dict[str, Any] = _music_service().revert_album_artists()
+            db_path = _music_service()._find_music_db(ctx)
+            has_journal, has_legacy = _align_journal(db_path)
+            if not has_journal and not (has_legacy and not ctx.force):
+                _store.set_patch_state(self.meta.id, enabled=False, stopping=False)
+                return ApplyResult(ok=True, message="已关闭歌手列表净化")
+            res: dict[str, Any] = _music_service().revert_album_artists(force=bool(ctx.force))
         except sqlite3.Error as exc:
+            _store.set_patch_state(self.meta.id, stopping=False)
             return ApplyResult(ok=False, message=f"歌手净化记录还原失败：{exc}")
         if res.get("ok") is False:
+            _store.set_patch_state(self.meta.id, stopping=False)
             pending = res.get("pending_count")
-            return ApplyResult(ok=False, message=str(res.get("error") or res.get("message") or (f"{pending} 项仍待处理" if pending else "还原未完成，请检查冲突条目")))
-        return ApplyResult(ok=True, message="已还原净化前的歌手关联")
+            reasons = "；".join(dict.fromkeys(str(item.get("reason") or "") for item in (res.get("skipped") or [])[:3] if item.get("reason")))
+            base = str(res.get("error") or res.get("message") or (f"{pending} 项仍待处理" if pending else "还原未完成，请检查冲突条目"))
+            return ApplyResult(ok=False, message=f"{base}（{reasons}）" if reasons and reasons not in base else base)
+        _store.set_patch_state(self.meta.id, enabled=False, stopping=False)
+        return ApplyResult(ok=True, message=str(res.get("message") or "已还原净化前的歌手关联"))
+
+    def on_start(self, ctx: PatchContext) -> None:
+        self._stop_ev.clear()
+        self.reconcile_worker(ctx)
+
+    def on_stop(self, ctx: PatchContext) -> None:
+        self._stop_ev.set()
+
+    def _run_background_align(self) -> None:
+        try:
+            if not self._bg_can_write():
+                return
+            svc = _music_service()
+            db_path = svc._find_music_db()
+            if not db_path or not _album_align.needs_align(db_path):
+                return
+            res = svc.align_album_artists(can_write=self._bg_can_write)
+            if res.get("ok") and (res.get("aligned_tracks_count") or res.get("removed_artists_count")):
+                _log.info(f"检测到曲库变更，自动增量净化 {res.get('aligned_tracks_count', 0)} 首合唱曲目、清理 {res.get('removed_artists_count', 0)} 位客串歌手", tag="music")
+        except Exception as exc:
+            _log.warn(f"后台自动净化歌手列表失败：{exc}", tag="music")
+        finally:
+            with self._bg_lock:
+                self._bg_running = False
+                self._last_run = time.monotonic()
+                if db := _music_service()._find_music_db():
+                    self._last_stamp = _music_service()._db_stamp(db)
+                self._dirty_since = 0.0
+
+    def reconcile_worker(self, ctx: PatchContext) -> None:
+        st = _store.patch_state(self.meta.id)
+        if not workers.is_host() or not st.get("enabled") or st.get("stopping"):
+            self._stop_ev.set()
+            return
+        self._stop_ev.clear()
+        svc = _music_service()
+        db_path = svc._find_music_db(ctx)
+        if not db_path:
+            return
+        stamp, now = svc._db_stamp(db_path), time.monotonic()
+        with self._bg_lock:
+            if self._bg_running:
+                return
+            if not self._last_stamp:
+                self._last_stamp = stamp
+                if _album_align.needs_align(db_path):
+                    self._dirty_since = now - self._SETTLE_SECONDS
+                else:
+                    return
+            elif stamp != self._last_stamp:
+                self._last_stamp = stamp
+                self._dirty_since = now
+                return
+            if not self._dirty_since or now - self._dirty_since < self._SETTLE_SECONDS or now - self._last_run < self._MIN_RUN_GAP:
+                return
+            self._bg_running = True
+            self._dirty_since = 0.0
+        threading.Thread(target=self._run_background_align, daemon=True, name="fntools-music-align").start()
+
+    def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
+        if path == "/align-now" and method == "POST":
+            res = _music_service().align_album_artists()
+            if not res.get("ok"):
+                return 200, {"ok": False, "error": str(res.get("error") or "增量净化未完成"), "data": res}
+            with self._bg_lock:
+                self._last_run = time.monotonic()
+                if db := _music_service()._find_music_db():
+                    self._last_stamp = _music_service()._db_stamp(db)
+                self._dirty_since = 0.0
+            a, r, total = res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0), res.get("total_artists_now", 0)
+            msg = (f"增量净化完成：对齐 {a} 首曲目，清理 {r} 位客串歌手，当前 {total} 位专辑艺术家"
+                   if (a or r) else f"歌手列表已是最新净化状态（{total} 位专辑艺术家）")
+            return 200, {"ok": True, "message": msg, "data": res}
+        return None

@@ -515,7 +515,7 @@ def list_records() -> list[BackupRecord]: return scan_records()[0]
 
 
 def find_record(backup_id: str) -> BackupRecord | None:
-    if not backup_id or "/" in backup_id or "\\" in backup_id or ".." in backup_id:
+    if not backup_id or backup_id in {".", ".."} or backup_id.startswith(".") or "/" in backup_id or "\\" in backup_id or ".." in backup_id:
         return None
     p = env.BACKUP_DIR / f"{backup_id}.json"
     fpath = str(p)
@@ -718,19 +718,16 @@ def active_backup_owners(all_records: list[BackupRecord] | None = None) -> dict[
     patches = _store_mod.STATE.get("patches", {}) or {}
     if isinstance(patches, dict):
         for pid, state in patches.items():
-            if not isinstance(state, dict):
-                continue
-            if isinstance(bid := state.get("backup_id"), str) and bid:
-                _mark_chain(bid, pid)
-            if isinstance(asgn := state.get("assignments"), dict):
-                for entry in asgn.values():
-                    if isinstance(entry, dict) and isinstance(ebid := entry.get("backup_id"), str) and ebid:
-                        _mark_chain(ebid, pid)
+            if not isinstance(state, dict): continue
+            active_patch = bool(state.get("enabled") or state.get("rollback_pending"))
+            if active_patch and isinstance(bid := state.get("backup_id"), str) and bid: _mark_chain(bid, pid)
+            for entry in (state.get("assignments") or {}).values() if isinstance(state.get("assignments"), dict) else ():
+                if isinstance(entry, dict) and isinstance(ebid := entry.get("backup_id"), str) and ebid:
+                    if active_patch or ((tr := by_id.get(ebid)) is not None and not tr.reverted): _mark_chain(ebid, pid)
     for rec in all_records:
-        if not rec.reverted and _is_interrupted(rec, patches, by_id):
+        if not rec.reverted and rec.phase == "rollback-handoff":
             owners.setdefault(rec.backup_id, rec.patch_id)
-            if isinstance(rec.meta, dict) and isinstance(src_id := rec.meta.get("source_backup_id"), str) and src_id:
-                _mark_chain(src_id, rec.patch_id)
+            if isinstance(rec.meta, dict) and isinstance(src_id := rec.meta.get("source_backup_id"), str) and src_id: _mark_chain(src_id, rec.patch_id)
     return owners
 
 
@@ -740,22 +737,22 @@ def _state_read_error() -> str:
     return str(_store_mod.STATE.read_error or "")
 
 
-def in_use_by(backup_id: str) -> str | None:
-    if (rec := find_record(backup_id)) is None:
-        return None
-    return "state-unreadable" if _state_read_error() else _record_owner(rec, active_backup_owners())
-
-
-def _record_owner(rec: BackupRecord, owners: dict[str, str]) -> str | None:
+def record_owner(rec: BackupRecord, owners: dict[str, str]) -> str | None:
     sup = rec.meta.get("superseded_by") if isinstance(rec.meta, dict) else None
     return owners.get(rec.backup_id) if (not rec.reverted or (isinstance(sup, str) and sup)) else None
 
 
+def in_use_by(backup_id: str) -> str | None:
+    if (rec := find_record(backup_id)) is None: return None
+    return "state-unreadable" if _state_read_error() else record_owner(rec, active_backup_owners())
+
+
+_record_owner = record_owner
+
+
 def _is_interrupted(rec: BackupRecord, patches: Any, by_id: dict[str, BackupRecord]) -> bool:
-    if rec.reverted or not rec.items:
-        return False
-    if rec.phase in {"pending", "rollback-pending", "rollback-handoff"}:
-        return True
+    if rec.reverted or not rec.items: return False
+    if rec.phase in {"pending", "rollback-pending", "rollback-handoff"}: return True
     state = patches.get(rec.patch_id) if isinstance(patches, dict) else None
     bid = state.get("backup_id") if isinstance(state, dict) else None
     cur = by_id.get(bid) if isinstance(bid, str) else None
@@ -766,34 +763,64 @@ def _is_interrupted(rec: BackupRecord, patches: Any, by_id: dict[str, BackupReco
 @operation_locked
 def interrupted_records() -> list[BackupRecord]:
     from . import store as _store_mod
-    patches = _store_mod.STATE.get("patches", {})
-    records = {r.backup_id: r for r in list_records()}
+    patches, records = _store_mod.STATE.get("patches", {}), {r.backup_id: r for r in list_records()}
     return [r for r in records.values() if _is_interrupted(r, patches, records)]
 
 
+def _detach_backup_refs(backup_id: str) -> None:
+    from . import store as _store_mod
+    if _state_read_error(): return
+    with _store_mod.STATE_LOCK:
+        patches = _store_mod.STATE.get("patches", {})
+        if not isinstance(patches, dict): return
+        changed = False
+        for state in patches.values():
+            if not isinstance(state, dict): continue
+            if state.get("backup_id") == backup_id:
+                state["backup_id"] = None; changed = True
+                if not state.get("enabled"): state["rollback_pending"] = False
+            for entry in (state.get("assignments") or {}).values() if isinstance(state.get("assignments"), dict) else ():
+                if isinstance(entry, dict) and entry.get("backup_id") == backup_id: entry["backup_id"] = None; changed = True
+        if changed: _store_mod.STATE.set("patches", patches)
+
+
 @operation_locked
-def delete_record(backup_id: str) -> bool:
+def delete_record(backup_id: str, *, force: bool = False) -> bool:
+    if not backup_id or backup_id in {".", ".."} or backup_id.startswith(".") or "/" in backup_id or "\\" in backup_id or ".." in backup_id: return False
     records, corrupt = scan_records()
     rec = next((r for r in records if r.backup_id == backup_id), None)
-    return bool(rec and _delete_records(records, corrupt, [rec]))
+    if rec is None:
+        bad = next((c for c in corrupt if c.get("backup_id") == backup_id), None)
+        if not bad: return False
+        p = Path(bad["path"])
+        try:
+            if p.parent.resolve() != env.BACKUP_DIR.resolve() or p.is_symlink(): return False
+            shutil.rmtree(env.BACKUP_DIR / "trees" / backup_id, ignore_errors=True)
+            p.unlink(missing_ok=True); _RECORD_CACHE.pop(str(p), None)
+            _log.audit("backup.delete", patch="corrupt", detail=f"backup_id={backup_id}"); return True
+        except OSError as exc:
+            _log.error(f"删除损坏备份记录 {backup_id} 失败：{exc}"); return False
+    if not _delete_records(records, corrupt, [rec]): return False
+    if force:
+        _detach_backup_refs(backup_id)
+        _log.audit("backup.force_delete", patch=rec.patch_id, detail=f"backup_id={backup_id}")
+    return True
 
 
 def _delete_records(records: list[BackupRecord], corrupt: list[dict[str, str]], candidates: list[BackupRecord]) -> int:
     removed = {r.backup_id for r in candidates if _delete_record_files(r)}
-    if removed:
-        gc_blobs(([r for r in records if r.backup_id not in removed], corrupt))
+    if removed: gc_blobs(([r for r in records if r.backup_id not in removed], corrupt))
     return len(removed)
 
 
 def _delete_record_files(rec: BackupRecord) -> bool:
     try:
         shutil.rmtree(env.BACKUP_DIR / "trees" / rec.backup_id, ignore_errors=True)
-        rec.path.unlink()
+        rec.path.unlink(); _RECORD_CACHE.pop(str(rec.path), None)
         _log.audit("backup.delete", patch=rec.patch_id, detail=f"backup_id={rec.backup_id}")
         return True
     except OSError as exc:
-        _log.error(f"删除备份记录 {rec.backup_id} 失败：{exc}")
-        return False
+        _log.error(f"删除备份记录 {rec.backup_id} 失败：{exc}"); return False
 
 
 @operation_locked

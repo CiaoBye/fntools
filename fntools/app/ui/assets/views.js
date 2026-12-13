@@ -114,6 +114,7 @@ function collectConfigFields(root, attr = 'k') {
 const collectConfigFromTabs = () => collectConfigFields($('#tab-config'), 'k');
 
 function backupStatus(b) {
+  if (b.phase === 'corrupt') return '<span class="badge warn">记录损坏</span>';
   if (b.reverted || b.phase === 'reverted') return '<span class="badge off">已回滚</span>';
   if (b.phase === 'rollback-pending') return '<span class="badge warn">回滚未完成</span>';
   if (b.phase === 'pending') return '<span class="badge warn">应用未完成</span>';
@@ -123,12 +124,16 @@ function backupStatus(b) {
 async function loadBackups() {
   const seq = ++backupsReqSeq, res = await api('/api/backups');
   if (seq !== backupsReqSeq) return;
-  const nameOf = (id) => (PATCHES.find(p => p.meta.id === id)?.meta.name) || id;
+  const nameOf = (id) => {
+    if (!id) return '未知（已损坏）';
+    if (id === 'music-artist-enhancer') return '飞牛音乐网页入口（随音乐功能启停）';
+    return (PATCHES.find(p => p.meta.id === id)?.meta.name) || id;
+  };
   const rows = (res.backups || []).map(b => `<tr>
     <td class="muted nowrap cell-mono" data-label="编号" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
-    <td data-label="功能"><b>${esc(nameOf(b.patch_id))}</b></td><td class="muted nowrap" data-label="创建时间">${esc(b.created_at)}</td>
+    <td data-label="功能"><b>${esc(nameOf(b.patch_id))}</b></td><td class="muted nowrap" data-label="创建时间">${esc(b.created_at || '—')}</td>
     <td class="nowrap" data-label="项数">${esc(b.items)} 项</td><td class="nowrap" data-label="状态">${backupStatus(b)}</td>
-    <td class="nowrap" data-label="操作"><div class="cell-actions">${b.reverted ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button class="btn btn-sm ghost" disabled title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：停用该功能或先回滚后才能删除">删除</button>` : `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></td>
+    <td class="nowrap" data-label="操作"><div class="cell-actions">${b.reverted || b.phase === 'corrupt' ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-in-use="${esc(b.in_use_by)}" data-applied="true" title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：建议先停用或回滚，点击可二次确认强制删除">强制删除</button>` : `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></td>
   </tr>`).join('');
   $('#backup-body').innerHTML = rows || '<tr><td colspan="6"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></td></tr>';
 }
@@ -256,12 +261,17 @@ document.addEventListener('click', async (e) => {
   }
   const delBtn = e.target.closest('[data-del-backup]');
   if (delBtn) {
-    const desc = delBtn.dataset.applied === 'true' ? '该备份尚未回滚，删除后将无法通过此快照还原。确认删除该备份记录？' : '确认删除该备份记录？';
-    if (!await askConfirm({ title: '删除这条备份', desc, danger: true, confirmText: '删除' })) return;
+    const inUse = delBtn.dataset.inUse || '';
+    const ownerName = inUse === 'music-artist-enhancer' ? '飞牛音乐网页入口' : (PATCHES.find(p => p.meta.id === inUse)?.meta.name || inUse);
+    const title = inUse ? '强制删除生效中的恢复点' : '删除这条备份';
+    const desc = inUse
+      ? `该备份是「${ownerName}」当前关联的恢复点。建议先停用该功能或执行回滚；若确认放弃此快照，强制删除将移除备份文件并解除引用（不影响当前已生效状态）。`
+      : (delBtn.dataset.applied === 'true' ? '该备份尚未回滚，删除后将无法通过此快照还原。确认删除该备份记录？' : '确认删除该备份记录？');
+    if (!await askConfirm({ title, desc, danger: true, confirmText: inUse ? '强制删除' : '删除' })) return;
     await runBtnAction(delBtn, async () => {
       try {
-        const r = await api(`/api/backups/${encodeURIComponent(delBtn.dataset.delBackup)}`, { method: 'DELETE' });
-        toast(r.ok ? '备份记录已删除' : ('删除失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
+        const r = await api(`/api/backups/${encodeURIComponent(delBtn.dataset.delBackup)}/delete`, { method: 'POST', body: { force: Boolean(inUse) } });
+        toast(r.ok ? (r.message || '备份记录已删除') : ('删除失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
         await loadBackups();
       } catch (err) { toast('删除备份失败：' + err.message, 'err'); }
     });
@@ -359,6 +369,16 @@ document.addEventListener('click', async (e) => {
         await loadPatches();
       } catch (err) { toast('升级失败：' + err, 'err'); }
     });
+  } else if (act === 'music-album-maintenance') {
+    showAlbumMaintenance();
+  } else if (act === 'music-align-now') {
+    await runBtnAction(actBtn, async () => {
+      try {
+        const r = await api('/api/patch-custom/music-artist-align/align-now', { method: 'POST', body: {} });
+        toast(r.ok ? (r.message || '增量净化完成') : ('净化失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
+        await loadPatches();
+      } catch (err) { toast('增量净化失败：' + err.message, 'err'); }
+    });
   } else if (act === 'music-metadata-drift') {
     const label = actBtn.textContent; actBtn.disabled = true; actBtn.textContent = '检测中…';
     toast('正在对比文件内嵌标签与飞牛库里的值，请稍候…', '');
@@ -455,6 +475,22 @@ document.addEventListener('change', async (e) => {
   toggle.disabled = true;
   try {
     const r = await api(`/api/patches/${pid}/${wantEnable ? 'enable' : 'disable'}`, { method: 'POST', body: {} });
+    if (!r.ok && !wantEnable && pid === 'music-artist-align') {
+      toggle.checked = true;
+      const forceClose = await askConfirm({
+        title: '部分条目还原受阻，是否强制关闭？',
+        desc: r.message || '部分曲目在净化后被外部修改，无法按原记录自动还原。',
+        note: '选择「保留现状并关闭」将仅清理剩余净化记录并关闭开关，不会覆盖当前已修改的曲目。',
+        danger: true, confirmText: '保留现状并关闭',
+      });
+      if (forceClose) {
+        const rf = await api(`/api/patches/${pid}/disable`, { method: 'POST', body: { force: true } });
+        toast(rf.ok ? `已停用：${rf.message || '完成'}` : `停用失败：${rf.message || ''}`, rf.ok ? 'ok' : 'err');
+        if (rf.ok) toggle.checked = false;
+      }
+      await loadPatches();
+      return;
+    }
     toast(r.ok ? `${wantEnable ? '已启用' : '已停用'}：${r.message || (wantEnable ? '生效' : '完成')}` : `${wantEnable ? '启用' : '停用'}失败：${r.message || ''}`, r.ok ? 'ok' : 'err');
     if (!r.ok) toggle.checked = !wantEnable;
     await loadPatches();

@@ -147,7 +147,9 @@ def handle_patch_action(h: Any, method: str, path: str, query: dict, srv: Any) -
         return h.json(404, {"error": f"补丁不存在：{pid}"})
     if not action and method == "GET": return h.json(200, srv.patch_view(p))
     if action == "enable" and method == "POST": return h.json(200, _patch.enable(p, dry_run=srv._as_bool(h.read_json().get("dry_run"))).to_dict())
-    if action == "disable" and method == "POST": return h.json(200, _patch.disable(p, dry_run=srv._as_bool(h.read_json().get("dry_run"))).to_dict())
+    if action == "disable" and method == "POST":
+        body = h.read_json()
+        return h.json(200, _patch.disable(p, dry_run=srv._as_bool(body.get("dry_run")), force=srv._as_bool(body.get("force"))).to_dict())
     if action == "config" and method == "GET":
         keys = set((p.meta.config_schema or {}).keys())
         return h.json(200, {k: srv._mask(v) if k in srv.SECRET_KEYS and isinstance(v, str) else v for k, v in _store.CONFIG.all().items() if k in keys})
@@ -196,13 +198,19 @@ def handle_config(h: Any, method: str, query: dict, srv: Any) -> None:
 
 def handle_backups(h: Any, method: str, path: str, srv: Any) -> bool:
     if path == "/api/backups" and method == "GET":
-        records = _backup.list_records()
+        records, corrupt = _backup.scan_records()
         owners = _backup.active_backup_owners(records)
-        h.json(200, {"backups": [{
+        items = [{
             "backup_id": r.backup_id, "patch_id": r.patch_id, "created_at": r.created_at, "reason": r.reason,
             "items": len(r.items), "applied": r.applied, "reverted": r.reverted, "phase": r.phase,
-            "applied_at": r.applied_at, "reverted_at": r.reverted_at, "in_use_by": None if r.reverted else owners.get(r.backup_id),
-        } for r in records]})
+            "applied_at": r.applied_at, "reverted_at": r.reverted_at, "in_use_by": _backup.record_owner(r, owners),
+        } for r in records]
+        items.extend({
+            "backup_id": c["backup_id"], "patch_id": "", "created_at": "", "reason": c["error"],
+            "items": 0, "applied": False, "reverted": False, "phase": "corrupt",
+            "applied_at": None, "reverted_at": None, "in_use_by": None,
+        } for c in corrupt)
+        h.json(200, {"backups": items})
         return True
     if path == "/api/backups/prune-reverted" and method == "POST":
         count = _backup.delete_reverted_records()
@@ -216,11 +224,17 @@ def handle_backups(h: Any, method: str, path: str, srv: Any) -> bool:
         h.json(404, {"error": "备份记录不存在"}) if res is None else h.json(200, {"ok": not (res["errors"] or res["skipped"]), **res}); return True
     if m := (re.fullmatch(r"/api/backups/([^/]+)", path) if method == "DELETE" else (re.fullmatch(r"/api/backups/([^/]+)/delete", path) if method == "POST" else None)):
         bid = urllib.parse.unquote(m[1])
+        body = h.read_json() if method == "POST" else {}
+        force = srv._as_bool(body.get("force"))
         with _backup.OPERATIONS:
-            if owner := _backup.in_use_by(bid):
-                h.json(409, {"ok": False, "error": f"该备份是补丁 {owner} 当前生效的恢复点，停用补丁或回滚后才能删除"}); return True
-            ok = _backup.delete_record(bid)
-        h.json(200, {"ok": True, "message": "备份记录已删除"}) if ok else h.json(404, {"error": "备份记录不存在或删除失败"}); return True
+            owner = _backup.in_use_by(bid)
+            if owner == "state-unreadable":
+                h.json(409, {"ok": False, "error": "状态文件损坏或不可读，拒绝删除备份记录"}); return True
+            if owner and not force:
+                h.json(409, {"ok": False, "in_use_by": owner, "can_force": True,
+                             "error": f"该备份是补丁 {owner} 当前生效的恢复点，停用补丁或回滚后才能删除（如需放弃快照可强制删除）"}); return True
+            ok = _backup.delete_record(bid, force=bool(force and owner))
+        h.json(200, {"ok": True, "message": "备份记录已强制删除" if (force and owner) else "备份记录已删除"}) if ok else h.json(404, {"error": "备份记录不存在或删除失败"}); return True
     return False
 
 

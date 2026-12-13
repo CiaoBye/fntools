@@ -315,6 +315,100 @@ function showMetadataDrift(data) {
   };
 }
 
+function showAlbumMaintenance() {
+  const base = '/api/patch-custom/music-metadata-sync/album-maintenance';
+  const dialog = openToolDialog('整理重复专辑与历史日期', `
+    <p class="muted">合并因年份/日期格式不同分裂出的同名专辑、清理 0 曲目空专辑，并可选回填历史空日期专辑；全程不改曲目 ID，播放历史、收藏与歌单 100% 保留。</p>
+    <div class="tool-content" tabindex="0" data-results></div>
+    <div role="status" aria-live="polite" data-status></div>
+    <div class="tool-footer">
+      <label class="hidden check-label" data-backfill-wrap><input type="checkbox" data-backfill><span>同时回填历史空日期专辑（防后续改单曲分裂）</span></label>
+      <button type="button" class="btn btn-sm" data-rescan>重新检测</button>
+      <button type="button" class="btn primary" data-commit disabled>开始整理</button>
+    </div>`);
+  const results = dialog.querySelector('[data-results]'), status = dialog.querySelector('[data-status]');
+  const backfillWrap = dialog.querySelector('[data-backfill-wrap]'), backfillChk = dialog.querySelector('[data-backfill]');
+  const rescanBtn = dialog.querySelector('[data-rescan]'), commitBtn = dialog.querySelector('[data-commit]');
+  let planData = null, planSeq = 0;
+  const syncCommit = () => {
+    if (dialog.dataset.writing === 'true') { commitBtn.disabled = true; return; }
+    const s = planData?.summary || {};
+    const hasWork = (s.duplicate_groups || 0) > 0 || (s.zombies || 0) > 0 || (backfillChk.checked && (s.backfill_albums || 0) > 0);
+    commitBtn.disabled = !hasWork;
+  };
+  backfillChk.onchange = syncCommit;
+  function renderPlan(d, scanningDates = false) {
+    planData = d || {};
+    const s = planData.summary || {}, dups = planData.duplicate_groups || [], zombies = planData.zombies || [], bfs = planData.backfill_items || [], confs = planData.backfill_conflicts || [];
+    const blocks = [];
+    if (planData.warnings?.length) blocks.push(`<div class="drift-warn">${planData.warnings.map(esc).join('<br>')}</div>`);
+    if (dups.length) {
+      blocks.push(`<p><b>同名分裂专辑（${dups.length} 组，将合并移除 ${s.drop_albums || 0} 张，迁移 ${s.moved_tracks || 0} 首曲目）</b></p><ul class="tool-results">${dups.slice(0, 30).map(g => `<li><strong>${esc(g.name)}</strong>${g.artist_names?.length ? ' · ' + esc(g.artist_names.join(' / ')) : ''}<div class="muted">保留 #${g.keep.id}（${esc(g.keep.release_date || '无日期')}，${g.keep.active_tracks} 首）← 合并 ${g.drops.map(d => `#${d.id}(${esc(d.release_date || '无日期')}/${d.active_tracks}首)`).join('、')}${g.target_release_date ? ' → 统一日期 ' + esc(g.target_release_date) : ''}</div></li>`).join('')}</ul>`);
+    }
+    if (zombies.length) {
+      blocks.push(`<p><b>0 曲目空专辑（${zombies.length} 张）</b></p><div class="muted">${zombies.slice(0, 20).map(z => esc(z.name || `#${z.id}`)).join('、')}${zombies.length > 20 ? ` 等共 ${zombies.length} 张` : ''}</div>`);
+    }
+    if (scanningDates && (s.null_date_albums || 0) > 0) {
+      blocks.push(`<p class="muted">正在扫描 ${s.null_date_albums} 张空日期历史专辑的音频标签…</p>`);
+    } else if (bfs.length) {
+      backfillWrap.classList.remove('hidden');
+      blocks.push(`<p><b>可回填日期的历史旧专辑（${bfs.length} 张）</b></p><div class="muted">${bfs.slice(0, 12).map(b => `${esc(b.name)} → ${esc(b.release_date)}`).join('；')}${bfs.length > 12 ? ` ……共 ${bfs.length} 张` : ''}</div>`);
+    }
+    if (confs.length) {
+      blocks.push(`<details><summary class="muted">跳过 ${confs.length} 张曲目日期不一致的专辑</summary><ul class="tool-results">${confs.slice(0, 20).map(c => `<li>${esc(c.name)}<div class="muted">${esc(c.reason)}</div></li>`).join('')}</ul></details>`);
+    }
+    results.innerHTML = blocks.join('') || '<p>曲库专辑状态干净，没有发现重复同名专辑、空专辑或可回填的历史日期。</p>';
+    const dateTail = scanningDates ? ` · 正在检查 ${s.null_date_albums || 0} 张老专辑日期…` : ` · 可回填日期 ${bfs.length} 张`;
+    status.textContent = `共检查 ${s.total_albums || 0} 张专辑 · 分裂 ${dups.length} 组 · 空专辑 ${zombies.length} 张${dateTail}`;
+    syncCommit();
+  }
+  async function loadPlan() {
+    const seq = ++planSeq;
+    commitBtn.disabled = true; rescanBtn.disabled = true; backfillWrap.classList.add('hidden'); backfillChk.checked = false;
+    status.textContent = '正在检测重复专辑与空专辑…'; results.innerHTML = '';
+    try {
+      const fast = await api(base + '/plan?include_backfill=0');
+      if (seq !== planSeq || !dialog.isConnected) return;
+      if (!fast.ok) throw new Error(fast.error || '扫描失败');
+      const needDates = (fast.data?.summary?.null_date_albums || 0) > 0;
+      renderPlan(fast.data, needDates);
+      if (needDates) {
+        const full = await api(base + '/plan?include_backfill=1');
+        if (seq !== planSeq || !dialog.isConnected) return;
+        if (full.ok) renderPlan(full.data, false);
+        else status.textContent += '；老专辑日期扫描失败：' + (full.error || '未知原因');
+      }
+    } catch (err) {
+      if (seq === planSeq && dialog.isConnected) status.textContent = '扫描失败：' + err.message;
+    } finally {
+      if (seq === planSeq && dialog.isConnected) rescanBtn.disabled = false;
+    }
+  }
+  rescanBtn.onclick = loadPlan;
+  commitBtn.onclick = async () => {
+    const s = planData?.summary || {}, doBackfill = backfillChk.checked && (s.backfill_albums || 0) > 0;
+    const desc = [s.duplicate_groups ? `合并 ${s.duplicate_groups} 组重复专辑` : '', s.zombies ? `清理 ${s.zombies} 张空专辑` : '', doBackfill ? `回填 ${s.backfill_albums} 张历史专辑发行日期` : ''].filter(Boolean).join('，');
+    if (!await askConfirm({ title: '确认整理专辑', desc: `将执行：${desc}。`, note: '只调整专辑归属与发行日期，不改动曲目 ID，播放历史、收藏、歌单和歌词偏好全部保留。', confirmText: '开始整理' }) || !dialog.isConnected) return;
+    planSeq++;
+    commitBtn.disabled = true; rescanBtn.disabled = true; setToolWriting(dialog, true); status.textContent = '正在整理专辑并重建搜索索引…';
+    try {
+      const r = await api(base + '/apply', { method: 'POST', body: { token: readMusicToken(), merge_duplicates: true, clean_zombies: true, backfill_dates: doBackfill } });
+      if (!r.ok) throw new Error(r.error || r.data?.error || '整理失败');
+      const d = r.data || {};
+      const msg = (d.message || '整理完成') + (d.index_rebuilt ? '，已重建飞牛搜索索引' : '');
+      toast(msg, 'ok');
+      await loadPlan();
+      status.textContent = msg + (d.warnings?.length ? '；' + d.warnings.join('；') : '');
+      await loadPatches().catch(() => {});
+    } catch (err) {
+      status.textContent = '整理失败：' + err.message; toast('整理专辑失败：' + err.message, 'err'); syncCommit();
+    } finally {
+      setToolWriting(dialog, false); rescanBtn.disabled = false;
+    }
+  };
+  loadPlan();
+}
+
 function setupDrawerModal(overlay, label, options = {}) {
   overlay.className = 'fn-drawer-scrim';
   return attachModalBehavior(overlay, { label, ...options });
