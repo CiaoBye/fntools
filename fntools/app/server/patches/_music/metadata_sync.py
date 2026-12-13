@@ -29,7 +29,7 @@ MUSIC_WEB_HTTPS_PORT = _env.MUSIC_WEB_HTTPS_PORT
 MUSIC_COVER_PATH = "/music/api/v1/static/cover"
 _YEAR_RE = re.compile(r"(?<!\d)(\d{4})(?:\d{4})?(?!\d)")
 _ALNUM_RE = re.compile(r"[^a-z0-9]")
-_SPLIT_RE = re.compile(r"\s*/\s*")
+_SPLIT_RE = re.compile(r"\s*(?:[;；]|/)\s*")
 
 
 def extract_audio_year(tags: dict[str, str]) -> str:
@@ -62,7 +62,8 @@ def read_audio_tags(path: str, *, runner: Callable[..., Any] = subprocess.run) -
         if str(v).strip() and ((k := str(rk).lower()).startswith("lyrics-") or _ALNUM_RE.sub("", k) in ("lyrics", "unsyncedlyrics", "syncedlyrics"))
     ))
     return {
-        "title": low.get("title", ""), "artist": low.get("artist") or low.get("album_artist", ""),
+        "title": low.get("title", ""),
+        "artist": low.get("artist") or low.get("album_artist") or low.get("albumartist") or low.get("album artist", ""),
         "album": low.get("album", ""), "genre": low.get("genre", ""), "year": extract_audio_year(low),
         "lyrics": lyric_vals[0] if len(lyric_vals) == 1 else (None if lyric_vals else ""),
         "_lyrics_issue": "内嵌歌词有多份不同内容，无法确定更新来源，已保留原值" if len(lyric_vals) > 1 else "",
@@ -94,8 +95,27 @@ def split_names(value: str) -> list[str]:
     return [p.strip() for p in _SPLIT_RE.split(value or "") if p.strip()]
 
 
-def same_names(db_value: str, file_value: str) -> bool:
-    return sorted(p.lower() for p in split_names(db_value)) == sorted(p.lower() for p in split_names(file_value))
+def resolve_names(value: str, known_names: Any = None) -> list[str]:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return []
+    if known_names and cleaned.lower() in known_names:
+        return [cleaned]
+    return split_names(cleaned)
+
+
+def _norm_name_set(value: Any, known_names: Any = None) -> set[str]:
+    if isinstance(value, (list, tuple, set)):
+        return {str(x).strip().lower() for x in value if str(x).strip()}
+    return {p.lower() for p in resolve_names(str(value or ""), known_names)}
+
+
+def same_names(db_value: Any, file_value: str, *, known_names: Any = None) -> bool:
+    db_set = _norm_name_set(db_value)
+    raw_file = (file_value or "").strip()
+    if len(db_set) == 1 and raw_file and raw_file.lower() in db_set:
+        return True
+    return db_set == _norm_name_set(raw_file, known_names)
 
 
 def local_lyrics_store(db_path: Path) -> LocalLyricsStore | None:
@@ -188,21 +208,117 @@ def _album_artist_guids(db_path: Path, track_guids: list[str]) -> dict[str, list
     return out
 
 
+def _track_col_set(conn: sqlite3.Connection) -> set[str]:
+    return {r[1] for r in conn.execute("PRAGMA table_info(track)").fetchall()}
+
+
+def active_track_where(tcols: set[str], alias: str = "t") -> str:
+    parts = [f"{alias}.is_cue = 0"]
+    if "is_audio_file_deleted" in tcols:
+        parts.append(f"COALESCE({alias}.is_audio_file_deleted, 0) = 0")
+    if "is_admin_deleted" in tcols:
+        parts.append(f"COALESCE({alias}.is_admin_deleted, 0) = 0")
+    return " AND ".join(parts)
+
+
+def load_tracks_snapshot(db_path: Path) -> dict[str, Any]:
+    with closing(connect_ro(db_path, timeout=10.0, row_factory=sqlite3.Row)) as conn:
+        tcols = _track_col_set(conn)
+        year_col = "COALESCE(t.year, '') AS year" if "year" in tcols else "'' AS year"
+        upd_col = "strftime('%s', t.updated_at) AS updated_ts" if "updated_at" in tcols else "0 AS updated_ts"
+        has_album_tbl = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='album'").fetchone())
+        alb_join = "LEFT JOIN album a ON a.id = t.album_id" if has_album_tbl else ""
+        alb_col = "COALESCE(a.name, '') AS album_name" if has_album_tbl else "'' AS album_name"
+        rows = conn.execute(
+            f"SELECT t.id AS track_id, t.guid, t.title, t.album_id, {year_col}, {upd_col}, "
+            f"af.path AS path, {alb_col} "
+            f"FROM track t JOIN audio_file af ON af.id = t.audio_file_id {alb_join} "
+            f"WHERE {active_track_where(tcols, 't')} ORDER BY t.id"
+        ).fetchall()
+        ta_map: dict[int, list[str]] = {}
+        aa_map: dict[int, list[str]] = {}
+        tg_map: dict[int, list[str]] = {}
+        known_artists: set[str] = set()
+        known_genres: set[str] = set()
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if {"artist", "track_artist"}.issubset(tables):
+            known_artists = {str(r[0]).strip().lower() for r in conn.execute("SELECT name FROM artist").fetchall() if str(r[0] or "").strip()}
+            for tid, name in conn.execute("SELECT ta.track_id, ar.name FROM track_artist ta JOIN artist ar ON ar.id = ta.artist_id ORDER BY ta.track_id, ta.artist_order, ar.id").fetchall():
+                if name and name not in ta_map.setdefault(int(tid), []):
+                    ta_map[int(tid)].append(str(name))
+        if {"artist", "album_artist"}.issubset(tables):
+            for aid, name in conn.execute("SELECT aa.album_id, ar.name FROM album_artist aa JOIN artist ar ON ar.id = aa.artist_id ORDER BY aa.album_id, aa.artist_order, ar.id").fetchall():
+                if name and name not in aa_map.setdefault(int(aid), []):
+                    aa_map[int(aid)].append(str(name))
+        if {"genre", "track_genre"}.issubset(tables):
+            known_genres = {str(r[0]).strip().lower() for r in conn.execute("SELECT name FROM genre").fetchall() if str(r[0] or "").strip()}
+            for tid, name in conn.execute("SELECT tg.track_id, g.name FROM track_genre tg JOIN genre g ON g.id = tg.genre_id ORDER BY tg.track_id, g.id").fetchall():
+                if name and name not in tg_map.setdefault(int(tid), []):
+                    tg_map[int(tid)].append(str(name))
+        sidecar_tracks: dict[int, set[str]] = {}
+        if "lyric" in tables:
+            lcols = {r[1] for r in conn.execute("PRAGMA table_info(lyric)").fetchall()}
+            if "track_id" in lcols and "source" in lcols:
+                pexpr = "COALESCE(path, '')" if "path" in lcols else "''"
+                for tid, lpath in conn.execute(f"SELECT track_id, {pexpr} FROM lyric WHERE source = 2").fetchall():
+                    sidecar_tracks.setdefault(int(tid), set()).add(str(lpath or ""))
+    tracks: list[dict[str, Any]] = []
+    for r in rows:
+        tid = int(r["track_id"])
+        aid = r["album_id"]
+        artists = ta_map.get(tid, [])
+        album_artists = aa_map.get(int(aid), []) if aid is not None else []
+        genres = tg_map.get(tid, [])
+        tracks.append({
+            "track_id": tid, "guid": str(r["guid"] or ""), "path": str(r["path"] or ""),
+            "title": str(r["title"] or ""), "album": str(r["album_name"] or ""),
+            "year": r["year"], "updated_ts": r["updated_ts"],
+            "artists_list": artists, "artists": " / ".join(artists),
+            "album_artists_list": album_artists, "album_artists": " / ".join(album_artists),
+            "genres_list": genres, "genres": " / ".join(genres),
+            "db_sidecar_paths": sidecar_tracks.get(tid, set()),
+        })
+    return {"tracks": tracks, "known_artists": known_artists, "known_genres": known_genres}
+
+
+def track_drift_diffs(item: dict[str, Any], tags: dict[str, Any], lyrics_store: LocalLyricsStore | None, *,
+                      align_on: bool, known_artists: set[str] | None = None,
+                      known_genres: set[str] | None = None,
+                      ignore_pinned_artist: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    diffs: list[dict[str, Any]] = []
+    lyric_issues: list[dict[str, Any]] = []
+    if (ft := tags.get("title", "")) and ft.strip() != (item.get("title") or "").strip():
+        diffs.append({"field": "标题", "db": item.get("title") or "", "file": ft})
+    artists_list = item.get("artists_list") if "artists_list" in item else item.get("artists", "")
+    aa_list = item.get("album_artists_list") if "album_artists_list" in item else item.get("album_artists", "")
+    skip_artist = bool(align_on and aa_list and (ignore_pinned_artist or same_names(artists_list, item.get("album_artists", ""), known_names=known_artists)))
+    if not skip_artist:
+        if not same_names(artists_list, tags.get("artist", ""), known_names=known_artists) and (tags.get("artist") or artists_list):
+            diffs.append({"field": "艺术家", "db": item.get("artists", ""), "file": tags.get("artist", "")})
+    if (fa := tags.get("album", "")) and fa.strip() != (item.get("album") or "").strip():
+        diffs.append({"field": "专辑", "db": item.get("album") or "", "file": fa})
+    genres_list = item.get("genres_list") if "genres_list" in item else item.get("genres", "")
+    if not same_names(genres_list, tags.get("genre", ""), known_names=known_genres) and (tags.get("genre") or genres_list):
+        diffs.append({"field": "风格", "db": item.get("genres", ""), "file": tags.get("genre", "")})
+    if (fy := str(tags.get("year", "") or "").strip()) and fy != str(item.get("year") or "").strip():
+        diffs.append({"field": "年份", "db": str(item.get("year") or "").strip(), "file": fy})
+    if lyrics_store is not None and "lyrics" in tags:
+        plan = lyrics_store.inspect(item["guid"], item["path"], tags["lyrics"], audio_signature=tags.get("_audio_signature"))
+        if tags.get("_lyrics_issue"):
+            plan["issues"].append(tags["_lyrics_issue"])
+        lyric_issues.extend({"guid": item["guid"], "title": item.get("title") or "", "error": i} for i in plan["issues"])
+        diffs.extend({"field": ch["field"], "db": ch["db"], "file": ch["file"]} for ch in plan["changes"])
+    return diffs, lyric_issues
+
+
 def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dict:
     if not (db_path := service._find_music_db()):
         return {"error": "未找到飞牛音乐数据库"}
     if not shutil.which("ffprobe"):
         return {"error": "未找到 ffprobe，无法读取音频文件的内嵌标签（飞牛音乐自带的 ffmpeg 目录或系统 PATH 中需有它）"}
     started, lyrics_store, align_on = time.time(), service._local_lyrics_store(db_path), _align_active()
-    with closing(connect_ro(db_path, timeout=10.0, row_factory=sqlite3.Row)) as conn:
-        rows = conn.execute("""
-            SELECT t.id AS track_id, t.guid, t.title, COALESCE(t.year, '') AS year, strftime('%s', t.updated_at) AS updated_ts,
-                   af.path AS path, af.size AS size, COALESCE(a.name, '') AS album_name,
-                   COALESCE((SELECT group_concat(ar.name, ' / ') FROM track_artist ta JOIN artist ar ON ar.id = ta.artist_id WHERE ta.track_id = t.id), '') AS artist_names,
-                   COALESCE((SELECT group_concat(ar.name, ' / ') FROM album_artist aa JOIN artist ar ON ar.id = aa.artist_id WHERE aa.album_id = t.album_id), '') AS album_artist_names,
-                   COALESCE((SELECT group_concat(g.name, ' / ') FROM track_genre tg JOIN genre g ON g.id = tg.genre_id WHERE tg.track_id = t.id), '') AS genre_names
-            FROM track t JOIN audio_file af ON af.id = t.audio_file_id LEFT JOIN album a ON a.id = t.album_id WHERE t.is_cue = 0
-        """).fetchall()
+    snap = load_tracks_snapshot(db_path)
+    rows = snap["tracks"]
 
     candidates, skipped = [], 0
     for r in rows:
@@ -226,9 +342,7 @@ def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dic
             if db_ts and latest < db_ts - 1:
                 skipped += 1
                 continue
-        candidates.append({"track_id": r["track_id"], "guid": r["guid"], "path": path, "title": r["title"],
-                           "album": r["album_name"], "artists": r["artist_names"], "album_artists": r["album_artist_names"],
-                           "genres": r["genre_names"], "year": r["year"]})
+        candidates.append(r)
     if limit and len(candidates) > limit:
         candidates = candidates[:limit]
     tags_map = {}
@@ -241,24 +355,11 @@ def scan_metadata_drift(service: Any, full: bool = False, limit: int = 0) -> dic
         if not (tags := tags_map.get(c["path"]) or {}):
             unreadable += 1
             continue
-        diffs = []
-        if (ft := tags.get("title", "")) and ft.strip() != (c["title"] or "").strip():
-            diffs.append({"field": "标题", "db": c["title"], "file": ft})
-        if not (align_on and c["album_artists"] and same_names(c["artists"], c["album_artists"])):
-            if not same_names(c["artists"], tags.get("artist", "")) and (tags.get("artist") or c["artists"]):
-                diffs.append({"field": "艺术家", "db": c["artists"], "file": tags.get("artist", "")})
-        if (fa := tags.get("album", "")) and fa.strip() != (c["album"] or "").strip():
-            diffs.append({"field": "专辑", "db": c["album"], "file": fa})
-        if not same_names(c["genres"], tags.get("genre", "")) and (tags.get("genre") or c["genres"]):
-            diffs.append({"field": "风格", "db": c["genres"], "file": tags.get("genre", "")})
-        if (fy := str(tags.get("year", "") or "").strip()) and fy != str(c["year"] or "").strip():
-            diffs.append({"field": "年份", "db": str(c["year"] or "").strip(), "file": fy})
-        if lyrics_store is not None and "lyrics" in tags:
-            plan = lyrics_store.inspect(c["guid"], c["path"], tags["lyrics"], audio_signature=tags.get("_audio_signature"))
-            if tags.get("_lyrics_issue"):
-                plan["issues"].append(tags["_lyrics_issue"])
-            lyric_issues.extend({"guid": c["guid"], "title": c["title"], "error": i} for i in plan["issues"])
-            diffs.extend({"field": ch["field"], "db": ch["db"], "file": ch["file"]} for ch in plan["changes"])
+        diffs, l_issues = track_drift_diffs(
+            c, tags, lyrics_store, align_on=align_on,
+            known_artists=snap["known_artists"], known_genres=snap["known_genres"],
+        )
+        lyric_issues.extend(l_issues)
         if diffs:
             items.append({"track_id": c["track_id"], "guid": c["guid"], "path": c["path"], "title": c["title"], "diffs": diffs})
     return {"full": bool(full), "scanned": len(rows), "checked": len(candidates), "skipped": skipped,
@@ -288,17 +389,18 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
     artist_map, genre_map, lyrics_store = service._name_guid_map("artist"), service._name_guid_map("genre"), service._local_lyrics_store(db_path)
     align_guids = _album_artist_guids(db_path, [str(r["guid"]) for r in rows]) if _align_active() and rows else {}
     refreshed, failed, missing_names, lyric_issues, lyric_backups = [], [], set(), [], []
+    missing_by_guid: dict[str, list[str]] = {}
     metadata_refreshed = lyrics_updated = 0
 
-    def merge_guids(file_names, guid_map, cur_items):
+    def merge_guids(raw_names: str, guid_map: dict[str, str], cur_items: Any):
         resolved, missing = [], []
-        for n in file_names:
+        for n in resolve_names(raw_names, guid_map):
             if (hit := guid_map.get(n.lower())):
                 if hit not in resolved:
                     resolved.append(hit)
             else:
                 missing.append(n)
-        if file_names and not missing:
+        if raw_names.strip() and not missing:
             return resolved, missing
         return list(dict.fromkeys([*resolved, *(item.get("guid") for item in (cur_items or []) if isinstance(item, dict) and item.get("guid"))])), missing
 
@@ -321,9 +423,11 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
         if pinned_artists := align_guids.get(guid):
             artist_guids, a_miss = pinned_artists, []
         else:
-            artist_guids, a_miss = merge_guids(split_names(tags.get("artist", "")), artist_map, cur_track.get("artists"))
-        genre_guids, g_miss = merge_guids(split_names(tags.get("genre", "")), genre_map, cur_track.get("genres"))
+            artist_guids, a_miss = merge_guids(tags.get("artist", ""), artist_map, cur_track.get("artists"))
+        genre_guids, g_miss = merge_guids(tags.get("genre", ""), genre_map, cur_track.get("genres"))
         missing_names.update(a_miss, g_miss)
+        if a_miss or g_miss:
+            missing_by_guid[guid] = sorted(set(a_miss) | set(g_miss))
         try:
             year = int(tags["year"]) if tags.get("year") else cur_track.get("year")
         except (TypeError, ValueError):
@@ -361,7 +465,7 @@ def refresh_metadata(service: Any, guids: list[str], token: str, *, can_write: C
             failed.append({"guid": guid, "title": row["title"], "error": str(err)})
     return {"requested": len(guids), "found": len(rows), "refreshed": len(refreshed), "metadata_refreshed": metadata_refreshed,
             "lyrics_updated": lyrics_updated, "lyric_issues": lyric_issues, "lyric_backups": lyric_backups,
-            "failed": failed, "missing_names": sorted(missing_names), "items": refreshed}
+            "failed": failed, "missing_names": sorted(missing_names), "missing_by_guid": missing_by_guid, "items": refreshed}
 
 
 def refresh_missing_years(service: Any, guids: list[str], token: str) -> dict:

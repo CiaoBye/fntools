@@ -245,7 +245,11 @@ class LocalLyricsStore:
                         old_encoded = _value(old)
                         _unvalue(old_encoded)
                     old_bytes = old if isinstance(old, bytes) else old.encode("utf-8")
-                    if old_bytes == new:
+                    try:
+                        old_norm = _decode(old)
+                    except (LyricsRefreshError, UnicodeError):
+                        old_norm = None
+                    if old_bytes == new or old_norm == new:
                         continue
                     change.update(old=old_encoded, new=_value(new), old_bytes=len(old_bytes), new_bytes=len(new),
                                   old_content=old, new_content=new, field=label, db=f"{len(old_bytes)} 字节", file=f"{len(new)} 字节")

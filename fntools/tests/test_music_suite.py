@@ -424,6 +424,155 @@ class MusicFullSuiteTests(unittest.TestCase):
                 watcher.poll_once("adm-tok")
                 m_yr.assert_called_once_with(["tr-10"], "adm-tok")
 
+    def test_multi_artist_separators_and_exact_name_preservation(self):
+        with H.isolated_env() as root:
+            db = H.make_music_db(root / "music_sep.db")
+            alb_dir = root / "media" / "专辑"; alb_dir.mkdir(parents=True)
+            f1 = alb_dir / "01.flac"; f1.write_bytes(b"fLaC-1")
+            f2 = alb_dir / "02.mp3"; f2.write_bytes(b"ID3-2")
+            conn = sqlite3.connect(str(db))
+            conn.executescript(f"""
+                CREATE TABLE track_genre (track_id INTEGER, genre_id INTEGER);
+                INSERT INTO artist (id, guid, name) VALUES
+                    (1, 'a-1', '五条人'), (2, 'a-2', '左小诅咒'), (3, 'a-3', 'AC/DC');
+                INSERT INTO genre (id, guid, name) VALUES (1, 'g-1', '民谣'), (2, 'g-2', '摇滚');
+                INSERT INTO album (id, guid, name, release_year) VALUES (10, 'al-10', '合作辑', 2023);
+                INSERT INTO audio_file (id, path) VALUES (50, '{f1}'), (51, '{f2}');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id, path, year, is_cue)
+                    VALUES (100, 't-100', '歌1', 10, 50, '{f1}', 2023, 0),
+                           (101, 't-101', '歌2', 10, 51, '{f2}', 2023, 0);
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (100, 1, 0), (100, 2, 1), (101, 3, 0);
+                INSERT INTO track_genre (track_id, genre_id) VALUES (100, 1), (100, 2), (101, 2);
+            """)
+            conn.commit(); conn.close()
+
+            # 兼容 FLAC 多值拼接 `;`、非 FLAC `; `、历史 `；` 与 `/`
+            self.assertEqual(metadata_sync.split_names("五条人;左小诅咒"), ["五条人", "左小诅咒"])
+            self.assertEqual(metadata_sync.split_names("五条人; 左小诅咒"), ["五条人", "左小诅咒"])
+            self.assertEqual(metadata_sync.split_names("五条人；左小诅咒"), ["五条人", "左小诅咒"])
+            self.assertEqual(metadata_sync.split_names("五条人 / 左小诅咒"), ["五条人", "左小诅咒"])
+            self.assertTrue(metadata_sync.same_names(["五条人", "左小诅咒"], "五条人;左小诅咒"))
+            self.assertTrue(metadata_sync.same_names(["五条人", "左小诅咒"], "左小诅咒; 五条人; 五条人"))
+            self.assertTrue(metadata_sync.same_names(["AC/DC"], "AC/DC", known_names={"ac/dc"}))
+
+            loader = mae.MusicArtistEnhancer()
+            posted = []
+            def fake_api(path, token, body=None):
+                if body is None:
+                    return True, {"track": {"guid": path.split("guid=")[-1], "title": "歌", "album": {"name": "合作辑"},
+                                            "artists": [], "genres": [], "year": 2023}}
+                posted.append(body)
+                return True, None
+            tags_by_path = {
+                str(f1): {"title": "歌1", "artist": "五条人;左小诅咒", "album": "合作辑", "genre": "民谣; 摇滚", "year": "2023"},
+                str(f2): {"title": "歌2", "artist": "AC/DC", "album": "合作辑", "genre": "摇滚", "year": "2023"},
+            }
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_music_api", side_effect=fake_api), \
+                 mock.patch.object(loader, "_read_audio_tags", side_effect=lambda p: tags_by_path[p]), \
+                 mock.patch.object(loader, "_local_lyrics_store", return_value=None), \
+                 mock.patch("patches._music.metadata_sync.shutil.which", return_value="/usr/bin/ffprobe"):
+                drift = metadata_sync.scan_metadata_drift(loader, full=True)
+                self.assertEqual(drift["drifted"], 0, drift)
+                res = metadata_sync.refresh_metadata(loader, ["t-100", "t-101"], "tok")
+                self.assertEqual(res["refreshed"], 2)
+                self.assertEqual(res["missing_names"], [])
+                self.assertEqual(posted[0]["artistGUIDs"], ["a-1", "a-2"])
+                self.assertEqual(posted[0]["genreGUIDs"], ["g-1", "g-2"])
+                self.assertEqual(posted[1]["artistGUIDs"], ["a-3"])
+
+    def test_watcher_skips_synced_db_coalesces_dir_and_heals_empty_sidecar(self):
+        with H.isolated_env() as root:
+            db = H.make_music_db(root / "music_watch.db")
+            lyric_root = root / "lyric-sqlite"; lyric_root.mkdir()
+            alb_dir = root / "media" / "专辑"; alb_dir.mkdir(parents=True)
+            f1 = alb_dir / "01.flac"; f1.write_bytes(b"fLaC-1")
+            f2 = alb_dir / "02.flac"; f2.write_bytes(b"fLaC-2")
+            f_del = alb_dir / "99.flac"; f_del.write_bytes(b"fLaC-del")
+            lrc1 = alb_dir / "01.lrc"; lrc1.write_text("\n[00:01.00]Hello\n", encoding="utf-8")
+            lrc_empty = alb_dir / "02.lrc"; lrc_empty.write_bytes(b"")
+
+            shard = lyric_root / "lyric-00.db"
+            sc = sqlite3.connect(str(shard))
+            sc.execute("CREATE TABLE lyric_content (guid TEXT PRIMARY KEY, content BLOB, created_at DATETIME)")
+            sc.execute("INSERT INTO lyric_content VALUES (?, ?, '2026-01-01')", ("0" * 32, "\n[00:01.00]Hello\n".encode("utf-8")))
+            sc.commit(); sc.close()
+
+            conn = sqlite3.connect(str(db))
+            conn.executescript(f"""
+                ALTER TABLE track ADD COLUMN is_audio_file_deleted INTEGER DEFAULT 0;
+                ALTER TABLE track ADD COLUMN is_admin_deleted INTEGER DEFAULT 0;
+                DROP TABLE lyric;
+                CREATE TABLE lyric (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, track_id INTEGER, source INTEGER,
+                    stored_guid TEXT, created_at DATETIME, updated_at DATETIME, path TEXT
+                );
+                INSERT INTO artist (id, guid, name) VALUES (1, 'a-1', '五条人');
+                INSERT INTO album (id, guid, name, release_year) VALUES (10, 'al-10', '梦幻丽莎发廊', 2016);
+                INSERT INTO audio_file (id, path) VALUES (50, '{f1}'), (51, '{f2}'), (52, '{f_del}');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id, path, year, is_cue, is_audio_file_deleted)
+                    VALUES (100, 't-100', '歌1', 10, 50, '{f1}', 2016, 0, 0),
+                           (101, 't-101', '歌2', 10, 51, '{f2}', 2016, 0, 0),
+                           (102, 't-102', '已软删', 10, 52, '{f_del}', 2016, 0, 1);
+                INSERT INTO track_artist (track_id, artist_id) VALUES (100, 1), (101, 1);
+                INSERT INTO lyric (id, guid, track_id, source, stored_guid, created_at, updated_at, path)
+                    VALUES (1, 'ly-1', 100, 2, '{"0" * 32}', '2026-01-01', '2026-01-01', '{lrc1}');
+            """)
+            conn.commit(); conn.close()
+            f_del.unlink()  # 软删曲目在磁盘已不存在，不得计入 missing_files
+
+            loader = mae.MusicArtistEnhancer()
+            lstore = mlr.LocalLyricsStore(db, lyric_root, root / "lyric-bak")
+            # 首尾空白 1 字节等价歌词不触发伪变更
+            self.assertEqual(lstore.inspect("t-100", str(f1), None)["changes"], [])
+
+            now_t = [1000.0]
+            watcher = mar.MusicFileWatcher(loader, root / "watch.json", stable_seconds=5, clock=lambda: now_t[0])
+            tags = {
+                str(f1): {"title": "歌1", "artist": "五条人", "album": "梦幻丽莎发廊", "genre": "", "year": "2016"},
+                str(f2): {"title": "歌2", "artist": "五条人", "album": "梦幻丽莎发廊", "genre": "", "year": "2016"},
+            }
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_local_lyrics_store", return_value=lstore), \
+                 mock.patch.object(loader, "_read_audio_tags", side_effect=lambda p: tags[p]), \
+                 mock.patch.object(loader, "refresh_metadata", return_value={"items": [], "refreshed": 0}) as m_ref:
+                st0 = watcher.poll_once("tok")
+                self.assertEqual(st0["baseline_count"], 2)
+                self.assertEqual(st0["missing_files"], 0)
+
+                # 模拟 Cratelist 写盘 + 删除 0 字节空 .lrc，且飞牛原生已同步入库（DB 已与磁盘一致）
+                now_t[0] += 10.0
+                f1.write_bytes(b"fLaC-1-reencoded")
+                lrc_empty.unlink()
+                watcher.poll_once("tok")
+                now_t[0] += 10.0
+                st1 = watcher.poll_once("tok")
+                m_ref.assert_not_called()
+                self.assertEqual(st1["error"], "")
+
+                # 模拟仅 f1 有真实标题差异，且同目录 f2 在下一轮才变稳：f1 应等 f2 一起合并批量刷新
+                now_t[0] += 10.0
+                f1.write_bytes(b"fLaC-1-v2")
+                tags[str(f1)]["title"] = "歌1-新版"
+                watcher.poll_once("tok")  # f1 obs=1
+                now_t[0] += 10.0
+                f2.write_bytes(b"fLaC-2-v2")
+                tags[str(f2)]["title"] = "歌2-新版"
+                watcher.poll_once("tok")  # f1 obs=2，但同目录 f2 刚 obs=1 -> 同目录合并暂缓
+                m_ref.assert_not_called()
+
+                now_t[0] += 10.0
+                m_ref.return_value = {"items": [{"guid": "t-100"}, {"guid": "t-101"}], "refreshed": 2, "metadata_refreshed": 2, "lyrics_updated": 0}
+                st2 = watcher.poll_once("tok")
+                m_ref.assert_called_once_with(["t-100", "t-101"], "tok")
+                self.assertEqual(st2["last_result"]["refreshed"], 2)
+
+                # 已入库的非空外置歌词被移除时仍必须拦截并告警保护
+                now_t[0] += 10.0
+                lrc1.unlink()
+                st3 = watcher.poll_once("tok")
+                self.assertIn("外置歌词已移除或改名", st3["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,12 @@
 """Detect stable changes to existing music files without rescanning the library."""
 from __future__ import annotations
 
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from core import fs as _fs
 from core import log as _log
@@ -18,6 +18,9 @@ DEFAULT_INTERVAL = 300
 MAX_BACKOFF_SECONDS = 6 * 3600
 MAX_ATTEMPTS = 8
 STOP_TIMEOUT = 5.0
+INSPECT_CHUNK = 32
+INSPECT_WORKERS = 8
+INSPECT_BUDGET_SECONDS = 3.0
 
 
 class MusicFileWatcher:
@@ -134,6 +137,130 @@ class MusicFileWatcher:
         self._warn_once(guid, failure["error"], f"曲目 {guid} 自动刷新失败：{failure['error']}，将在 {int(delay)} 秒后重试（第 {attempts}/{self.max_attempts} 次）")
         return False
 
+    @staticmethod
+    def _has_tracked_sidecar_loss(old_sidecars: dict[str, Any], removed: set[str], db_sidecar_paths: set[str]) -> bool:
+        if not removed or not db_sidecar_paths:
+            return False
+        return any(
+            isinstance(sig := old_sidecars.get(path), list) and len(sig) >= 3 and int(sig[2] or 0) > 0
+            for path in removed
+        )
+
+    def _read_tags_batch(self, paths: list[str]) -> dict[str, dict[str, Any]]:
+        if not paths:
+            return {}
+        if len(paths) == 1:
+            return {paths[0]: self.service._read_audio_tags(paths[0]) or {}}
+        with ThreadPoolExecutor(max_workers=min(INSPECT_WORKERS, len(paths))) as pool:
+            return {p: (t or {}) for p, t in zip(paths, pool.map(self.service._read_audio_tags, paths))}
+
+    def _inspect_ready_tracks(self, ready: list[tuple[str, dict[str, Any], dict, Path, dict]], db_path: Path,
+                              db_snap: dict[str, Any], token: str, errors: list[dict]) -> tuple[list[tuple[str, dict[str, Any], dict, dict]], int, bool]:
+        lyrics_store = self.service._local_lyrics_store(db_path) if ready else None
+        align_on = bool(_store.patch_state("music-artist-align").get("enabled")) if ready else False
+        to_refresh: list[tuple[str, dict[str, Any], dict, dict]] = []
+        missing_files, dirty, inspect_start = 0, False, time.monotonic()
+        for offset in range(0, len(ready), INSPECT_CHUNK):
+            if not self._active() or (offset > 0 and time.monotonic() - inspect_start >= INSPECT_BUDGET_SECONDS):
+                break
+            chunk = ready[offset:offset + INSPECT_CHUNK]
+            tags_by_path = self._read_tags_batch([it[1]["path"] for it in chunk])
+            for guid, row, snapshot, _dir, pending in chunk:
+                if not self._active():
+                    break
+                path = row["path"]
+                try:
+                    if self._snapshot(path) != snapshot:
+                        self._pending.pop(guid, None)
+                        continue
+                except FileNotFoundError:
+                    self._pending.pop(guid, None)
+                    missing_files += 1
+                    continue
+                except OSError as exc:
+                    self._pending.pop(guid, None)
+                    errors.append({"guid": guid, "error": f"读取文件失败，保留基线：{exc}"})
+                    continue
+                tags = tags_by_path.get(path) or {}
+                if tags:
+                    diffs, _ = _metadata_sync.track_drift_diffs(
+                        row, tags, lyrics_store, align_on=align_on,
+                        known_artists=db_snap["known_artists"], known_genres=db_snap["known_genres"],
+                        ignore_pinned_artist=True,
+                    )
+                    if not diffs:
+                        cur_year = row.get("year")
+                        self._baseline[guid], dirty = {**snapshot, **({"year": int(cur_year)} if not _metadata_sync.year_is_missing(cur_year) else {})}, True
+                        self._pending.pop(guid, None)
+                        self._logged_reason.pop(guid, None)
+                        self._issues.pop(guid, None)
+                        continue
+                if token and len(to_refresh) < self.max_per_poll:
+                    to_refresh.append((guid, row, snapshot, pending))
+        return to_refresh, missing_files, dirty
+
+    def _refresh_batch(self, batch: list[tuple[str, dict[str, Any], dict, dict]], token: str, now: float,
+                       errors: list[dict], updated: list[str]) -> tuple[int, int, bool]:
+        missing_files, lyrics_updated, dirty = 0, 0, False
+        try:
+            result = self.service.refresh_metadata(
+                [it[0] for it in batch], token,
+                **({"can_write": self._active} if self.patch_id else {}),
+            )
+        except Exception as exc:
+            err_msg = f"自动刷新失败：{type(exc).__name__}"
+            for guid, _row, _snap, pending in batch:
+                errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": err_msg}, now))
+            return missing_files, lyrics_updated, dirty
+        if not self._active():
+            return missing_files, lyrics_updated, dirty
+        if not isinstance(result, dict) or result.get("error"):
+            err_msg = str((result or {}).get("error") or "刷新未全部成功") if isinstance(result, dict) else "刷新未全部成功"
+            for guid, _row, _snap, pending in batch:
+                errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": err_msg}, now))
+            return missing_files, lyrics_updated, dirty
+        failed_map = {f.get("guid"): f for f in (result.get("failed") or []) if isinstance(f, dict) and f.get("guid")}
+        lyric_issue_map = {li.get("guid"): li for li in (result.get("lyric_issues") or []) if isinstance(li, dict) and li.get("guid")}
+        missing_by_guid = result.get("missing_by_guid") if isinstance(result.get("missing_by_guid"), dict) else {}
+        refreshed_guids = {it.get("guid") for it in (result.get("items") or []) if isinstance(it, dict) and it.get("guid")}
+        if len(batch) == 1 and self._successful(result):
+            refreshed_guids.add(batch[0][0])
+        lyrics_updated += int(result.get("lyrics_updated") or 0)
+        for guid, row, snapshot, pending in batch:
+            path = row["path"]
+            miss_names = missing_by_guid.get(guid) or (result.get("missing_names") if len(batch) == 1 else None) or []
+            li = lyric_issue_map.get(guid)
+            if guid in failed_map:
+                errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": str(failed_map[guid].get("error") or "刷新未全部成功")}, now))
+                continue
+            if guid not in refreshed_guids and li is None and not (len(batch) == 1 and self._metadata_refreshed(result)):
+                errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": "刷新未全部成功"}, now))
+                continue
+            try:
+                changed_during = self._snapshot(path) != snapshot
+            except FileNotFoundError:
+                self._pending.pop(guid, None)
+                missing_files += 1
+                continue
+            except OSError:
+                changed_during = True
+            if changed_during:
+                errors.append({"guid": guid, "error": "刷新期间文件继续变化，保留基线并重新检查"})
+                self._pending.pop(guid, None)
+                continue
+            self._baseline[guid], dirty = snapshot, True
+            self._pending.pop(guid, None)
+            self._logged_reason.pop(guid, None)
+            updated.append(guid)
+            detail = {k: v for k, v in (("lyric_issues", [li] if li else None), ("missing_names", miss_names or None)) if v}
+            if detail:
+                self._issues[guid] = {"guid": guid, "error": "基本标签已刷新，存在未解决的歌词或名称问题", **detail, "at": now}
+                self._warn_once(guid, "issue:" + json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                                f"曲目 {guid} 基本标签已刷新，但存在歌词或名称问题，需手动处理（不再自动重试）")
+            else:
+                self._issues.pop(guid, None)
+        return missing_files, lyrics_updated, dirty
+
     def poll_once(self, token: str = "") -> dict:
         with self._operation_lock:
             if not self._active():
@@ -147,13 +274,11 @@ class MusicFileWatcher:
                 if not (db_path := self.service._find_music_db()):
                     raise OSError("未找到飞牛音乐数据库")
                 database = str(Path(db_path).resolve())
-                with closing(_music_common.connect_ro(db_path, timeout=10.0)) as conn:
-                    has_year = any(r[1] == "year" for r in conn.execute("PRAGMA table_info(track)").fetchall())
-                    year_col = "t.year" if has_year else "NULL"
-                    rows = conn.execute(f"SELECT t.guid, af.path, {year_col} FROM track t JOIN audio_file af ON af.id = t.audio_file_id WHERE t.is_cue = 0 ORDER BY t.id").fetchall()
+                db_snap = _metadata_sync.load_tracks_snapshot(db_path)
+                tracks = db_snap["tracks"]
                 if database != self._db:
                     self._db, self._baseline, self._pending, dirty = database, {}, {}, True
-                directories, current_guids = {}, {str(r[0]) for r in rows if r[0] and r[1]}
+                directories, current_guids = {}, {t["guid"] for t in tracks if t["guid"] and t["path"]}
                 for g in set(self._baseline) - current_guids:
                     del self._baseline[g]
                     self._pending.pop(g, None)
@@ -162,12 +287,16 @@ class MusicFileWatcher:
                     self._gave_up.pop(g, None)
                     self._issues.pop(g, None)
                     self._logged_reason.pop(g, None)
-                for raw_guid, path, cur_year in rows:
-                    if self._stop.is_set():
+
+                unsettled_dirs: set[Path] = set()
+                candidates: list[tuple[str, dict[str, Any], dict, Path, dict]] = []
+                for row in tracks:
+                    if not self._active():
                         break
-                    if not raw_guid or not path:
+                    guid, path, cur_year = row["guid"], row["path"], row.get("year")
+                    if not guid or not path:
                         continue
-                    guid, checked = str(raw_guid), checked + 1
+                    checked += 1
                     try:
                         directory = Path(path).parent
                         if directory not in directories:
@@ -205,52 +334,48 @@ class MusicFileWatcher:
                             continue
                         self._gave_up.pop(guid, None)
                         self._logged_reason.pop(guid, None)
-                    if set(old["sidecars"]) - set(snapshot["sidecars"]):
+                    removed_sc = set(old["sidecars"]) - set(snapshot["sidecars"])
+                    if self._has_tracked_sidecar_loss(old["sidecars"], removed_sc, row.get("db_sidecar_paths") or set()):
                         self._pending.pop(guid, None)
                         errors.append({"guid": guid, "error": "外置歌词已移除或改名，保留原歌词及基线"})
                         continue
                     pending = self._pending.get(guid)
                     if pending is None or pending["snapshot"] != snapshot:
                         self._pending[guid] = {"snapshot": snapshot, "since": now, "observations": 1, "retry_at": 0, "failure": None, "attempts": 0}
+                        unsettled_dirs.add(directory)
                         continue
                     pending["observations"] += 1
-                    if pending["observations"] < 2 or now - pending["since"] < self.stable_seconds or now < pending["retry_at"] or attempts >= self.max_per_poll or not token:
+                    if pending["observations"] < 2 or now - pending["since"] < self.stable_seconds or now < pending["retry_at"]:
                         continue
+                    candidates.append((guid, row, snapshot, directory, pending))
+
+                ready = [item for item in candidates if item[3] not in unsettled_dirs]
+                to_refresh, m_inc, d_inc = self._inspect_ready_tracks(ready, db_path, db_snap, token, errors)
+                missing_files += m_inc
+                dirty = dirty or d_inc
+
+                batch: list[tuple[str, dict[str, Any], dict, dict]] = []
+                for guid, row, snapshot, pending in to_refresh:
                     try:
-                        if self._snapshot(path) != snapshot:
+                        if self._snapshot(row["path"]) != snapshot:
                             self._pending.pop(guid, None)
                             continue
-                        if not self._active():
-                            break
-                        attempts += 1
-                        result = self.service.refresh_metadata([guid], token, **({"can_write": self._active} if self.patch_id else {}))
-                        if not self._active():
-                            break
-                        detail = {k: result.get(k) for k in ("failed", "lyric_issues", "missing_names") if isinstance(result, dict) and result.get(k)}
-                        partial = not self._successful(result) and self._metadata_refreshed(result)
-                        if not self._successful(result) and not partial:
-                            errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": "刷新未全部成功", **detail}, now))
-                            continue
-                        if self._snapshot(path) != snapshot:
-                            errors.append({"guid": guid, "error": "刷新期间文件继续变化，保留基线并重新检查"})
-                            self._pending.pop(guid, None)
-                            continue
-                        self._baseline[guid], dirty = snapshot, True
-                        self._pending.pop(guid, None)
-                        self._logged_reason.pop(guid, None)
-                        updated.append(guid)
-                        lyrics_updated += int(result.get("lyrics_updated") or 0)
-                        if partial:
-                            self._issues[guid] = {"guid": guid, "error": "基本标签已刷新，存在未解决的歌词或名称问题", **detail, "at": now}
-                            self._warn_once(guid, "issue:" + json.dumps(detail, ensure_ascii=False, sort_keys=True),
-                                            f"曲目 {guid} 基本标签已刷新，但存在歌词或名称问题，需手动处理（不再自动重试）")
-                        else:
-                            self._issues.pop(guid, None)
                     except FileNotFoundError:
                         self._pending.pop(guid, None)
                         missing_files += 1
-                    except Exception as exc:
-                        errors.append(self._failure_entry(guid, pending, {"guid": guid, "error": f"自动刷新失败：{type(exc).__name__}"}, now))
+                        continue
+                    except OSError as exc:
+                        self._pending.pop(guid, None)
+                        errors.append({"guid": guid, "error": f"读取文件失败，保留基线：{exc}"})
+                        continue
+                    batch.append((guid, row, snapshot, pending))
+
+                if batch and token and self._active():
+                    attempts = len(batch)
+                    m_inc, l_inc, d_inc = self._refresh_batch(batch, token, now, errors, updated)
+                    missing_files += m_inc
+                    lyrics_updated += l_inc
+                    dirty = dirty or d_inc
                 if year_repair_guids and token and self._active():
                     yr_res = self.service.refresh_missing_years(year_repair_guids, token)
                     if isinstance(yr_res, dict) and yr_res.get("refreshed"):
