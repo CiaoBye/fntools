@@ -682,6 +682,12 @@ class MusicFullSuiteTests(unittest.TestCase):
                 self.assertEqual(code2, 200)
                 self.assertTrue(rst["ok"])
 
+            # 8. 年度总结只读报告与封面接口默认免密直开（写操作仍受鉴权保护）
+            import server as _srv
+            self.assertIn("/api/patch-custom/music-year-review/report", _srv.Handler.PUBLIC_GET_API_PATHS)
+            self.assertIn("/api/music-cover", _srv.Handler.PUBLIC_GET_API_PATHS)
+            self.assertNotIn("/api/patch-custom/music-year-review/reset", _srv.Handler.PUBLIC_API_PATHS)
+
 
 if __name__ == "__main__":
     unittest.main()

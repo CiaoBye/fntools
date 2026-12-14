@@ -1,19 +1,19 @@
-/* 飞牛音乐年度听歌总结 · 8 幕三风格沉浸式 Story 交互控制器（零内联样式） */
+/* 飞牛音乐年度听歌总结 · 四风格全八幕沉浸式 Story 交互控制器（零内联样式） */
 (function () {
   'use strict';
 
   const SKIN_KEY = 'fntools.year_review.skin';
-  const SKINS = ['fluid', 'film', 'celadon'];
+  const SKINS = ['fluid', 'glass', 'film', 'celadon'];
   const CN_NUM = ['一', '二', '三', '四', '五'];
   const SLIDE_META = [
-    { id: 'open', label: '启幕', sub: '年度音乐记忆' },
-    { id: 'time', label: '年度时长', sub: '收听分钟与音乐色' },
-    { id: 'artist', label: '年度歌手', sub: '陪你最久的声音' },
-    { id: 'artists', label: 'Top 5 歌手', sub: '年度挚爱歌手榜' },
-    { id: 'album', label: '年度专辑', sub: '整张循环之最' },
-    { id: 'track', label: '年度单曲', sub: '单曲循环最久' },
-    { id: 'night', label: '深夜与曲风', sub: '听歌时刻与口味' },
-    { id: 'share', label: '终幕分享', sub: '保存 1080×1920 海报' },
+    { id: 'open', label: '启幕', sub: '年度音乐记忆', obi: '年度唱片印本' },
+    { id: 'time', label: '年度时长', sub: '收听分钟与音乐色', obi: '年度聆听档案' },
+    { id: 'artist', label: '年度歌手', sub: '陪你最久的声音', obi: '年度挚爱歌手' },
+    { id: 'artists', label: 'Top 5 歌手', sub: '挚爱歌手榜', obi: '挚爱歌手目录' },
+    { id: 'album', label: '年度专辑', sub: '整张循环之最', obi: '年度唱片推荐' },
+    { id: 'track', label: '年度单曲', sub: '单曲循环最久', obi: '年度循环单曲' },
+    { id: 'night', label: '深夜与曲风', sub: '听歌时刻与口味', obi: '' },
+    { id: 'share', label: '终幕分享', sub: '保存高清海报', obi: '年度音乐四格' },
   ];
 
   const FALLBACK_SVG = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300' viewBox='0 0 300 300'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%232c3e50'/><stop offset='1' stop-color='%230d1016'/></linearGradient></defs><rect width='300' height='300' fill='url(%23g)'/><circle cx='150' cy='150' r='84' fill='none' stroke='%23ffffff' stroke-opacity='0.22' stroke-width='2'/><circle cx='150' cy='150' r='22' fill='%23ff6b2b'/></svg>";
@@ -24,11 +24,12 @@
 
   let report = null;
   let slideIdx = 0;
+  let slideDir = 'next';
   let skin = (() => {
     try { const v = localStorage.getItem(SKIN_KEY); return SKINS.includes(v) ? v : 'fluid'; } catch (_) { return 'fluid'; }
   })();
   let palette = ['#d96b38', '#3872a8', '#3d8b7d', '#c9a45c'];
-  let imgCache = new Map();
+  const imgCache = new Map();
   let toastTimer = null;
   let touchStart = null;
 
@@ -84,15 +85,12 @@
     ].filter(Boolean))].slice(0, 5);
     const imgs = await Promise.all(urls.map(loadImg));
     const found = imgs.map(sampleDominantHex).filter(Boolean);
-    const defaults = ['#d96b38', '#3872a8', '#3d8b7d', '#c9a45c'];
-    palette = [...found, ...defaults].slice(0, 4);
+    palette = [...found, '#d96b38', '#3872a8', '#3d8b7d', '#c9a45c'].slice(0, 4);
   }
 
   function currentCoverUrl() {
     if (!report) return '';
-    const albs = report.top_albums || [];
-    const ars = report.top_artists || [];
-    const trs = report.top_tracks || [];
+    const albs = report.top_albums || [], ars = report.top_artists || [], trs = report.top_tracks || [];
     if (slideIdx === 0) return albs[0]?.cover_url || ars[0]?.cover_url || '';
     if (slideIdx === 2) return ars[0]?.cover_url || albs[0]?.cover_url || '';
     if (slideIdx === 3) return ars[1]?.cover_url || albs[1]?.cover_url || albs[0]?.cover_url || '';
@@ -105,18 +103,16 @@
   async function paintAmbient() {
     const stageC = $('#yr-stage-bg');
     const cardC = $('#yr-card-bg');
-    const url = currentCoverUrl();
-    const img = await loadImg(url);
+    const img = await loadImg(currentCoverUrl());
 
-    // Stage backdrop (desktop cinema mood)
     if (stageC) {
       const w = stageC.width = Math.max(320, Math.round(window.innerWidth / 3));
       const h = stageC.height = Math.max(240, Math.round(window.innerHeight / 3));
       const ctx = stageC.getContext('2d');
       ctx.clearRect(0, 0, w, h);
-      if (skin === 'fluid' && img) {
+      if ((skin === 'fluid' || skin === 'glass') && img) {
         ctx.save();
-        ctx.filter = 'blur(42px) saturate(1.7) brightness(0.32)';
+        ctx.filter = skin === 'glass' ? 'blur(46px) saturate(2.2) brightness(0.46)' : 'blur(42px) saturate(1.7) brightness(0.32)';
         ctx.drawImage(img, -w * 0.15, -h * 0.15, w * 1.3, h * 1.3);
         ctx.restore();
       } else {
@@ -128,43 +124,52 @@
       }
     }
 
-    // Card backdrop (fluid skin only; film & celadon use pure CSS textures)
-    if (cardC && skin === 'fluid') {
+    if (cardC && (skin === 'fluid' || skin === 'glass')) {
       const rect = cardC.getBoundingClientRect();
       const w = cardC.width = Math.max(200, Math.round(rect.width || 380));
-      const h = cardC.height = Math.max(320, Math.round(rect.height || 680));
+      const h = cardC.height = Math.max(360, Math.round(rect.height || 720));
       const ctx = cardC.getContext('2d');
       ctx.clearRect(0, 0, w, h);
-      if (slideIdx === 1) {
-        ctx.fillStyle = '#0d1017';
+
+      if (skin === 'glass') {
+        ctx.fillStyle = '#0c1324';
         ctx.fillRect(0, 0, w, h);
-        const pts = [[0.18, 0.2], [0.85, 0.25], [0.75, 0.82], [0.18, 0.84]];
-        pts.forEach(([px, py], i) => {
+        if (img) {
+          ctx.save();
+          ctx.filter = 'blur(54px) saturate(2.4) brightness(0.74)';
+          ctx.drawImage(img, -w * 0.25, -h * 0.18, w * 1.5, h * 1.36);
+          ctx.restore();
+        }
+        const blobs = [
+          [0.18, 0.2, palette[0] || '#5bc0ff'],
+          [0.86, 0.34, palette[1] || '#ff8866'],
+          [0.24, 0.82, palette[2] || '#4fd1c5'],
+        ];
+        blobs.forEach(([bx, by, col]) => {
+          const g = ctx.createRadialGradient(w * bx, h * by, 6, w * bx, h * by, w * 0.7);
+          g.addColorStop(0, col); g.addColorStop(1, 'rgba(12,19,36,0)');
+          ctx.save(); ctx.globalAlpha = 0.42; ctx.fillStyle = g; ctx.fillRect(0, 0, w, h); ctx.restore();
+        });
+      } else if (slideIdx === 1) {
+        ctx.fillStyle = '#0d1017'; ctx.fillRect(0, 0, w, h);
+        [[0.18, 0.2], [0.85, 0.25], [0.75, 0.82], [0.18, 0.84]].forEach(([px, py], i) => {
           const g = ctx.createRadialGradient(w * px, h * py, 8, w * px, h * py, w * 0.72);
-          g.addColorStop(0, palette[i] || '#d96b38');
-          g.addColorStop(1, 'rgba(13,16,23,0)');
-          ctx.fillStyle = g;
-          ctx.fillRect(0, 0, w, h);
+          g.addColorStop(0, palette[i] || '#d96b38'); g.addColorStop(1, 'rgba(13,16,23,0)');
+          ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
         });
       } else if (slideIdx === 2 && img) {
-        // Full-bleed crisp artist poster
-        const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
-        const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
-        ctx.save();
-        ctx.filter = 'brightness(0.74) contrast(1.06)';
-        ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        ctx.restore();
+        const sc = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+        const dw = img.naturalWidth * sc, dh = img.naturalHeight * sc;
+        ctx.save(); ctx.filter = 'brightness(0.74) contrast(1.06)';
+        ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh); ctx.restore();
       } else if (img) {
         ctx.save();
         ctx.filter = slideIdx === 6 ? 'blur(48px) saturate(1.5) brightness(0.36)' : 'blur(46px) saturate(1.85) brightness(0.56)';
-        ctx.drawImage(img, -w * 0.22, -h * 0.18, w * 1.44, h * 1.36);
-        ctx.restore();
+        ctx.drawImage(img, -w * 0.22, -h * 0.18, w * 1.44, h * 1.36); ctx.restore();
       } else {
         const g = ctx.createLinearGradient(0, 0, w, h);
-        g.addColorStop(0, palette[slideIdx % palette.length] || '#2c3e50');
-        g.addColorStop(1, '#0b0d12');
-        ctx.fillStyle = g;
-        ctx.fillRect(0, 0, w, h);
+        g.addColorStop(0, palette[slideIdx % palette.length] || '#2c3e50'); g.addColorStop(1, '#0b0d12');
+        ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
       }
     }
   }
@@ -181,7 +186,7 @@
       ctx.beginPath(); ctx.arc(cx, cy, 14, 0, Math.PI * 2);
       ctx.fillStyle = hex; ctx.fill();
       ctx.lineWidth = 1.6;
-      ctx.strokeStyle = skin === 'fluid' ? 'rgba(255,255,255,0.45)' : 'rgba(20,20,20,0.25)';
+      ctx.strokeStyle = (skin === 'fluid' || skin === 'glass') ? 'rgba(255,255,255,0.52)' : 'rgba(20,20,20,0.24)';
       ctx.stroke();
     });
   }
@@ -189,8 +194,7 @@
   function fanHtml(items) {
     const list = [items[0], items[1] || items[0], items[2] || items[0], items[3] || items[1] || items[0], items[4] || items[2] || items[0]];
     const cls = ['yr-fan-c0', 'yr-fan-l1', 'yr-fan-r1', 'yr-fan-l2', 'yr-fan-r2'];
-    const order = [3, 1, 0, 2, 4];
-    return `<div class="yr-fan">${order.map(i => `<img class="yr-fan-item ${cls[i]}" src="${esc(covSrc(list[i]?.cover_url))}" alt="">`).join('')}</div>`;
+    return `<div class="yr-fan">${[3, 1, 0, 2, 4].map(i => `<img class="yr-fan-item ${cls[i]}" src="${esc(covSrc(list[i]?.cover_url))}" alt="">`).join('')}</div>`;
   }
 
   function fmtDur(sec) {
@@ -199,11 +203,7 @@
   }
 
   function slideMarkup(idx) {
-    const s = report.summary || {};
-    const albs = report.top_albums || [];
-    const ars = report.top_artists || [];
-    const trs = report.top_tracks || [];
-    const gns = report.top_genres || [];
+    const s = report.summary || {}, albs = report.top_albums || [], ars = report.top_artists || [], trs = report.top_tracks || [], gns = report.top_genres || [];
     const topAr = ars[0] || { name: '暂无歌手', plays: 0, hours: 0, top_track: '' };
     const topAlb = albs[0] || { name: '暂无专辑', artist: '', year: '', plays: 0 };
     const topTr = trs[0] || { title: '暂无曲目', artist: '', plays: 0, hours: 0, duration_sec: 240 };
@@ -211,32 +211,32 @@
 
     if (idx === 0) {
       return `
-        <div class="yr-obi"><span>${esc(report.year)} 年度唱片印本</span><span>${esc(report.user_name)}</span></div>
-        <div class="yr-center">
+        <div class="yr-center yr-stagger">
           ${fanHtml(albs)}
-          <div class="yr-say">${esc(report.user_name)} 的年度音乐记忆</div>
-          <h1 class="yr-h1">${esc(report.year)} 听歌报告</h1>
-          <p class="yr-sub">${s.active_days ? `${s.active_days} 天，` : ''}${s.unique_albums || 0} 张唱片，都在这里。</p>
-          <button type="button" class="yr-cta" data-yr-act="next">开启回放</button>
+          <div class="yr-lens">
+            <div class="yr-say">${esc(report.user_name)} 的年度音乐记忆</div>
+            <h1 class="yr-h1">${esc(report.year)} 听歌报告</h1>
+            <p class="yr-sub">${s.active_days ? `${s.active_days} 天，` : ''}${s.unique_albums || 0} 张唱片，都在这里。</p>
+            <button type="button" class="yr-cta" data-yr-act="next">开启回放</button>
+          </div>
         </div>`;
     }
     if (idx === 1) {
       return `
-        <div class="yr-obi"><span>年度聆听时长</span><span>${s.total_plays || 0} 次落针</span></div>
-        <div>
+        <div class="yr-lens yr-stagger">
           <div class="yr-say">这一年，音乐陪你度过了</div>
           <div class="yr-num">${Number(s.total_minutes || 0).toLocaleString()}</div>
           <div class="yr-unit">分钟</div>
-          <p class="yr-sub">折合 <strong>${esc(s.total_hours || 0)} 小时</strong>${s.active_days ? `，全年 <strong>${s.active_days} 天</strong>都有歌声响起` : ''}，一共听过 ${s.unique_artists || 0} 位歌手与 ${s.unique_albums || 0} 张专辑。</p>
+          <p class="yr-sub">折合 <strong>${esc(s.total_hours || 0)} 小时</strong>${s.active_days ? `，全年 <strong>${s.active_days} 天</strong>都有歌声响起` : ''}，听过 ${s.unique_artists || 0} 位歌手与 ${s.unique_albums || 0} 张专辑。</p>
           <canvas class="yr-orbs-canvas" id="yr-orbs"></canvas>
           <div class="yr-say">你的年度音乐色 · 提取自常听专辑封面</div>
         </div>`;
     }
     if (idx === 2) {
       return `
-        <div class="yr-artist-stage">
+        <div class="yr-artist-stage yr-stagger">
           ${skin === 'fluid' ? '' : `<img class="yr-artist-cover" src="${esc(covSrc(topAr.cover_url || topAlb.cover_url))}" alt="">`}
-          <div>
+          <div class="yr-lens">
             <div class="yr-say">今年陪你最久的声音</div>
             <h1 class="yr-h1">${esc(topAr.name)}</h1>
             <p class="yr-sub">全年相伴 <strong>${esc(topAr.hours)} 小时</strong>，播放 <strong>${esc(topAr.plays)} 次</strong>。无论白天还是深夜，你总会自动切回这里。</p>
@@ -245,8 +245,7 @@
     }
     if (idx === 3) {
       return `
-        <div class="yr-obi"><span>挚爱歌手目录</span><span>TOP 5</span></div>
-        <div>
+        <div class="yr-lens yr-stagger">
           <div class="yr-say">霸占你耳机的五位歌手</div>
           <h1 class="yr-h1">年度 Top 5 歌手</h1>
           <ol class="yr-rank">${ars.slice(0, 5).map((a, i) => `
@@ -260,34 +259,35 @@
         </div>`;
     }
     if (idx === 4) {
-      const others = albs.slice(1, 4).map(a => `《${a.name}》`).join('');
+      const others = albs.slice(1, 4).map(a => a.name).join(' · ');
       return `
-        <div class="yr-obi"><span>年度唱片推荐</span><span>${esc(topAlb.plays)} 次播放</span></div>
-        <div class="yr-center">
+        <div class="yr-center yr-stagger">
           <div class="yr-say">今年单张循环最多的专辑</div>
           ${fanHtml(albs)}
-          <h1 class="yr-h1">${esc(topAlb.name)}</h1>
-          <div class="yr-say yr-accent">${esc(topAlb.artist)}${topAlb.year ? ` · ${esc(topAlb.year)}` : ''} · ${topAlb.plays} 次播放</div>
-          ${others ? `<p class="yr-sub">其余常听：${esc(others)}</p>` : ''}
+          <div class="yr-lens">
+            <h1 class="yr-h1">${esc(topAlb.name)}</h1>
+            <div class="yr-say yr-accent">${esc(topAlb.artist)}${topAlb.year ? ` · ${esc(topAlb.year)}` : ''} · ${topAlb.plays} 次播放</div>
+            ${others ? `<p class="yr-also" title="${esc(others)}">常听：${esc(others)}</p>` : ''}
+          </div>
         </div>`;
     }
     if (idx === 5) {
-      const dur = topTr.duration_sec || 240;
-      const cur = Math.round(dur * 0.62);
+      const dur = topTr.duration_sec || 240, cur = Math.round(dur * 0.62);
       return `
-        <div class="yr-obi"><span>年度循环单曲</span><span>重播 ${topTr.plays} 次</span></div>
-        <div class="yr-center">
+        <div class="yr-center yr-stagger">
           <div class="yr-say">这一年循环最久的一首歌</div>
           <div class="yr-vinyl-wrap">
             <div class="yr-vinyl-disc" aria-hidden="true"></div>
             <img class="yr-vinyl-sleeve" src="${esc(covSrc(topTr.cover_url || topAlb.cover_url))}" alt="">
           </div>
-          <h1 class="yr-h1">${esc(topTr.title)}</h1>
-          <div class="yr-say yr-accent">${esc(topTr.artist)} · 重播 ${topTr.plays} 次</div>
-          <div class="yr-play-line">
-            <span>${fmtDur(cur)}</span>
-            <progress class="yr-play-prog" value="${cur}" max="${dur}"></progress>
-            <span>${fmtDur(dur)}</span>
+          <div class="yr-lens">
+            <h1 class="yr-h1">${esc(topTr.title)}</h1>
+            <div class="yr-say yr-accent">${esc(topTr.artist)} · 重播 ${topTr.plays} 次</div>
+            <div class="yr-play-line">
+              <span>${fmtDur(cur)}</span>
+              <progress class="yr-play-prog" value="${cur}" max="${dur}"></progress>
+              <span>${fmtDur(dur)}</span>
+            </div>
           </div>
         </div>`;
     }
@@ -295,7 +295,7 @@
       const night = s.latest_night || {};
       const genreText = gns.slice(0, 3).map(g => g.name).join(' · ') || '多元曲风';
       return `
-        <div>
+        <div class="yr-lens yr-stagger">
           <div class="yr-say">${esc(night.date || '深夜')} · 今年听歌最晚的一夜</div>
           <div class="yr-num">${esc(night.time || '22:30')}</div>
           <p class="yr-sub">世界安静下来时，只有《${esc(night.track || topTr.title)}》还在耳机里陪你。${s.longest_streak ? `这一年，你曾连续 <strong>${s.longest_streak} 天</strong>每天都在听歌。` : ''}</p>
@@ -305,12 +305,11 @@
           </dl>
         </div>`;
     }
-    // Slide 8: Finale Share Card (dedicated per skin!)
+    const dim = window.YearReviewPoster ? window.YearReviewPoster.detectPosterSize() : { label: '1206×2622' };
     if (skin === 'film') {
       const grid = (report.four_grid || []).slice(0, 4);
       return `
-        <div class="yr-obi"><span>${esc(report.year)} 年度音乐四格</span><span>${s.total_hours || 0} HRS</span></div>
-        <div>
+        <div class="yr-stagger">
           <div class="yr-pol-grid">${grid.map(c => `
             <div class="yr-pol-cell">
               <img src="${esc(covSrc(c.cover_url))}" alt="">
@@ -319,7 +318,7 @@
               <div class="yr-pol-sub">${esc(c.sub)}</div>
             </div>`).join('')}
           </div>
-          <button type="button" class="yr-cta" data-yr-act="export">保存 1080×1920 四格海报</button>
+          <button type="button" class="yr-cta" data-yr-act="export">保存 ${esc(dim.label)} 四格海报</button>
         </div>`;
     }
     const rightColTitle = skin === 'celadon' ? 'TOP 5 专辑' : 'TOP 5 单曲';
@@ -327,8 +326,9 @@
     const heroCov = skin === 'celadon' ? (topAr.cover_url || topAlb.cover_url) : topAlb.cover_url;
     const heroHeading = skin === 'celadon' ? topAr.name : topAlb.name;
     const heroCaption = skin === 'celadon' ? `年度挚爱歌手 · ${topAr.hours} 小时` : `年度专辑 No.1 · ${topAlb.artist}`;
+    const btnTitle = skin === 'glass' ? `保存 ${dim.label} 液态玻璃海报` : (skin === 'celadon' ? `保存 ${dim.label} 瓷板海报` : `保存 ${dim.label} 流光海报`);
     return `
-      <div>
+      <div class="yr-lens yr-stagger">
         <img class="yr-fin-cover" src="${esc(covSrc(heroCov))}" alt="">
         <div class="yr-center">
           <div class="yr-say">${esc(heroCaption)}</div>
@@ -337,31 +337,29 @@
         <div class="yr-two-col">
           <div>
             <h4>TOP 5 歌手</h4>
-            <ol>${ars.slice(0, 5).map((a, i) => `<li><span>${numLbl(i)}</span>${esc(a.name)}</li>`).join('')}</ol>
+            <ol>${ars.slice(0, 5).map((a, i) => `<li><span class="yr-li-n">${numLbl(i)}</span><span class="yr-ellip">${esc(a.name)}</span></li>`).join('')}</ol>
           </div>
           <div>
             <h4>${rightColTitle}</h4>
-            <ol>${rightRows.map((name, i) => `<li><span>${numLbl(i)}</span>${esc(name)}</li>`).join('')}</ol>
+            <ol>${rightRows.map((name, i) => `<li><span class="yr-li-n">${numLbl(i)}</span><span class="yr-ellip">${esc(name)}</span></li>`).join('')}</ol>
           </div>
         </div>
         <div class="yr-fin-stats">
           <strong>${Number(s.total_minutes || 0).toLocaleString()} 分钟</strong>
           <span class="yr-accent">${esc(gns[0]?.name || '音乐')} · ${esc(s.persona || '')}</span>
         </div>
-        <button type="button" class="yr-cta" data-yr-act="export">${skin === 'celadon' ? '保存 1080×1920 瓷板海报' : '保存 1080×1920 流光海报'}</button>
+        <button type="button" class="yr-cta" data-yr-act="export">${esc(btnTitle)}</button>
       </div>`;
   }
 
   function footMarkup(idx) {
-    const s = report.summary || {};
-    const ars = report.top_artists || [];
-    const trs = report.top_tracks || [];
+    const s = report.summary || {}, ars = report.top_artists || [], trs = report.top_tracks || [];
     const lefts = [
       report.is_sample ? '示例预览（已加载曲库真封面）' : '基于本地播放记录生成',
       `${s.total_plays || 0} 次播放`,
       ars[0]?.top_track ? `代表作 · ${ars[0].top_track}` : '挚爱之声',
       `全年共听过 ${s.unique_artists || 0} 位歌手`,
-      `你更偏爱整张专辑聆听`,
+      '你更偏爱整张专辑聆听',
       `${trs[0]?.hours || 0} 小时单曲陪伴`,
       s.peak_day ? `${s.peak_day} 单日 ${s.peak_day_plays} 次` : `${s.active_days || 0} 天陪伴`,
       `${s.active_days || 0} 天陪伴 · ${s.unique_albums || 0} 张专辑`,
@@ -380,20 +378,29 @@
     if (!report) return;
     const meta = SLIDE_META[slideIdx];
     $('#yr-frame').classList.toggle('is-night-slide', slideIdx === 6);
-    $('#yr-slide-label').textContent = skin === 'celadon' ? `天青开片 · ${meta.label}` : `${report.year} · ${meta.label}`;
+    $('#yr-slide-label').textContent = skin === 'celadon' ? `天青开片 · ${meta.label}` : (skin === 'glass' ? `液态玻璃 · ${meta.label}` : `${report.year} · ${meta.label}`);
     $('#yr-slide-user').textContent = `${report.user_name || '我'}${report.is_sample ? '（示例）' : ''}`;
+
+    const obi = $('#yr-obi-slot');
+    obi.innerHTML = meta.obi ? `<strong>${esc(meta.obi)}</strong><span>NO.0${slideIdx + 1} · ${esc(report.year)}</span>` : '';
+
     renderProgress();
-    $('#yr-slide-stage').innerHTML = slideMarkup(slideIdx);
+    const stage = $('#yr-slide-stage');
+    stage.classList.remove('dir-next', 'dir-prev');
+    stage.innerHTML = slideMarkup(slideIdx);
+    void stage.offsetWidth;
+    stage.classList.add(slideDir === 'prev' ? 'dir-prev' : 'dir-next');
     $('#yr-card-foot').innerHTML = footMarkup(slideIdx);
 
-    const prev = SLIDE_META[slideIdx - 1];
-    const next = SLIDE_META[slideIdx + 1];
+    const prev = SLIDE_META[slideIdx - 1], next = SLIDE_META[slideIdx + 1];
     $('#yr-btn-prev').disabled = !prev;
     $('#yr-btn-next').disabled = !next;
     $('#yr-preview-prev').disabled = !prev;
     $('#yr-preview-next').disabled = !next;
+    $('#yr-prev-idx').textContent = prev ? `0${slideIdx} · 上一幕` : '';
     $('#yr-prev-title').textContent = prev ? prev.label : '';
     $('#yr-prev-sub').textContent = prev ? prev.sub : '';
+    $('#yr-next-idx').textContent = next ? `0${slideIdx + 2} · 下一幕` : '';
     $('#yr-next-title').textContent = next ? next.label : '';
     $('#yr-next-sub').textContent = next ? next.sub : '';
 
@@ -429,13 +436,13 @@
   function go(nextIdx) {
     const clamped = Math.max(0, Math.min(SLIDE_META.length - 1, nextIdx));
     if (clamped === slideIdx && $('#yr-slide-stage').childElementCount) return;
+    slideDir = clamped < slideIdx ? 'prev' : 'next';
     slideIdx = clamped;
     renderSlide();
   }
 
   async function fetchReport() {
-    const scope = $('#yr-scope').value;
-    const uid = $('#yr-user').value || '';
+    const scope = $('#yr-scope').value, uid = $('#yr-user').value || '';
     const sample = $('#yr-sample-toggle').getAttribute('aria-pressed') === 'true' ? '1' : '';
     const qs = new URLSearchParams();
     if (scope) qs.set('scope', scope);
@@ -443,17 +450,12 @@
     if (sample) qs.set('sample', '1');
     try {
       const res = await fetch(`/api/patch-custom/music-year-review/report?${qs.toString()}`, { credentials: 'same-origin' });
-      if (res.status === 401) {
-        $('#yr-slide-stage').innerHTML = '<div class="yr-center"><h1 class="yr-h1">请先登录</h1><p class="yr-sub">请先返回飞牛工具箱面板完成管理员登录，再打开年度听歌总结。</p><a class="yr-cta" href="/">返回飞牛工具箱</a></div>';
-        return;
-      }
       const data = await res.json();
       if (!data || !data.ok) throw new Error(data?.error || '加载报告失败');
       report = data;
       $('#yr-brand-title').textContent = `${data.year} 年度听歌总结`;
       $('#yr-sample-toggle').setAttribute('aria-pressed', String(Boolean(data.is_sample)));
-      const users = data.users || [];
-      const uSel = $('#yr-user');
+      const users = data.users || [], uSel = $('#yr-user');
       if (users.length > 1) {
         const cur = uSel.value;
         uSel.innerHTML = `<option value="">全部用户</option>${users.map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}`;
@@ -477,7 +479,7 @@
     btn.textContent = '正在绘制高清海报…';
     try {
       const res = await window.YearReviewPoster.exportPoster(report, skin, palette);
-      if (!res?.cancelled) showToast(res?.shared ? '已调起系统分享' : '1080×1920 高清海报已保存');
+      if (!res?.cancelled) showToast(res?.shared ? '已调起系统分享' : `已保存 ${res?.dim?.label || ''} 高清海报`);
     } catch (err) {
       showToast('导出失败：' + (err.message || err));
     } finally {
@@ -503,8 +505,7 @@
     if (e.target.closest('#yr-drawer-close') || e.target === $('#yr-drawer-mask')) { $('#yr-drawer-mask').classList.add('hidden'); return; }
     if (e.target.closest('#yr-sample-toggle')) {
       const b = $('#yr-sample-toggle');
-      const next = b.getAttribute('aria-pressed') !== 'true';
-      b.setAttribute('aria-pressed', String(next));
+      b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
       fetchReport();
     }
   });

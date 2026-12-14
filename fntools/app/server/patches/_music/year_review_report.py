@@ -132,17 +132,25 @@ def _pick_real_library_albums(music_db: Path, limit: int = 8) -> list[dict[str, 
         t_cov = "COALESCE(t.cover_guid, '')" if "cover_guid" in t_cols else "''"
         rows = conn.execute(
             f"""SELECT al.id, al.name, {ar_col}, COALESCE(al.release_date, ''), COALESCE(al.cover_guid, ''),
-                       t.title, {dur_col}, {t_cov}, {gn_col}
+                       t.title, {dur_col}, {t_cov}, {gn_col}, COUNT(t.id) AS tc
                 FROM album al
                 {ar_join}
                 JOIN track t ON t.album_id = al.id
                 WHERE LENGTH(COALESCE(al.cover_guid, '')) > 4
                 GROUP BY al.id
-                ORDER BY COUNT(t.id) DESC, al.id ASC
-                LIMIT 60"""
+                ORDER BY al.id ASC
+                LIMIT 200"""
         ).fetchall()
+
+        def _studio_score(r: Any) -> tuple[int, int, int]:
+            nm, tr, tc = str(r[1] or ""), str(r[5] or ""), int(r[9] or 0)
+            is_live = any(k in nm.lower() for k in ("live", "concert", "演唱会", "音乐会", "selection", "collection"))
+            is_clean_len = 1 <= len(nm) <= 24 and 1 <= len(tr) <= 22
+            studio_cnt = 6 <= tc <= 18
+            return (0 if not is_live else 1, 0 if studio_cnt else 1, 0 if is_clean_len else 1)
+
         picks, seen_artists = [], set()
-        for r in rows:
+        for r in sorted(rows, key=_studio_score):
             artist = str(r[2] or "未知歌手")
             if artist in seen_artists and len(picks) < limit:
                 continue

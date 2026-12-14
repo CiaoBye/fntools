@@ -23,25 +23,28 @@
         <option value="all">全部累计</option>
       </select>
       <select class="yr-select hidden" id="yr-user" aria-label="选择用户"></select>
-      <button type="button" class="yr-chip" id="yr-sample-toggle" aria-pressed="false">示例预览</button>
-      <button type="button" class="yr-chip" id="yr-drawer-open">完整榜单</button>
+      <button type="button" class="yr-chip" id="yr-sample-toggle" aria-pressed="false">示例</button>
+      <button type="button" class="yr-chip" id="yr-drawer-open">榜单</button>
     </div>
   </header>
 
   <main class="yr-arena">
-    <button type="button" class="yr-side-preview yr-side-prev" id="yr-preview-prev" aria-label="上一幕">
-      <div class="yr-side-cap"><strong id="yr-prev-title"></strong><span id="yr-prev-sub"></span></div>
+    <button type="button" class="yr-side-pill yr-side-prev" id="yr-preview-prev" aria-label="上一幕">
+      <span class="yr-side-k" id="yr-prev-idx"></span>
+      <strong id="yr-prev-title"></strong>
+      <span class="yr-side-s" id="yr-prev-sub"></span>
     </button>
     <button type="button" class="yr-arrow" id="yr-btn-prev" aria-label="上一幕">‹</button>
 
     <section class="yr-frame" id="yr-frame" aria-live="polite">
       <canvas class="yr-card-bg" id="yr-card-bg" aria-hidden="true"></canvas>
       <div class="yr-scrim" aria-hidden="true"></div>
-      <svg class="yr-kintsugi" viewBox="0 0 388 690" fill="none" aria-hidden="true">
-        <path d="M-10 132 L72 174 L120 152 L196 206 L272 184 L398 238" stroke="rgba(20,42,40,0.14)" stroke-width="1"/>
-        <path d="M120 152 L94 294 L42 378" stroke="rgba(20,42,40,0.12)" stroke-width="1"/>
-        <path d="M272 184 L318 338 L394 408" stroke="rgba(20,42,40,0.12)" stroke-width="1"/>
-        <path d="M-8 504 L88 476 L176 520 L282 486 L396 534" stroke="rgba(166,123,34,0.44)" stroke-width="1.5"/>
+      <div class="yr-glass-specular" aria-hidden="true"></div>
+      <svg class="yr-kintsugi" viewBox="0 0 388 760" fill="none" aria-hidden="true">
+        <path d="M-10 142 L72 184 L120 162 L196 218 L272 194 L398 250" stroke="rgba(20,42,40,0.14)" stroke-width="1"/>
+        <path d="M120 162 L94 314 L42 406" stroke="rgba(20,42,40,0.12)" stroke-width="1"/>
+        <path d="M272 194 L318 358 L394 436" stroke="rgba(20,42,40,0.12)" stroke-width="1"/>
+        <path d="M-8 556 L88 526 L176 572 L282 536 L396 588" stroke="rgba(166,123,34,0.44)" stroke-width="1.5"/>
       </svg>
 
       <div class="yr-card-head">
@@ -50,6 +53,7 @@
           <span id="yr-slide-label">飞牛音乐</span>
           <span id="yr-slide-user"></span>
         </div>
+        <div class="yr-obi" id="yr-obi-slot"></div>
       </div>
 
       <div class="yr-slide-stage" id="yr-slide-stage">
@@ -63,18 +67,21 @@
     </section>
 
     <button type="button" class="yr-arrow" id="yr-btn-next" aria-label="下一幕">›</button>
-    <button type="button" class="yr-side-preview yr-side-next" id="yr-preview-next" aria-label="下一幕">
-      <div class="yr-side-cap"><strong id="yr-next-title"></strong><span id="yr-next-sub"></span></div>
+    <button type="button" class="yr-side-pill yr-side-next" id="yr-preview-next" aria-label="下一幕">
+      <span class="yr-side-k" id="yr-next-idx"></span>
+      <strong id="yr-next-title"></strong>
+      <span class="yr-side-s" id="yr-next-sub"></span>
     </button>
   </main>
 
   <footer class="yr-dock-bar">
     <div class="yr-skin-dock" role="group" aria-label="切换视觉风格">
       <button type="button" class="yr-skin-btn" data-skin-btn="fluid" aria-pressed="true">封面流光</button>
+      <button type="button" class="yr-skin-btn" data-skin-btn="glass" aria-pressed="false">液态玻璃</button>
       <button type="button" class="yr-skin-btn" data-skin-btn="film" aria-pressed="false">胶片四格</button>
       <button type="button" class="yr-skin-btn" data-skin-btn="celadon" aria-pressed="false">天青开片</button>
     </div>
-    <span class="yr-dock-hint" id="yr-dock-hint">点击左右翻页 · 键盘 ← → 切换 · 终幕导出 1080×1920 海报</span>
+    <span class="yr-dock-hint" id="yr-dock-hint">点击左右翻页 · 键盘 ← → 切换 · 自动适配本机屏幕比例导出</span>
   </footer>
 </div>
 

@@ -74,7 +74,7 @@ const FEATURE_UI = {
   'music-year-review': {
     icon: 'music', primary: { act: 'music-year-review-open', label: '打开年度总结' },
     ops: [{ act: 'music-year-review-open', label: '打开年度总结', readOnly: true }, { act: 'music-year-review-collect', label: '立即采集播放' }, { act: 'music-year-review-reset', label: '清空统计记录' }],
-    note: '开关控制后台只读增量采集（全端覆盖且不改音乐库）；打开报告后支持三套原创风格实时切换与本地 1080×1920 海报导出。',
+    note: '开关控制后台只读增量采集（全端覆盖且不改音乐库）；打开报告免密直看，支持封面流光 / 液态玻璃 / 胶片四格 / 天青开片四套风格与自适应 iPhone 尺寸海报导出。',
   },
   'docker-icon-manager': {
     icon: 'docker', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },

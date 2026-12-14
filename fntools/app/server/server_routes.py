@@ -94,8 +94,6 @@ def handle_docker_icon(h: Any, query: dict, srv: Any) -> None:
 
 
 def handle_music_cover(h: Any, query: dict, srv: Any) -> None:
-    if srv._admin_auth_required() and not h._auth_kind():
-        return h.json(401, {"error": "请先登录管理员会话"})
     kind, guid = str(query.get("kind") or "album").strip(), str(query.get("guid") or "").strip()
     p = _patch.get("music-year-review")
     res = p.cover_bytes(kind, guid) if (p is not None and hasattr(p, "cover_bytes")) else None
