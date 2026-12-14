@@ -230,7 +230,7 @@ body[data-skin="celadon"] .yr-fan-item { border-radius: 10px; padding: 5px; back
 /* Artist Poster & Top 5 Rankings */
 .yr-artist-stage { position: relative; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; padding-bottom: 6px; }
 .yr-artist-cover {
-  width: clamp(160px, 22vh, 204px); height: clamp(160px, 22vh, 204px); border-radius: 18px; object-fit: cover;
+  width: clamp(160px, 22vh, 204px); height: clamp(160px, 22vh, 204px); border-radius: 18px; object-fit: cover; object-position: center 20%;
   margin: 14px auto auto; box-shadow: 0 24px 50px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.22);
 }
 body[data-skin="glass"] .yr-artist-cover { padding: 6px; border-radius: 22px; background: rgba(255, 255, 255, 0.22); }
@@ -242,8 +242,8 @@ body[data-skin="film"] .yr-rank li { padding-bottom: 8px; border-bottom: 1px sol
 .yr-rk-n { font-size: 14px; font-weight: 800; color: var(--card-muted); }
 .yr-rank li:first-child .yr-rk-n { color: var(--card-accent); font-size: 16px; }
 body[data-skin="celadon"] .yr-rk-n { font-family: var(--font-serif); }
-.yr-rk-img { width: 40px; height: 40px; border-radius: 8px; object-fit: cover; box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28); }
-body[data-skin="film"] .yr-rk-img { border-radius: 2px; border: 1px solid rgba(22, 21, 19, 0.2); }
+.yr-rk-img { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; object-position: center 20%; box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28); }
+body[data-skin="film"] .yr-rk-img { border-radius: 4px; border: 1px solid rgba(22, 21, 19, 0.2); }
 .yr-rk-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .yr-rk-sub { font-size: 11px; color: var(--card-muted); margin-top: 2px; }
 .yr-rk-val { font-size: 12px; font-weight: 600; color: var(--card-muted); white-space: nowrap; }
@@ -351,7 +351,7 @@ body[data-skin="glass"] .yr-cta {
 .yr-dsec h3 { margin: 0 0 12px; font-size: 13.5px; color: rgba(244, 246, 249, 0.72); }
 .yr-dlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .yr-dlist li { display: grid; grid-template-columns: 22px 40px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
-.yr-dlist img { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; }
+.yr-dlist img { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; object-position: center 20%; }
 .yr-dnote { font-size: 12px; line-height: 1.6; color: rgba(244, 246, 249, 0.62); }
 
 .yr-toast {

@@ -18,6 +18,7 @@ from patches._music.year_review_store import YearReviewEventStore, parse_music_t
 
 _SAFE_GUID = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _COVER_KINDS = ("album", "track", "artist")
+_COVER_SUFFIXES = ("_w600.jpg", "", "_w400.jpg", "_w300.jpg", "_w160.jpg", ".jpg", ".png", ".webp")
 _MAX_COVER_BYTES = 8 * 1024 * 1024
 
 
@@ -38,27 +39,67 @@ def discover_cover_base_roots() -> list[Path]:
     return roots
 
 
-def read_music_cover(cover_roots: list[Path], kind: str, guid: str) -> tuple[bytes, str] | None:
-    """安全只读返回本地专辑/曲目/歌手封面字节及 MIME（同源代理防 Canvas 跨域污染）。"""
+def _iter_cover_candidates(cover_roots: list[Path], kind: str, guid: str) -> list[Path]:
     if kind not in _COVER_KINDS or not _SAFE_GUID.fullmatch(guid or ""):
-        return None
-    sub = guid[:2]
+        return []
+    sub, out = guid[:2], []
     for base in cover_roots:
         kind_root = (base / kind).resolve()
         if not kind_root.is_dir():
             continue
-        for fname in (f"{guid}_w600.jpg", guid, f"{guid}.jpg", f"{guid}.png", f"{guid}.webp"):
-            cand = (kind_root / sub / fname).resolve()
+        for suf in _COVER_SUFFIXES:
+            cand = (kind_root / sub / f"{guid}{suf}").resolve()
             try:
                 cand.relative_to(kind_root)
             except ValueError:
                 continue
-            data = _fs.read_regular_nofollow(cand, max_bytes=_MAX_COVER_BYTES)
-            if data:
-                mime = image_format.detect_raster_mime(data)
-                if mime:
-                    return data, mime
+            out.append(cand)
+    return out
+
+
+def _has_cover_file(cover_roots: list[Path], kind: str, guid: str) -> bool:
+    return any(p.is_file() and not p.is_symlink() for p in _iter_cover_candidates(cover_roots, kind, guid))
+
+
+def read_music_cover(cover_roots: list[Path], kind: str, guid: str) -> tuple[bytes, str] | None:
+    """安全只读返回本地专辑/曲目/歌手封面字节及 MIME（同源代理防 Canvas 跨域污染）。"""
+    for cand in _iter_cover_candidates(cover_roots, kind, guid):
+        data = _fs.read_regular_nofollow(cand, max_bytes=_MAX_COVER_BYTES)
+        if data:
+            mime = image_format.detect_raster_mime(data)
+            if mime:
+                return data, mime
     return None
+
+
+def _artist_cover_map(music_db: Path | None, names: list[str], cover_roots: list[Path] | None = None) -> dict[str, str]:
+    """从飞牛音乐 artist 表读取真实歌手头像 URL，并核验磁盘文件存在。"""
+    clean = list(dict.fromkeys(n for n in names if n))
+    if not music_db or not clean:
+        return {}
+    roots = discover_cover_base_roots() if cover_roots is None else cover_roots
+    out: dict[str, str] = {}
+    try:
+        with closing(connect_ro(music_db, timeout=5.0)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "artist" not in tables:
+                return {}
+            cols = {r[1] for r in conn.execute('PRAGMA table_info("artist")').fetchall()}
+            if "cover_guid" not in cols:
+                return {}
+            qs = ",".join("?" for _ in clean)
+            rows = conn.execute(
+                f"SELECT name, cover_guid FROM artist WHERE name IN ({qs}) AND LENGTH(COALESCE(cover_guid, '')) > 4",
+                clean,
+            ).fetchall()
+            for name, cg in rows:
+                nm, g = str(name or ""), str(cg or "").strip()
+                if nm and nm not in out and _SAFE_GUID.fullmatch(g):
+                    if not roots or _has_cover_file(roots, "artist", g):
+                        out[nm] = f"/api/music-cover?kind=artist&guid={g}"
+    except sqlite3.Error:
+        return {}
+    return out
 
 
 def _cover_url(album_guid: str = "", track_guid: str = "", artist_guid: str = "") -> str:
@@ -112,7 +153,7 @@ def _list_users(music_db: Path) -> list[dict[str, Any]]:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "user" not in tables:
             return []
-        rows = conn.execute("SELECT id, name, role FROM user WHERE status != 'deleted' ORDER BY id ASC").fetchall()
+        rows = conn.execute("SELECT id, name, role FROM user WHERE COALESCE(status, '') != 'deleted' ORDER BY id ASC").fetchall()
         return [{"id": int(r[0]), "name": str(r[1] or f"用户 {r[0]}"), "role": str(r[2] or "")} for r in rows]
 
 
@@ -133,13 +174,10 @@ def _pick_real_library_albums(music_db: Path, limit: int = 8) -> list[dict[str, 
         rows = conn.execute(
             f"""SELECT al.id, al.name, {ar_col}, COALESCE(al.release_date, ''), COALESCE(al.cover_guid, ''),
                        t.title, {dur_col}, {t_cov}, {gn_col}, COUNT(t.id) AS tc
-                FROM album al
+                FROM (SELECT id, name, release_date, cover_guid FROM album WHERE LENGTH(COALESCE(cover_guid, '')) > 4 ORDER BY id ASC LIMIT 200) al
                 {ar_join}
                 JOIN track t ON t.album_id = al.id
-                WHERE LENGTH(COALESCE(al.cover_guid, '')) > 4
-                GROUP BY al.id
-                ORDER BY al.id ASC
-                LIMIT 200"""
+                GROUP BY al.id"""
         ).fetchall()
 
         def _studio_score(r: Any) -> tuple[int, int, int]:
@@ -183,9 +221,10 @@ def _build_sample_report(music_db: Path | None, *, year: int, user_name: str, us
     a_hours = [72.4, 48.2, 41.6, 33.1, 31.8]
     alb_plays = [384, 310, 268, 214, 182]
     tr_plays = [142, 118, 104, 96, 89]
+    ar_avatars = _artist_cover_map(music_db, [items[i]["artist"] for i in range(5)])
     top_artists = [
         {"rank": i + 1, "name": items[i]["artist"], "plays": a_plays[i], "hours": a_hours[i],
-         "top_track": items[i]["track"], "cover_url": items[i]["cover_url"]}
+         "top_track": items[i]["track"], "cover_url": ar_avatars.get(items[i]["artist"]) or items[i]["cover_url"]}
         for i in range(5)
     ]
     top_albums = [
@@ -247,9 +286,9 @@ def _native_play_history_rows(music_db: Path, *, user_id: int | None) -> list[di
         sql = f"""
             SELECT ph.user_id, ph.track_id, COALESCE(ph.play_count, 0), COALESCE(ph.created_at, ''), COALESCE(ph.updated_at, ''),
                    COALESCE(t.title, '未知曲目'), {ar_sql},
-                   {'COALESCE(al.id, 0)' if has_al else '0'}, {'COALESCE(al.name, "")' if has_al else '""'},
-                   {'COALESCE(al.cover_guid, "")' if has_al else '""'}, {t_cov},
-                   {'COALESCE(al.release_date, "")' if has_al else '""'}, {gn_sql}, {dur_expr}
+                   {'COALESCE(al.id, 0)' if has_al else '0'}, {"COALESCE(al.name, '')" if has_al else "''"},
+                   {"COALESCE(al.cover_guid, '')" if has_al else "''"}, {t_cov},
+                   {"COALESCE(al.release_date, '')" if has_al else "''"}, {gn_sql}, {dur_expr}
             FROM play_history ph
             JOIN track t ON t.id = ph.track_id
             {'LEFT JOIN album al ON al.id = t.album_id' if has_al else ''}
@@ -288,7 +327,8 @@ def build_year_review_report(
     scope = scope if scope in ("year", "rolling12", "all") else "year"
     users = _list_users(music_db) if music_db else []
     sel_uid = int(user_id) if (user_id and int(user_id) > 0) else (users[0]["id"] if len(users) == 1 else 0)
-    user_name = next((u["name"] for u in users if u["id"] == sel_uid), users[0]["name"] if users else "我")
+    default_name = "全部用户" if len(users) > 1 else (users[0]["name"] if users else "我")
+    user_name = next((u["name"] for u in users if u["id"] == sel_uid), default_name)
 
     if force_sample or not music_db:
         return _build_sample_report(music_db, year=target_year, user_name=user_name, users=users, scope=scope)
@@ -366,11 +406,13 @@ def build_year_review_report(
                             "track": title, "artist": artist, "cover_url": cov,
                         })
 
+    top_ar_pairs = artist_plays.most_common(5)
+    ar_avatars = _artist_cover_map(music_db, [ar for ar, _ in top_ar_pairs])
     top_artists = [
         {"rank": i + 1, "name": ar, "plays": cnt, "hours": round(artist_ms[ar] / 3600000, 1),
          "top_track": artist_top_track[ar].most_common(1)[0][0] if artist_top_track[ar] else "",
-         "cover_url": artist_cover.get(ar, "")}
-        for i, (ar, cnt) in enumerate(artist_plays.most_common(5))
+         "cover_url": ar_avatars.get(ar) or artist_cover.get(ar, "")}
+        for i, (ar, cnt) in enumerate(top_ar_pairs)
     ]
     top_albums = [
         {"rank": i + 1, **album_meta[ak], "plays": cnt}

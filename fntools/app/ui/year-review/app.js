@@ -32,6 +32,9 @@
   const imgCache = new Map();
   let toastTimer = null;
   let touchStart = null;
+  let forceSample = false;
+  let fetchSeq = 0;
+  let fetchAbort = null;
 
   function showToast(msg) {
     const el = $('#yr-toast');
@@ -46,10 +49,13 @@
     if (!url) return Promise.resolve(null);
     if (imgCache.has(url)) return imgCache.get(url);
     const p = new Promise((resolve) => {
+      let done = false;
+      const finish = (val) => { if (done) return; done = true; clearTimeout(t); if (!val) imgCache.delete(url); resolve(val); };
+      const t = setTimeout(() => finish(null), 3500);
       const img = new Image();
       img.decoding = 'async';
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
+      img.onload = () => finish(img);
+      img.onerror = () => finish(null);
       img.src = url;
     });
     imgCache.set(url, p);
@@ -442,33 +448,52 @@
   }
 
   async function fetchReport() {
+    const seq = ++fetchSeq;
+    if (fetchAbort) { try { fetchAbort.abort(); } catch (_) {} }
+    fetchAbort = typeof AbortController === 'function' ? new AbortController() : null;
+    const abortTimer = fetchAbort ? setTimeout(() => { try { fetchAbort.abort(); } catch (_) {} }, 12000) : null;
     const scope = $('#yr-scope').value, uid = $('#yr-user').value || '';
-    const sample = $('#yr-sample-toggle').getAttribute('aria-pressed') === 'true' ? '1' : '';
     const qs = new URLSearchParams();
     if (scope) qs.set('scope', scope);
     if (uid) qs.set('user_id', uid);
-    if (sample) qs.set('sample', '1');
+    if (forceSample) qs.set('sample', '1');
     try {
-      const res = await fetch(`/api/patch-custom/music-year-review/report?${qs.toString()}`, { credentials: 'same-origin' });
+      const res = await fetch(`/api/patch-custom/music-year-review/report?${qs.toString()}`, {
+        credentials: 'same-origin', signal: fetchAbort ? fetchAbort.signal : undefined,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (seq !== fetchSeq) return;
       if (!data || !data.ok) throw new Error(data?.error || '加载报告失败');
       report = data;
       $('#yr-brand-title').textContent = `${data.year} 年度听歌总结`;
       $('#yr-sample-toggle').setAttribute('aria-pressed', String(Boolean(data.is_sample)));
       const users = data.users || [], uSel = $('#yr-user');
       if (users.length > 1) {
-        const cur = uSel.value;
-        uSel.innerHTML = `<option value="">全部用户</option>${users.map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}`;
-        if (cur) uSel.value = cur;
+        const sig = users.map(u => `${u.id}:${u.name}`).join('|');
+        if (uSel.dataset.sig !== sig) {
+          const cur = uSel.value;
+          uSel.innerHTML = `<option value="">全部用户</option>${users.map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}`;
+          uSel.dataset.sig = sig;
+          if (cur) uSel.value = cur;
+        }
         uSel.classList.remove('hidden');
       } else {
         uSel.classList.add('hidden');
       }
-      await extractPalette(data);
       renderSlide();
       renderDrawer();
+      extractPalette(data).then(() => {
+        if (seq !== fetchSeq) return;
+        if (slideIdx === 1) paintColorOrbs();
+        paintAmbient();
+      });
     } catch (err) {
-      $('#yr-slide-stage').innerHTML = `<div class="yr-center"><p class="yr-sub">加载失败：${esc(err.message || err)}</p></div>`;
+      if (seq !== fetchSeq || err?.name === 'AbortError') return;
+      showToast('切换失败：' + (err.message || err));
+      if (!report) $('#yr-slide-stage').innerHTML = `<div class="yr-center"><p class="yr-sub">加载失败：${esc(err.message || err)}</p></div>`;
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer);
     }
   }
 
@@ -504,16 +529,17 @@
     if (e.target.closest('#yr-drawer-open')) { $('#yr-drawer-mask').classList.remove('hidden'); return; }
     if (e.target.closest('#yr-drawer-close') || e.target === $('#yr-drawer-mask')) { $('#yr-drawer-mask').classList.add('hidden'); return; }
     if (e.target.closest('#yr-sample-toggle')) {
-      const b = $('#yr-sample-toggle');
-      b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+      forceSample = $('#yr-sample-toggle').getAttribute('aria-pressed') !== 'true';
+      $('#yr-sample-toggle').setAttribute('aria-pressed', String(forceSample));
       fetchReport();
     }
   });
 
-  $('#yr-scope').addEventListener('change', fetchReport);
-  $('#yr-user').addEventListener('change', fetchReport);
+  $('#yr-scope').addEventListener('change', (e) => { e.target.blur(); fetchReport(); });
+  $('#yr-user').addEventListener('change', (e) => { e.target.blur(); fetchReport(); });
 
   document.addEventListener('keydown', (e) => {
+    if (e.target && e.target.closest && e.target.closest('select, input, textarea')) return;
     if (!$('#yr-drawer-mask').classList.contains('hidden')) {
       if (e.key === 'Escape') $('#yr-drawer-mask').classList.add('hidden');
       return;

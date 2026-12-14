@@ -585,10 +585,13 @@ class MusicFullSuiteTests(unittest.TestCase):
             db = root / "music.db"
             cov_root = root / "cover"
             guid = "ab12cd34ef567890"
+            ar_guid = "cd34ef56ab127890"
             alb_dir = cov_root / "album" / guid[:2]
-            alb_dir.mkdir(parents=True)
+            ar_dir = cov_root / "artist" / ar_guid[:2]
+            alb_dir.mkdir(parents=True); ar_dir.mkdir(parents=True)
             png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
             (alb_dir / f"{guid}_w600.jpg").write_bytes(png_bytes)
+            (ar_dir / ar_guid).write_bytes(png_bytes)
             (alb_dir / "bad_guid_123456.jpg").write_bytes(b"not-an-image-at-all")
             link_target = root / "secret.png"
             link_target.write_bytes(png_bytes)
@@ -605,8 +608,8 @@ class MusicFullSuiteTests(unittest.TestCase):
                 CREATE TABLE genre (id INTEGER PRIMARY KEY, name TEXT);
                 CREATE TABLE track_genre (id INTEGER PRIMARY KEY, track_id INTEGER, genre_id INTEGER);
                 CREATE TABLE play_history (id INTEGER PRIMARY KEY, user_id INTEGER, track_id INTEGER, play_count INTEGER, created_at TEXT, updated_at TEXT);
-                INSERT INTO user VALUES (1, 'Ayuan', 'admin', 'active');
-                INSERT INTO artist VALUES (1, 'ar-1', 'Pink Floyd', NULL), (2, 'ar-2', '万能青年旅店', NULL);
+                INSERT INTO user VALUES (1, 'Ayuan', 'admin', 'active'), (2, 'Guest', 'user', NULL);
+                INSERT INTO artist VALUES (1, 'ar-1', 'Pink Floyd', '{ar_guid}'), (2, 'ar-2', '万能青年旅店', NULL);
                 INSERT INTO album VALUES (10, 'al-10', 'The Dark Side of the Moon', '{guid}', '1973-03-01'), (20, 'al-20', '冀西南林路行', NULL, '2020-12-22');
                 INSERT INTO album_artist VALUES (10, 1, 0), (20, 2, 0);
                 INSERT INTO track VALUES (100, 'tr-100', 'Time', 10, NULL, 1973, 413000), (200, 'tr-200', '采石', 20, NULL, 2020, 420000);
@@ -618,11 +621,16 @@ class MusicFullSuiteTests(unittest.TestCase):
 
             ev_store = yrs.YearReviewEventStore(root / "events.db")
 
-            # 1. 空播放历史 -> L0 示例预览自动借用真实曲库专辑与封面，且不含无损/采样率等硬件键
-            r0 = yrr.build_year_review_report(db, ev_store, year=2026)
-            self.assertTrue(r0["ok"] and r0["is_sample"] and r0["data_level"] == "L0")
-            self.assertEqual(r0["top_albums"][0]["name"], "The Dark Side of the Moon")
-            self.assertIn(guid, r0["top_albums"][0]["cover_url"])
+            # 1. 空播放历史 -> L0 示例预览自动借用真实曲库专辑与歌手头像，且不含无损/采样率等硬件键
+            with mock.patch.object(yrr, "discover_cover_base_roots", return_value=[cov_root]):
+                r0 = yrr.build_year_review_report(db, ev_store, year=2026)
+                self.assertTrue(r0["ok"] and r0["is_sample"] and r0["data_level"] == "L0")
+                self.assertEqual(r0["user_name"], "全部用户")
+                self.assertEqual(r0["top_albums"][0]["name"], "The Dark Side of the Moon")
+                self.assertIn(f"kind=album&guid={guid}", r0["top_albums"][0]["cover_url"])
+                self.assertIn(f"kind=artist&guid={ar_guid}", r0["top_artists"][0]["cover_url"])
+                r_guest = yrr.build_year_review_report(db, ev_store, year=2026, user_id=2)
+                self.assertTrue(r_guest["ok"] and r_guest["is_sample"] and r_guest["user_name"] == "Guest")
             self.assertNotIn("hires", json.dumps(r0, ensure_ascii=False).lower())
 
             # 2. 原生 play_history 有数据但未采集 -> L1 原生累计

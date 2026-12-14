@@ -183,6 +183,8 @@ class _RequestDeadlines:
 _DEADLINES = _RequestDeadlines()
 PREVIEW_CONCURRENCY = 4
 _PREVIEW_SLOTS = threading.BoundedSemaphore(PREVIEW_CONCURRENCY)
+_LOCAL_PREVIEW_SLOTS = threading.BoundedSemaphore(16)
+_LOCAL_PREVIEW_PATHS = {"/api/docker-icon", "/api/music-cover"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -402,10 +404,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api(self, method: str, path: str, query: dict) -> None:
         if path in self.PREVIEW_PATHS and method == "GET":
-            if not _PREVIEW_SLOTS.acquire(blocking=False):
+            slots = _LOCAL_PREVIEW_SLOTS if path in _LOCAL_PREVIEW_PATHS else _PREVIEW_SLOTS
+            if not slots.acquire(blocking=False):
                 return self.json(429, {"error": "预览请求过多，请稍后重试"})
             try: return self._api_inner(method, path, query)
-            finally: _PREVIEW_SLOTS.release()
+            finally: slots.release()
         return self._api_inner(method, path, query)
 
     def _api_inner(self, method: str, path: str, query: dict) -> None: _routes.dispatch_api(self, method, path, query, sys.modules[__name__])
