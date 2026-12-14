@@ -340,8 +340,23 @@ def build_year_review_report(
         start_ts = (now - timedelta(days=365)).replace(microsecond=0).isoformat(sep=" ")
 
     events = event_store.query_events(user_id=sel_uid or None, start_ts=start_ts, end_ts=end_ts)
+    all_ev_counts: Counter[tuple[int, int]] = Counter()
+    for ev in event_store.query_events(user_id=sel_uid or None):
+        all_ev_counts[(int(ev.get("user_id") or 0), int(ev.get("track_id") or 0))] += max(1, int(ev.get("delta") or 1))
+    records: list[dict[str, Any]] = list(events)
+    cutoff_12m = now - timedelta(days=365)
+    for nr in _native_play_history_rows(music_db, user_id=sel_uid or None):
+        rem = int(nr.get("delta") or 0) - all_ev_counts[(int(nr["user_id"]), int(nr["track_id"]))]
+        if rem <= 0:
+            continue
+        if scope != "all":
+            dt = parse_music_ts(nr.get("played_at"))
+            if scope == "year" and ((dt is not None and dt.year != target_year) or (dt is None and target_year != now.year)):
+                continue
+            if scope == "rolling12" and dt is not None and dt < cutoff_12m:
+                continue
+        records.append({**nr, "delta": rem})
     data_level = "L2" if events else "L1"
-    records = events if events else _native_play_history_rows(music_db, user_id=sel_uid or None)
     if not records:
         return _build_sample_report(music_db, year=target_year, user_name=user_name, users=users, scope=scope)
 
@@ -456,8 +471,8 @@ def build_year_review_report(
         {"tag": f"深夜 {night['time']}" if latest_night else "高光曲目", "title": night["track"], "sub": f"{night['artist']} · {night['date']}", "cover_url": night["cover_url"]},
     ]
     years = sorted(set(event_store.available_years(user_id=sel_uid or None)) | {now.year}, reverse=True)
-    note = ("基于后台只读增量采集的真实播放记录" if data_level == "L2"
-            else "当前展示飞牛音乐原生累计听歌数据；保持后台采集开启后，将自动解锁精确听歌时段与连续陪伴日历")
+    note = ("已合并飞牛音乐历史累计与后台只读精确采集记录" if data_level == "L2"
+            else "当前展示飞牛音乐原生累计听歌数据；保持后台采集开启后，将自动补充精确听歌时段与连续陪伴日历")
     return {
         "ok": True, "is_sample": False, "data_level": data_level, "scope": scope, "year": target_year,
         "user_name": user_name, "users": users, "available_years": years,

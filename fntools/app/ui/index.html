@@ -172,7 +172,7 @@
         <div class="form-grid">
           <label class="f"><span>自动检查更新</span><select data-k="auto_check_updates" data-bool="1"><option value="true">开启（每 12 小时）</option><option value="false">关闭</option></select></label>
           <label class="f"><span>发现新版本自动升级</span><select data-k="auto_install_updates" data-bool="1"><option value="false">关闭（仅提示，手动一键升级）</option><option value="true">开启（后台校验后自动安装）</option></select></label>
-          <label class="f"><span>更新出站代理（可选）</span><input data-k="update_proxy_url" placeholder="留空直连或沿用 TMDB 代理，如 http://192.168.1.100:1080"></label>
+          <label class="f"><span>更新出站代理（可选）</span><input data-k="update_proxy_url" placeholder="留空直连或沿用 TMDB 代理，支持 http://账号:密码@IP:端口"></label>
         </div>
       </div>
       <div class="setting-card__foot">
@@ -206,8 +206,8 @@
           <div class="form-grid">
             <label class="f"><span>TMDB API Key（可选）</span><div class="secret-input-wrap"><input data-k="tmdb_token" type="password" autocomplete="off" placeholder="留空使用飞牛原生来源"><button type="button" class="btn btn-sm ghost hidden" data-clear-secret="tmdb_token">清除</button></div></label>
             <label class="f"><span>Fanart API Key（可选）</span><div class="secret-input-wrap"><input data-k="fanart_token" type="password" autocomplete="off" placeholder="fanart.tv Project API Key"><button type="button" class="btn btn-sm ghost hidden" data-clear-secret="fanart_token">清除</button></div></label>
-            <label class="f"><span>TMDB 出站代理（可选）</span><input data-k="tmdb_proxy_url" placeholder="留空直连，如 http://192.168.1.100:1080"></label>
-            <label class="f"><span>Fanart 出站代理（可选）</span><input data-k="fanart_proxy_url" placeholder="留空跟随 TMDB 代理"></label>
+            <label class="f"><span>TMDB 出站代理（可选）</span><input data-k="tmdb_proxy_url" placeholder="留空直连，支持 http://[账号:密码@]IP:端口"></label>
+            <label class="f"><span>Fanart 出站代理（可选）</span><input data-k="fanart_proxy_url" placeholder="留空跟随 TMDB 代理，支持 http://[账号:密码@]IP:端口"></label>
           </div>
         </div>
         <div class="form-section">

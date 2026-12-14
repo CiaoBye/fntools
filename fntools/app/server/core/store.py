@@ -390,8 +390,9 @@ def coerce_config_value(key: str, value: Any) -> Any:
         except ValueError as exc:
             raise ConfigValueError(f"{key} 不是有效地址：{exc}") from None
         if p.scheme not in {"http", "https"} or not p.hostname: raise ConfigValueError(f"{key} 必须是 http:// 或 https:// 地址")
-        if p.username or p.password or p.fragment or " " in text: raise ConfigValueError(f"{key} 不能包含账号密码、空格或 # 片段")
-        if key in _PROXY_KEYS and (p.query or p.path not in {"", "/"}): raise ConfigValueError(f"{key} 只能是「协议://主机:端口」形式的代理地址")
+        if p.fragment or " " in text: raise ConfigValueError(f"{key} 不能包含空格或 # 片段")
+        if key not in _PROXY_KEYS and (p.username or p.password): raise ConfigValueError(f"{key} 不能包含账号密码")
+        if key in _PROXY_KEYS and (p.query or p.path not in {"", "/"} or p.port == 0): raise ConfigValueError(f"{key} 只能是「协议://[账号:密码@]主机:端口」形式的代理地址")
         return text
     if key in _PATH_KEYS:
         if not (text := _plain_text(key, value).strip()): return ""

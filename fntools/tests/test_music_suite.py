@@ -658,9 +658,9 @@ class MusicFullSuiteTests(unittest.TestCase):
 
             r2 = yrr.build_year_review_report(db, ev_store, year=2026)
             self.assertEqual(r2["data_level"], "L2")
-            self.assertEqual(r2["summary"]["total_plays"], 4)
+            self.assertEqual(r2["summary"]["total_plays"], 9)  # 5 历史累计 + 4 新增增量，无损合并且不双算
             self.assertEqual(r2["summary"]["latest_night"]["time"], "02:47")
-            self.assertEqual(r2["top_tracks"][0]["title"], "采石")
+            self.assertEqual(r2["top_tracks"][0]["title"], "Time")
 
             # 5. 清空历史（负增量）仅重置基线，不产生负事件
             conn = sqlite3.connect(str(db))

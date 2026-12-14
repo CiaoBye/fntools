@@ -10,7 +10,7 @@ from core import log as _log, patch as _patch, store as _store
 
 
 class FnToolsHTTPServer(ThreadingHTTPServer):
-    daemon_threads, block_on_close, max_connections, drain_timeout = False, False, 64, 10.0
+    daemon_threads, block_on_close, max_connections, drain_timeout = True, False, 64, 8.0
 
     def __init__(self, *args, **kwargs):
         self._slots, self._requests = threading.BoundedSemaphore(self.max_connections), threading.Condition()
@@ -61,7 +61,7 @@ class FnToolsHTTPServer(ThreadingHTTPServer):
         self.stopping = True
         self.stop_event.set()
         with self._requests:
-            for conn in self._connections - self._active:
+            for conn in list(self._connections):
                 try: conn.shutdown(socket.SHUT_RDWR)
                 except OSError: pass
         super().server_close()

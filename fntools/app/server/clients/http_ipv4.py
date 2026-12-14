@@ -198,22 +198,23 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
-def validate_http_proxy_url(proxy_url: str, *, err_cls: type[Exception] = ValueError, err_msg: str = "出站代理须为不含账号密码的 HTTP(S) 地址") -> str:
+def validate_http_proxy_url(proxy_url: str, *, err_cls: type[Exception] = ValueError, err_msg: str = "出站代理须为有效的 HTTP(S) 代理地址") -> str:
     cleaned = (proxy_url or "").strip()
     if not cleaned:
         return ""
     try:
         p = urlsplit(cleaned)
-        _ = p.port
+        port = p.port
     except ValueError:
         raise err_cls(err_msg) from None
-    if p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password or p.query or p.fragment or p.path not in {"", "/"}:
+    if p.scheme not in {"http", "https"} or not p.hostname or port == 0 or " " in cleaned or p.query or p.fragment or p.path not in {"", "/"}:
         raise err_cls(err_msg)
     return cleaned
 
 
 def sanitize_error_text(value: object, *secrets: str) -> str:
     text = re.sub(r"(?i)([?&]api_key=)[^&\s]+", r"\1<已隐藏>", str(value or ""))
+    text = re.sub(r"(https?://)[^/@\s]+:[^/@\s]*@", r"\1<已隐藏>@", text)
     for s in secrets:
         if s:
             text = text.replace(s, "<已隐藏>").replace(urllib.parse.quote(s, safe=""), "<已隐藏>")

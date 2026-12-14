@@ -160,6 +160,9 @@ class CoreBackupStoreTests(unittest.TestCase):
                 store.coerce_config_value("assets_dir", "../etc")
             with self.assertRaises(store.ConfigValueError):
                 store.coerce_config_value("tmdb_proxy_url", "http://127.0.0.1:7890/path?x=1")
+            self.assertEqual(store.coerce_config_value("update_proxy_url", "http://u:p@127.0.0.1:7890"), "http://u:p@127.0.0.1:7890")
+            with self.assertRaises(store.ConfigValueError):
+                store.coerce_config_value("emby_url", "http://u:p@127.0.0.1:8096")
 
     def test_icon_recovery_chain_and_upgrade_reset(self):
         with H.isolated_env() as root:

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from clients import secure_download
+from clients import http_ipv4, secure_download
 from core import env, fs as _fs, locking, log as _log, store as _store
 
 GITHUB_REPO = "CiaoBye/fntools"
@@ -286,7 +286,7 @@ def check_for_updates(*, silent: bool = False) -> dict[str, Any]:
         raw = _fetch_bytes(RELEASE_API_URL, max_bytes=MAX_API_BYTES, timeout=15.0, accept="application/vnd.github+json")
         info = parse_release_payload(json.loads(raw.decode("utf-8")))
     except Exception as exc:
-        msg = f"检查更新失败：{exc}"
+        msg = f"检查更新失败：{http_ipv4.sanitize_error_text(exc)}"
         if not silent:
             _log.warn(msg, tag="update")
         _save_state({"checked_at": now_str, "checked_ts": time.time(), "error": msg})
@@ -325,9 +325,10 @@ def _run_apply_worker(info: dict[str, Any], trigger: str) -> None:
         _log.audit("app.update", result="ok", detail=f"trigger={trigger} from={env.APP_VERSION} to={target}")
         _spawn_installer(stage, target)
     except Exception as exc:
-        msg = f"升级 v{target} 失败：{exc}"
+        safe_err = http_ipv4.sanitize_error_text(exc)
+        msg = f"升级 v{target} 失败：{safe_err}"
         _log.error(msg, tag="update")
-        _log.audit("app.update", result="error", detail=f"trigger={trigger} to={target} err={exc}")
+        _log.audit("app.update", result="error", detail=f"trigger={trigger} to={target} err={safe_err}")
         _save_state({"phase": "error", "message": "", "error": msg, "failed_version": target})
     finally:
         with _APPLY_LOCK:
