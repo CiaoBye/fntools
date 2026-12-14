@@ -39,6 +39,9 @@
 .test-result { font-size: 12.5px; }
 .test-result.ok { color: var(--ok); }
 .test-result.err { color: var(--err); }
+.ver-up { padding: 2px 7px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--acc) 45%, transparent); background: var(--acc-subtle); color: var(--acc); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.ver-up:hover { background: var(--acc); color: #fff; }
+.upd-notes { margin: 0 0 14px; padding: 10px 12px; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 12.5px; line-height: 1.6; color: var(--fg2); background: var(--bg3); border: 1px solid var(--line); border-radius: var(--radius-sm); }
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); }

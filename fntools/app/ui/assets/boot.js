@@ -1,4 +1,4 @@
-let bootTimer = null, bootAttempts = 0, bootRunning = false, versionTimer = null, driftAutoApplied = false, versionVisibilityHandler = null;
+let bootTimer = null, bootAttempts = 0, bootRunning = false, versionTimer = null, driftAutoApplied = false, versionVisibilityHandler = null, updatePollTimer = null, lastUpdateStatus = null;
 const BOOT_MAX_ATTEMPTS = 6;
 
 function showBootError(msg) {
@@ -103,6 +103,7 @@ async function boot() {
     bootAttempts = 0;
     hideBootMask();
     startVersionWatch();
+    refreshUpdateStatus();
     return;
   }
   if ($('#boot-mask').classList.contains('is-hidden')) return;
@@ -125,5 +126,100 @@ $('#boot-retry').onclick = () => {
   $('#boot-retry').classList.add('hidden');
   boot();
 };
+
+function renderUpdateStatus(st) {
+  if (!st) return;
+  lastUpdateStatus = st;
+  const badge = $('#upd-badge'), desc = $('#upd-desc'), notes = $('#upd-notes'), msg = $('#upd-msg');
+  const applyBtn = $('#btn-upd-apply'), link = $('#upd-release-link'), pill = $('#ver-update');
+  const busy = st.phase === 'downloading' || st.phase === 'installing';
+  if (pill) {
+    pill.classList.toggle('hidden', !st.has_update);
+    pill.textContent = st.has_update ? `v${st.latest_version}` : '有更新';
+  }
+  if (!badge) return;
+  badge.className = 'badge ' + (busy ? 'warn' : st.has_update ? 'ok' : 'off');
+  badge.textContent = busy ? '升级中…' : st.has_update ? `新版本 v${st.latest_version}` : (st.latest_version ? '已是最新' : '未检查');
+  if (desc) {
+    const bits = [`当前 v${st.current_version}`];
+    if (st.latest_version) bits.push(`最新 v${st.latest_version}`);
+    if (st.checked_at) bits.push(`检查于 ${st.checked_at}`);
+    desc.textContent = bits.join(' · ');
+  }
+  if (notes) {
+    notes.classList.toggle('hidden', !st.release_notes);
+    notes.textContent = st.release_notes || '';
+  }
+  if (link) {
+    const safeUrl = st.release_url && safeRemoteImageUrl(st.release_url);
+    link.classList.toggle('hidden', !safeUrl);
+    if (safeUrl) link.href = safeUrl;
+  }
+  if (applyBtn) {
+    applyBtn.classList.toggle('hidden', !st.has_update);
+    applyBtn.disabled = busy || !st.can_self_update || !st.has_asset;
+    applyBtn.textContent = busy ? '正在升级…' : `一键升级到 v${st.latest_version || ''}`;
+    applyBtn.title = !st.can_self_update ? (st.self_update_reason || '') : (!st.has_asset ? '该版本未附带安装包' : '');
+  }
+  if (msg) {
+    msg.className = 'test-result' + (st.error ? ' err' : (st.message ? ' ok' : ''));
+    msg.textContent = st.error || st.message || (!st.can_self_update && st.has_update ? st.self_update_reason : '');
+  }
+  if (busy && st.target_version) watchUpgradeProgress(st.target_version);
+}
+
+async function refreshUpdateStatus() {
+  try { renderUpdateStatus(await api('/api/update/status')); } catch (_) {}
+}
+
+function watchUpgradeProgress(targetVersion) {
+  if (updatePollTimer) return;
+  showVersionBanner('', targetVersion, 'auto');
+  let ticks = 0;
+  updatePollTimer = setInterval(async () => {
+    ticks += 1;
+    try {
+      const health = await (await fetch('/api/health', { cache: 'no-store' })).json();
+      if (health.version === targetVersion) { clearInterval(updatePollTimer); updatePollTimer = null; location.reload(); return; }
+      const st = await api('/api/update/status');
+      renderUpdateStatus(st);
+      if (st.phase === 'error' || (st.phase === 'idle' && ticks > 2)) {
+        clearInterval(updatePollTimer); updatePollTimer = null; hideVersionBanner();
+        if (st.error) toast(st.error, 'err');
+      }
+    } catch (_) {}
+    if (ticks >= 120) { clearInterval(updatePollTimer); updatePollTimer = null; hideVersionBanner(); toast('等待升级恢复超时，请刷新页面确认版本', 'warn'); }
+  }, 1500);
+}
+
+$('#ver-update')?.addEventListener('click', () => { navigate('config'); $('#setting-update')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+$('#btn-upd-check')?.addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true; btn.textContent = '检查中…';
+  try {
+    const st = await api('/api/update/check', { method: 'POST', body: {} });
+    renderUpdateStatus(st);
+    toast(st.error ? st.error : (st.has_update ? `发现新版本 v${st.latest_version}` : `当前 v${st.current_version} 已是最新`), st.error ? 'err' : 'ok');
+  } catch (err) { toast(err.message || '检查更新失败', 'err'); }
+  finally { btn.disabled = false; btn.textContent = '检查更新'; }
+});
+$('#btn-upd-apply')?.addEventListener('click', async (e) => {
+  const target = lastUpdateStatus?.latest_version;
+  if (!target) return;
+  const ok = await askConfirm({
+    title: `升级到 FnTools v${target}`,
+    desc: `将从 GitHub 下载 v${target} 安装包并校验 SHA-256 后自动安装。`,
+    items: ['现有配置、备份与音乐年度听歌数据会完整保留', '安装过程中服务会短暂重启约 15 秒，完成后页面自动刷新'],
+    confirmText: '开始升级', cancelText: '暂不升级',
+  });
+  if (!ok) return;
+  const btn = e.currentTarget;
+  btn.disabled = true; btn.textContent = '启动中…';
+  try {
+    const st = await api('/api/update/apply', { method: 'POST', body: {} });
+    renderUpdateStatus(st);
+    toast(st.ok ? `已开始升级至 v${target}` : (st.error || '无法启动升级'), st.ok ? 'ok' : 'err');
+  } catch (err) { toast(err.message || '启动升级失败', 'err'); await refreshUpdateStatus(); }
+});
 
 boot();

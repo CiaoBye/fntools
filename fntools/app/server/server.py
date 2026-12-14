@@ -219,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/patch-custom/fnos-app-icons/forget", "/api/patch-custom/fnos-app-icons/assign",
         "/api/patch-custom/compose-icons/assign", "/api/patch-custom/music-artist-enhancer/save-cover",
     }
-    QUIET_PATHS = ("/api/health", "/api/logs", "/api/env", "/api/version")
+    QUIET_PATHS = ("/api/health", "/api/logs", "/api/env", "/api/version", "/api/update/status")
 
     @classmethod
     def _is_cors_allowed(cls, path: str) -> bool:
@@ -582,7 +582,8 @@ def serve(port: int | None = None) -> None:
         _initialize(test_mode)
         if not httpd.stopping:
             if not test_mode:
-                for name, target in (("workers", worker_loop), ("health", health_loop), ("version", version_watch_loop)):
+                import server_updater as _upd
+                for name, target in (("workers", worker_loop), ("health", health_loop), ("version", version_watch_loop), ("update", _upd.update_loop)):
                     threading.Thread(target=target, kwargs={"stop": httpd.stop_event}, daemon=True, name=f"fntools-{name}").start()
             _log.info(f"FnTools 服务已启动：http://{host}:{httpd.server_address[1]}")
             httpd.serve_forever()

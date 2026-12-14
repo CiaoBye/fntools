@@ -127,13 +127,14 @@ fi
 if [ "${RELEASE}" -eq 1 ]; then
     step "发布 GitHub Release"
     command -v gh >/dev/null 2>&1 || { bad "缺少 gh CLI"; exit 1; }
-    TAG="v${VERSION}"; NOTES="$(mktemp /tmp/fntools-release-notes-XXXXXXXX.md)"
+    TAG="v${VERSION}"; NOTES="$(mktemp /tmp/fntools-release-notes-XXXXXXXX.md)"; SHA_FILE="${LOCAL_FPK}.sha256"
+    python3 -c 'import hashlib,os,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(); open(sys.argv[2],"w").write(f"{h}  {os.path.basename(sys.argv[1])}\n")' "${LOCAL_FPK}" "${SHA_FILE}"
     python3 -c 'import re,sys; t=open(sys.argv[1]).read(); m=re.search(rf"^## \[{re.escape(sys.argv[2])}\][^\n]*\n(.*?)(?=^## \[|\Z)",t,re.M|re.S); open(sys.argv[3],"w").write((m.group(1).strip() if m else f"FnTools {sys.argv[2]}")+"\n")' "${ROOT}/../CHANGELOG.md" "${VERSION}" "${NOTES}"
     if gh release view "${TAG}" >/dev/null 2>&1; then
-        gh release upload "${TAG}" "${LOCAL_FPK}" --clobber
+        gh release upload "${TAG}" "${LOCAL_FPK}" "${SHA_FILE}" --clobber
         gh release edit "${TAG}" --title "FnTools ${TAG}" --notes-file "${NOTES}" >/dev/null
     else
-        gh release create "${TAG}" "${LOCAL_FPK}" --title "FnTools ${TAG}" --notes-file "${NOTES}"
+        gh release create "${TAG}" "${LOCAL_FPK}" "${SHA_FILE}" --title "FnTools ${TAG}" --notes-file "${NOTES}"
     fi
-    rm -f "${NOTES}"; ok "已发布 ${TAG}"
+    rm -f "${NOTES}" "${SHA_FILE}"; ok "已发布 ${TAG}（含 SHA-256 校验文件）"
 fi

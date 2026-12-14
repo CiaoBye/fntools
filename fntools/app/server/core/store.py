@@ -204,6 +204,7 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "save_local_artist_jpg": True, "inject_web_button": True, "music_auto_fill_year": True,
     "icon_cache_dir": "", "library_cover_interval": 600, "icon_local_dir": "",
     "docker_auto_detect_icons": True, "icon_index_auto_update": True,
+    "auto_check_updates": True, "auto_install_updates": False, "update_proxy_url": "",
     "require_admin_token": True, "allowed_hosts": "", "log_level": "info",
 })
 STATE = Store(env.STATE_FILE, defaults={"patches": {}})
@@ -288,6 +289,7 @@ CONFIG_WHITELIST: frozenset[str] = frozenset({
     "filter_crew", "fanart_token", "fanart_proxy_url", "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year",
     "icon_cache_dir", "icon_local_dir", "library_cover_interval", "music_auto_refresh_interval",
     "docker_auto_detect_icons", "icon_index_auto_update",
+    "auto_check_updates", "auto_install_updates", "update_proxy_url",
 })
 SECRET_KEYS: frozenset[str] = frozenset({"emby_token", "media_token", "tmdb_token", "fanart_token", "webhook_token"})
 ADDRESS_CREDENTIALS: dict[str, str] = {"emby_url": "emby_token", "media_base": "media_token"}
@@ -333,8 +335,8 @@ def update_config(values: dict[str, Any]) -> list[str]:
 
 
 _IMAGE_TYPES = ("Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc", "Box")
-_URL_KEYS = {"emby_url", "media_base", "tmdb_proxy_url", "fanart_proxy_url", "poster_proxy_url"}
-_PROXY_KEYS = {"tmdb_proxy_url", "fanart_proxy_url"}
+_URL_KEYS = {"emby_url", "media_base", "tmdb_proxy_url", "fanart_proxy_url", "poster_proxy_url", "update_proxy_url"}
+_PROXY_KEYS = {"tmdb_proxy_url", "fanart_proxy_url", "update_proxy_url"}
 _PATH_KEYS = {"assets_dir", "icon_cache_dir", "icon_local_dir"}
 _BOOL_KEYS = {k for k, v in CONFIG.defaults.items() if isinstance(v, bool)} | {"filter_crew"}
 _INT_RANGES = {"poll_interval": (0, 86400), "max_width": (0, 10000), "library_cover_interval": (0, 7 * 86400), "music_auto_refresh_interval": (30, 86400)}

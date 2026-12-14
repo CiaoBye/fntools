@@ -130,6 +130,22 @@ def handle_version(h: Any, query: dict, srv: Any) -> None:
     h.json(200, {**detail, "probe": "；".join(f"{p} → {why}" for p, why in detail["candidates"])})
 
 
+def handle_update_status(h: Any, query: dict, srv: Any) -> None:
+    import server_updater as _upd
+    h.json(200, _upd.get_status())
+
+
+def handle_update_check(h: Any, query: dict, srv: Any) -> None:
+    import server_updater as _upd
+    h.json(200, _upd.check_for_updates())
+
+
+def handle_update_apply(h: Any, query: dict, srv: Any) -> None:
+    import server_updater as _upd
+    res = _upd.apply_update(trigger="manual")
+    h.json(200 if res.get("ok") else 409, res)
+
+
 def handle_patches_list(h: Any, query: dict, srv: Any) -> None:
     h.json(200, {"patches": [srv.patch_view(p) for p in _patch.all_patches()]})
 
@@ -350,6 +366,8 @@ _EXACT_ROUTES: dict[tuple[str, str], Any] = {
     ("GET", "/api/music-cover"): handle_music_cover,
     ("GET", "/api/health"): handle_health, ("POST", "/api/restart"): handle_restart,
     ("GET", "/api/env"): handle_env, ("GET", "/api/version"): handle_version,
+    ("GET", "/api/update/status"): handle_update_status, ("POST", "/api/update/check"): handle_update_check,
+    ("POST", "/api/update/apply"): handle_update_apply,
     ("GET", "/api/patches"): handle_patches_list, ("POST", "/api/patches/enable-recommended"): handle_patches_enable_recommended,
     ("POST", "/api/rollback-all"): handle_rollback_all, ("POST", "/api/test/emby"): handle_test_emby,
     ("POST", "/api/media/login"): handle_media_login, ("POST", "/api/media/logout"): handle_media_logout,

@@ -267,6 +267,54 @@ class ServerHttpAuthTests(unittest.TestCase):
             finally:
                 httpd.shutdown(); httpd.server_close(); t.join(timeout=2)
 
+    def test_self_updater_verify_and_auth(self):
+        import io, shutil, tarfile
+        import server_updater as upd
+        from core import fs as _fs
+        self.assertTrue(upd.is_newer_version("0.10.9", "0.10.8"))
+        self.assertFalse(upd.is_newer_version("0.10.8", "0.10.8"))
+        self.assertEqual(upd.parse_sha256_text("a" * 64 + "  fntools.fpk\n"), "a" * 64)
+        with self.assertRaises(ValueError):
+            upd.parse_release_payload({"tag_name": "v0.10.9", "prerelease": True})
+        rel = upd.parse_release_payload({
+            "tag_name": "v9.9.9", "body": "notes", "html_url": "https://github.com/CiaoBye/fntools/releases/tag/v9.9.9",
+            "assets": [{"name": "fntools.fpk", "browser_download_url": "https://github.com/CiaoBye/fntools/releases/download/v9.9.9/fntools.fpk", "digest": "sha256:" + "b" * 64}],
+        })
+        self.assertEqual(rel["latest_version"], "9.9.9")
+        self.assertEqual(rel["asset_digest"], "b" * 64)
+
+        def _make_fpk(appname="fntools", ver="9.9.9", bad_member=None):
+            inner = io.BytesIO()
+            with tarfile.open(fileobj=inner, mode="w:gz") as tf:
+                info = tarfile.TarInfo("server/ok.txt"); data = b"ok"; info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            outer = io.BytesIO()
+            with tarfile.open(fileobj=outer, mode="w:gz") as tf:
+                mf = f"appname = {appname}\nversion = {ver}\n".encode()
+                for name, blob in (("manifest", mf), ("app.tgz", inner.getvalue())):
+                    ti = tarfile.TarInfo(name); ti.size = len(blob); tf.addfile(ti, io.BytesIO(blob))
+                if bad_member:
+                    ti = tarfile.TarInfo(bad_member); ti.size = 1; tf.addfile(ti, io.BytesIO(b"x"))
+            return outer.getvalue()
+
+        good = _make_fpk()
+        stage = upd.verify_and_stage_fpk(good, _fs.sha256_bytes(good), "9.9.9")
+        try:
+            self.assertTrue((stage / "app" / "server" / "ok.txt").is_file())
+            self.assertFalse((stage / "app.tgz").exists())
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        for bad_bytes, sha, ver in (
+            (good, "0" * 64, "9.9.9"), (good, "", "9.9.9"),
+            (_make_fpk(appname="evil"), None, "9.9.9"), (_make_fpk(ver="0.1.0"), None, "9.9.9"),
+            (_make_fpk(bad_member="../escape.txt"), None, "9.9.9"),
+        ):
+            with self.assertRaises(ValueError):
+                upd.verify_and_stage_fpk(bad_bytes, _fs.sha256_bytes(bad_bytes) if sha is None else sha, ver)
+        for p in ("/api/update/status", "/api/update/check", "/api/update/apply"):
+            self.assertNotIn(p, srv.Handler.PUBLIC_API_PATHS)
+        self.assertIn("auto_install_updates", store.CONFIG_WHITELIST)
+
 
 if __name__ == "__main__":
     unittest.main()

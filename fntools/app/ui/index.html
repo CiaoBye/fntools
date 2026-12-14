@@ -51,6 +51,7 @@
   </nav>
   <div class="sidebar-foot">
     <span class="ver" id="ver">加载中...</span>
+    <button type="button" class="ver-up hidden" id="ver-update" title="发现新版本，点击前往更新">有更新</button>
     <button type="button" class="btn icon-only ghost" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
   </div>
 </aside>
@@ -160,7 +161,28 @@
     <div id="patch-list"></div>
   </section>
   <section id="tab-config" class="hidden">
-    <div class="page-head"><h2>设置</h2><div class="page-sub">外部服务连接、图片源密钥与出站代理</div></div>
+    <div class="page-head"><h2>设置</h2><div class="page-sub">应用更新、外部服务连接、图片源密钥与出站代理</div></div>
+    <div class="setting-card" id="setting-update">
+      <div class="setting-card__head">
+        <div class="setting-card__icon" data-icon="refresh"></div>
+        <div><h3 class="setting-card__title">应用更新 <span class="badge off" id="upd-badge">未检查</span></h3><p class="setting-card__desc" id="upd-desc">从 GitHub Releases 检查新版本并校验 SHA-256 后原地升级。</p></div>
+      </div>
+      <div class="setting-card__body">
+        <pre class="upd-notes hidden" id="upd-notes"></pre>
+        <div class="form-grid">
+          <label class="f"><span>自动检查更新</span><select data-k="auto_check_updates" data-bool="1"><option value="true">开启（每 12 小时）</option><option value="false">关闭</option></select></label>
+          <label class="f"><span>发现新版本自动升级</span><select data-k="auto_install_updates" data-bool="1"><option value="false">关闭（仅提示，手动一键升级）</option><option value="true">开启（后台校验后自动安装）</option></select></label>
+          <label class="f"><span>更新出站代理（可选）</span><input data-k="update_proxy_url" placeholder="留空直连或沿用 TMDB 代理，如 http://192.168.1.100:1080"></label>
+        </div>
+      </div>
+      <div class="setting-card__foot">
+        <span class="test-result" id="upd-msg" role="status" aria-live="polite"></span>
+        <span class="spacer"></span>
+        <a class="btn ghost hidden" id="upd-release-link" target="_blank" rel="noopener noreferrer">查看发布页</a>
+        <button type="button" class="btn" id="btn-upd-check">检查更新</button>
+        <button type="button" class="btn primary hidden" id="btn-upd-apply">一键升级</button>
+      </div>
+    </div>
     <div class="setting-card" id="setting-connection">
       <div class="setting-card__head">
         <div class="setting-card__icon" data-icon="film"></div>
