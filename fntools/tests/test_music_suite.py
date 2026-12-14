@@ -696,6 +696,63 @@ class MusicFullSuiteTests(unittest.TestCase):
             self.assertIn("/api/music-cover", _srv.Handler.PUBLIC_GET_API_PATHS)
             self.assertNotIn("/api/patch-custom/music-year-review/reset", _srv.Handler.PUBLIC_API_PATHS)
 
+    def test_year_review_reconcile_worker_no_deadlock_on_unchanged_stamp(self) -> None:
+        """Issue #2 回归：music.db 未变更且超过轮询间隔时，reconcile_worker 与 check 不得发生锁重入自死锁。"""
+        import tempfile
+        import threading
+        from core.patch import PatchContext
+        from patches import music_year_review as myr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "music.db"
+            conn = sqlite3.connect(str(db))
+            conn.executescript("""
+                CREATE TABLE track (id INTEGER PRIMARY KEY, guid TEXT, title TEXT, album_id INTEGER, cover_guid TEXT, year INTEGER, duration_ms INTEGER);
+                CREATE TABLE play_history (id INTEGER PRIMARY KEY, user_id INTEGER, track_id INTEGER, play_count INTEGER, created_at TEXT, updated_at TEXT);
+                INSERT INTO track VALUES (1, 'tr-1', 'Song', 0, NULL, 2026, 200000);
+                INSERT INTO play_history VALUES (1, 1, 1, 2, '2026-12-01 10:00:00+08:00', '2026-12-01 10:05:00+08:00');
+            """)
+            conn.commit(); conn.close()
+
+            patch_obj = myr.MusicYearReview()
+            ctx = PatchContext(dry_run=False, force=False)
+            now_box = [100.0]
+            errs: list[BaseException] = []
+
+            def _run_with_timeout(fn, timeout: float = 2.0):
+                t = threading.Thread(target=lambda: _capture(fn), daemon=True)
+                t.start()
+                t.join(timeout)
+                self.assertFalse(t.is_alive(), "reconcile_worker/check 发生锁死或超时阻塞")
+                if errs:
+                    raise errs.pop(0)
+
+            def _capture(fn):
+                try:
+                    fn()
+                except BaseException as exc:
+                    errs.append(exc)
+
+            with mock.patch.object(myr, "_find_music_db", return_value=db), \
+                 mock.patch.object(myr._env, "DATA_ROOT", root), \
+                 mock.patch.object(myr.workers, "is_host", return_value=True), \
+                 mock.patch.object(myr._store, "patch_state", return_value={"enabled": True, "stopping": False}), \
+                 mock.patch.object(myr.time, "monotonic", side_effect=lambda: now_box[0]):
+                res = patch_obj.apply(ctx)
+                self.assertTrue(res.ok)
+
+                # 超过 _MIN_POLL_GAP (25s) 且库文件指纹未变：过去此处会自死锁并卡死后续 check()
+                now_box[0] += myr._MIN_POLL_GAP + 5.0
+                _run_with_timeout(lambda: patch_obj.reconcile_worker(ctx))
+                status_box: list[object] = []
+                _run_with_timeout(lambda: status_box.append(patch_obj.check(ctx)))
+                self.assertTrue(status_box and status_box[0].available and status_box[0].enabled)
+
+                # 再推进一个轮询间隔验证不会误触发重复阻塞或跳过失败
+                now_box[0] += myr._MIN_POLL_GAP + 5.0
+                _run_with_timeout(lambda: patch_obj.reconcile_worker(ctx))
+
 
 if __name__ == "__main__":
     unittest.main()

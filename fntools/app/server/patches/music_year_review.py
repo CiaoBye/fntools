@@ -50,15 +50,16 @@ class MusicYearReview(Patch):
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._store_lock = threading.Lock()
         self._running = False
         self._stop_ev = threading.Event()
         self._last_stamp: tuple = ()
-        self._last_poll = 0.0
+        self._last_poll: float | None = None
         self._store_instance: YearReviewEventStore | None = None
 
     @property
     def event_store(self) -> YearReviewEventStore:
-        with self._lock:
+        with self._store_lock:
             target = _env.DATA_ROOT / "music-year-review.db"
             if self._store_instance is None or self._store_instance.store_path != target:
                 self._store_instance = YearReviewEventStore(target)
@@ -141,15 +142,25 @@ class MusicYearReview(Patch):
             return
         stamp, now = _db_stamp(db_path), time.monotonic()
         with self._lock:
-            if self._running:
+            if self._running or (self._last_poll is not None and now - self._last_poll < _MIN_POLL_GAP):
                 return
-            if now - self._last_poll < _MIN_POLL_GAP:
-                return
-            if self._last_stamp and stamp == self._last_stamp and self.event_store.summary().get("initialized"):
-                self._last_poll = now
+            same_stamp = bool(self._last_stamp and stamp == self._last_stamp)
+        if same_stamp and self.event_store.summary().get("initialized"):
+            with self._lock:
+                if self._last_stamp == stamp and not self._running:
+                    self._last_poll = max(self._last_poll, now) if self._last_poll is not None else now
+            return
+        with self._lock:
+            cur_now = time.monotonic()
+            if self._running or (self._last_poll is not None and cur_now - self._last_poll < _MIN_POLL_GAP):
                 return
             self._running = True
-        threading.Thread(target=self._bg_collect, args=(db_path,), daemon=True, name="fntools-music-year-review").start()
+        try:
+            threading.Thread(target=self._bg_collect, args=(db_path,), daemon=True, name="fntools-music-year-review").start()
+        except Exception:
+            with self._lock:
+                self._running = False
+            raise
 
     def cover_bytes(self, kind: str, guid: str) -> tuple[bytes, str] | None:
         return read_music_cover(discover_cover_base_roots(), kind, guid)
