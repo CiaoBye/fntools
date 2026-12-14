@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>年度听歌总结 · 飞牛音乐</title>
+<link rel="icon" href="/images/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/year-review/year-review.css?v=__ASSET_V__">
+</head>
+<body data-skin="fluid">
+<div class="yr-stage" id="yr-stage">
+  <canvas class="yr-stage-bg" id="yr-stage-bg" aria-hidden="true"></canvas>
+
+  <header class="yr-topbar">
+    <div class="yr-brand">
+      <a class="yr-back" href="/" aria-label="返回飞牛工具箱">← <span class="yr-hide-sm">飞牛</span>工具箱</a>
+      <span class="yr-brand-title" id="yr-brand-title">年度听歌总结</span>
+    </div>
+    <div class="yr-controls">
+      <select class="yr-select" id="yr-scope" aria-label="时间范围">
+        <option value="year">今年</option>
+        <option value="rolling12">近 12 个月</option>
+        <option value="all">全部累计</option>
+      </select>
+      <select class="yr-select hidden" id="yr-user" aria-label="选择用户"></select>
+      <button type="button" class="yr-chip" id="yr-sample-toggle" aria-pressed="false">示例预览</button>
+      <button type="button" class="yr-chip" id="yr-drawer-open">完整榜单</button>
+    </div>
+  </header>
+
+  <main class="yr-arena">
+    <button type="button" class="yr-side-preview yr-side-prev" id="yr-preview-prev" aria-label="上一幕">
+      <div class="yr-side-cap"><strong id="yr-prev-title"></strong><span id="yr-prev-sub"></span></div>
+    </button>
+    <button type="button" class="yr-arrow" id="yr-btn-prev" aria-label="上一幕">‹</button>
+
+    <section class="yr-frame" id="yr-frame" aria-live="polite">
+      <canvas class="yr-card-bg" id="yr-card-bg" aria-hidden="true"></canvas>
+      <div class="yr-scrim" aria-hidden="true"></div>
+      <svg class="yr-kintsugi" viewBox="0 0 388 690" fill="none" aria-hidden="true">
+        <path d="M-10 132 L72 174 L120 152 L196 206 L272 184 L398 238" stroke="rgba(20,42,40,0.14)" stroke-width="1"/>
+        <path d="M120 152 L94 294 L42 378" stroke="rgba(20,42,40,0.12)" stroke-width="1"/>
+        <path d="M272 184 L318 338 L394 408" stroke="rgba(20,42,40,0.12)" stroke-width="1"/>
+        <path d="M-8 504 L88 476 L176 520 L282 486 L396 534" stroke="rgba(166,123,34,0.44)" stroke-width="1.5"/>
+      </svg>
+
+      <div class="yr-card-head">
+        <div class="yr-prog" id="yr-prog" role="tablist" aria-label="年度报告进度"></div>
+        <div class="yr-meta-bar">
+          <span id="yr-slide-label">飞牛音乐</span>
+          <span id="yr-slide-user"></span>
+        </div>
+      </div>
+
+      <div class="yr-slide-stage" id="yr-slide-stage">
+        <div class="yr-loading">正在准备你的年度听歌报告…</div>
+      </div>
+
+      <div class="yr-card-foot" id="yr-card-foot"></div>
+
+      <div class="yr-tap-left" id="yr-tap-left" aria-hidden="true"></div>
+      <div class="yr-tap-right" id="yr-tap-right" aria-hidden="true"></div>
+    </section>
+
+    <button type="button" class="yr-arrow" id="yr-btn-next" aria-label="下一幕">›</button>
+    <button type="button" class="yr-side-preview yr-side-next" id="yr-preview-next" aria-label="下一幕">
+      <div class="yr-side-cap"><strong id="yr-next-title"></strong><span id="yr-next-sub"></span></div>
+    </button>
+  </main>
+
+  <footer class="yr-dock-bar">
+    <div class="yr-skin-dock" role="group" aria-label="切换视觉风格">
+      <button type="button" class="yr-skin-btn" data-skin-btn="fluid" aria-pressed="true">封面流光</button>
+      <button type="button" class="yr-skin-btn" data-skin-btn="film" aria-pressed="false">胶片四格</button>
+      <button type="button" class="yr-skin-btn" data-skin-btn="celadon" aria-pressed="false">天青开片</button>
+    </div>
+    <span class="yr-dock-hint" id="yr-dock-hint">点击左右翻页 · 键盘 ← → 切换 · 终幕导出 1080×1920 海报</span>
+  </footer>
+</div>
+
+<div class="yr-drawer-mask hidden" id="yr-drawer-mask" role="dialog" aria-modal="true" aria-labelledby="yr-drawer-title">
+  <div class="yr-drawer">
+    <div class="yr-drawer-head">
+      <div>
+        <h2 id="yr-drawer-title">完整年度榜单</h2>
+        <p id="yr-drawer-sub"></p>
+      </div>
+      <button type="button" class="yr-close-btn" id="yr-drawer-close" aria-label="关闭">×</button>
+    </div>
+    <div class="yr-drawer-body" id="yr-drawer-body"></div>
+  </div>
+</div>
+
+<div class="yr-toast" id="yr-toast" role="status" aria-live="polite"></div>
+
+<script defer src="/year-review/poster.js?v=__ASSET_V__"></script>
+<script defer src="/year-review/app.js?v=__ASSET_V__"></script>
+</body>
+</html>

@@ -360,6 +360,36 @@ class FormalInvariantsTest(_TmpEnvMixin, unittest.TestCase):
             self.assertTrue(bind_mount._entry_owned_by({"root": "/fntools-dev/icon.png"}, (fake_root,)))
             self.assertFalse(bind_mount._entry_owned_by({"root": "/other/icon.png"}, (fake_root,)))
 
+    # ---- I15: 年度听歌事件采集守恒不变量 --------------------------------------
+    def test_i15_year_review_event_sum_conservation(self) -> None:
+        """I15: 在任意单调递增播放序列下，事件库累计 delta 总和严格等于 (当前播放数 - 初始基线)。"""
+        import sqlite3
+        from patches._music import year_review_store as yrs
+        db = self.base / "yr_music.db"
+        conn = sqlite3.connect(str(db))
+        conn.executescript("""
+            CREATE TABLE track (id INTEGER PRIMARY KEY, guid TEXT, title TEXT, album_id INTEGER, cover_guid TEXT, year INTEGER, duration_ms INTEGER);
+            CREATE TABLE play_history (id INTEGER PRIMARY KEY, user_id INTEGER, track_id INTEGER, play_count INTEGER, created_at TEXT, updated_at TEXT);
+            INSERT INTO track VALUES (1, 't1', 'S1', 0, '', 2020, 200000), (2, 't2', 'S2', 0, '', 2021, 180000);
+            INSERT INTO play_history VALUES (1, 1, 1, 10, '2026-01-01 00:00:00+08:00', '2026-01-01 00:00:00+08:00');
+        """)
+        conn.commit(); conn.close()
+        ev = yrs.YearReviewEventStore(self.base / "yr_events.db")
+        ev.collect_once(db)
+        expected_delta = 0
+        for step, (tid, inc) in enumerate([(1, 1), (1, 4), (2, 2), (2, 1), (1, 3)], 1):
+            expected_delta += inc
+            conn = sqlite3.connect(str(db))
+            row = conn.execute("SELECT play_count FROM play_history WHERE user_id=1 AND track_id=?", (tid,)).fetchone()
+            ts = f"2026-05-0{step} 22:0{step}:00+08:00"
+            if row is None:
+                conn.execute("INSERT INTO play_history(user_id, track_id, play_count, created_at, updated_at) VALUES (1, ?, ?, ?, ?)", (tid, inc, ts, ts))
+            else:
+                conn.execute("UPDATE play_history SET play_count=?, updated_at=? WHERE user_id=1 AND track_id=?", (row[0] + inc, ts, tid))
+            conn.commit(); conn.close()
+            ev.collect_once(db)
+            self.assertEqual(ev.summary()["total_plays"], expected_delta)
+
 
 if __name__ == "__main__":
     unittest.main()

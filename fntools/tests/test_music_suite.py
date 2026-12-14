@@ -573,6 +573,115 @@ class MusicFullSuiteTests(unittest.TestCase):
                 st3 = watcher.poll_once("tok")
                 self.assertIn("外置歌词已移除或改名", st3["error"])
 
+    def test_year_review_collector_report_and_cover_security(self) -> None:
+        """年度听歌总结：覆盖 L0 示例预览、L1 原生降级、L2 增量/窗口/重置、封面安全代理与纯音乐输出契约。"""
+        import os
+        import tempfile
+        from patches._music import year_review_report as yrr, year_review_store as yrs
+        from patches import music_year_review as myr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "music.db"
+            cov_root = root / "cover"
+            guid = "ab12cd34ef567890"
+            alb_dir = cov_root / "album" / guid[:2]
+            alb_dir.mkdir(parents=True)
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+            (alb_dir / f"{guid}_w600.jpg").write_bytes(png_bytes)
+            (alb_dir / "bad_guid_123456.jpg").write_bytes(b"not-an-image-at-all")
+            link_target = root / "secret.png"
+            link_target.write_bytes(png_bytes)
+            os.symlink(link_target, alb_dir / "sym1234567890_w600.jpg")
+
+            conn = sqlite3.connect(str(db))
+            conn.executescript(f"""
+                CREATE TABLE user (id INTEGER PRIMARY KEY, name TEXT, role TEXT, status TEXT);
+                CREATE TABLE artist (id INTEGER PRIMARY KEY, guid TEXT, name TEXT, cover_guid TEXT);
+                CREATE TABLE album (id INTEGER PRIMARY KEY, guid TEXT, name TEXT, cover_guid TEXT, release_date TEXT);
+                CREATE TABLE album_artist (album_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
+                CREATE TABLE track (id INTEGER PRIMARY KEY, guid TEXT, title TEXT, album_id INTEGER, cover_guid TEXT, year INTEGER, duration_ms INTEGER);
+                CREATE TABLE track_artist (id INTEGER PRIMARY KEY, track_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0);
+                CREATE TABLE genre (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE track_genre (id INTEGER PRIMARY KEY, track_id INTEGER, genre_id INTEGER);
+                CREATE TABLE play_history (id INTEGER PRIMARY KEY, user_id INTEGER, track_id INTEGER, play_count INTEGER, created_at TEXT, updated_at TEXT);
+                INSERT INTO user VALUES (1, 'Ayuan', 'admin', 'active');
+                INSERT INTO artist VALUES (1, 'ar-1', 'Pink Floyd', NULL), (2, 'ar-2', '万能青年旅店', NULL);
+                INSERT INTO album VALUES (10, 'al-10', 'The Dark Side of the Moon', '{guid}', '1973-03-01'), (20, 'al-20', '冀西南林路行', NULL, '2020-12-22');
+                INSERT INTO album_artist VALUES (10, 1, 0), (20, 2, 0);
+                INSERT INTO track VALUES (100, 'tr-100', 'Time', 10, NULL, 1973, 413000), (200, 'tr-200', '采石', 20, NULL, 2020, 420000);
+                INSERT INTO track_artist VALUES (1, 100, 1, 0), (2, 200, 2, 0);
+                INSERT INTO genre VALUES (1, '摇滚'), (2, '前卫摇滚');
+                INSERT INTO track_genre VALUES (1, 100, 2), (2, 200, 1);
+            """)
+            conn.commit(); conn.close()
+
+            ev_store = yrs.YearReviewEventStore(root / "events.db")
+
+            # 1. 空播放历史 -> L0 示例预览自动借用真实曲库专辑与封面，且不含无损/采样率等硬件键
+            r0 = yrr.build_year_review_report(db, ev_store, year=2026)
+            self.assertTrue(r0["ok"] and r0["is_sample"] and r0["data_level"] == "L0")
+            self.assertEqual(r0["top_albums"][0]["name"], "The Dark Side of the Moon")
+            self.assertIn(guid, r0["top_albums"][0]["cover_url"])
+            self.assertNotIn("hires", json.dumps(r0, ensure_ascii=False).lower())
+
+            # 2. 原生 play_history 有数据但未采集 -> L1 原生累计
+            conn = sqlite3.connect(str(db))
+            conn.execute("INSERT INTO play_history VALUES (1, 1, 100, 5, '2026-01-10 20:00:00+08:00', '2026-02-10 23:15:00+08:00')")
+            conn.commit(); conn.close()
+            r1 = yrr.build_year_review_report(db, ev_store, year=2026)
+            self.assertFalse(r1["is_sample"])
+            self.assertEqual(r1["data_level"], "L1")
+            self.assertEqual(r1["summary"]["total_plays"], 5)
+
+            # 3. 首次采集只建立基线（不造假今天播放）
+            c0 = ev_store.collect_once(db)
+            self.assertTrue(c0["baseline_init"])
+            self.assertEqual(c0["added_plays"], 0)
+
+            # 4. 单次精确增量 (+1) 与批量增量 (+3 拆分为 1 exact + 2 window)
+            conn = sqlite3.connect(str(db))
+            conn.execute("UPDATE play_history SET play_count=6, updated_at='2026-11-14 02:47:12.123456789+08:00' WHERE id=1")
+            conn.execute("INSERT INTO play_history VALUES (2, 1, 200, 3, '2026-11-15 22:10:00+08:00', '2026-11-15 22:30:00+08:00')")
+            conn.commit(); conn.close()
+            c1 = ev_store.collect_once(db)
+            self.assertEqual(c1["added_plays"], 4)
+            self.assertEqual(c1["added_events"], 3)
+
+            r2 = yrr.build_year_review_report(db, ev_store, year=2026)
+            self.assertEqual(r2["data_level"], "L2")
+            self.assertEqual(r2["summary"]["total_plays"], 4)
+            self.assertEqual(r2["summary"]["latest_night"]["time"], "02:47")
+            self.assertEqual(r2["top_tracks"][0]["title"], "采石")
+
+            # 5. 清空历史（负增量）仅重置基线，不产生负事件
+            conn = sqlite3.connect(str(db))
+            conn.execute("UPDATE play_history SET play_count=1 WHERE id=2")
+            conn.commit(); conn.close()
+            c2 = ev_store.collect_once(db)
+            self.assertEqual(c2["added_plays"], 0)
+            self.assertEqual(c2["resets"], 1)
+
+            # 6. 同源封面读取安全校验：合法返回、路径穿越/非法 kind/非图片/符号链接一律拒绝
+            ok_cov = yrr.read_music_cover([cov_root], "album", guid)
+            self.assertIsNotNone(ok_cov)
+            self.assertEqual(ok_cov[1], "image/png")
+            self.assertIsNone(yrr.read_music_cover([cov_root], "album", "../secret"))
+            self.assertIsNone(yrr.read_music_cover([cov_root], "other", guid))
+            self.assertIsNone(yrr.read_music_cover([cov_root], "album", "bad_guid_123456"))
+            self.assertIsNone(yrr.read_music_cover([cov_root], "album", "sym1234567890"))
+
+            # 7. Patch 自定义接口基本契约
+            patch_obj = myr.MusicYearReview()
+            with mock.patch.object(myr, "_find_music_db", return_value=db), \
+                 mock.patch.object(myr._env, "DATA_ROOT", root):
+                code, rep = patch_obj.handle_request("GET", "/report", {"year": "2026", "sample": "1"})
+                self.assertEqual(code, 200)
+                self.assertTrue(rep["ok"] and rep["is_sample"])
+                code2, rst = patch_obj.handle_request("POST", "/reset", {})
+                self.assertEqual(code2, 200)
+                self.assertTrue(rst["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -440,6 +440,25 @@ document.addEventListener('click', async (e) => {
     });
   } else if (act === 'music-open-web') {
     window.open(`${musicWebOrigin()}/music/artists`, '_blank');
+  } else if (act === 'music-year-review-open') {
+    window.open('/year-review/', '_blank');
+  } else if (act === 'music-year-review-collect') {
+    await runBtnAction(actBtn, async () => {
+      try {
+        const r = await api('/api/patch-custom/music-year-review/collect-now', { method: 'POST', body: {} });
+        toast(r.ok ? (r.message || '采集完成') : ('采集失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
+        await loadPatches();
+      } catch (err) { toast('采集失败：' + err.message, 'err'); }
+    });
+  } else if (act === 'music-year-review-reset') {
+    if (!await askConfirm({ title: '清空年度听歌统计', desc: '仅清空 FnTools 本地记录的听歌统计库，不影响飞牛音乐原库与播放历史。', danger: true, confirmText: '清空统计' })) return;
+    await runBtnAction(actBtn, async () => {
+      try {
+        const r = await api('/api/patch-custom/music-year-review/reset', { method: 'POST', body: {} });
+        toast(r.ok ? (r.message || '已清空统计记录') : ('清空失败：' + (r.error || '未知错误')), r.ok ? 'ok' : 'err');
+        await loadPatches();
+      } catch (err) { toast('清空失败：' + err.message, 'err'); }
+    });
   } else if (act === 'docker-manage') {
     openIconWorkbench('images').catch(err => toast('打开图标工作台失败：' + err.message, 'err'));
   } else if (act === 'docker-auto') {

@@ -5,7 +5,7 @@ const NAV_GROUPS = [
 ];
 const KNOWN_GROUPS = {
   'hide-no-avatar-actors': 'media', 'emby-poster-sync': 'media', 'library-cover-sync': 'media', 'poster-search-all-langs': 'media',
-  'music-artist-cover': 'music', 'music-metadata-sync': 'music', 'music-artist-align': 'music', 'music-auto-refresh': 'music',
+  'music-artist-cover': 'music', 'music-metadata-sync': 'music', 'music-artist-align': 'music', 'music-auto-refresh': 'music', 'music-year-review': 'music',
   'docker-icon-manager': 'docker', 'fnos-app-icons': 'docker', 'compose-icons': 'docker',
 };
 const patchGroupOf = (p) => p.meta.group || KNOWN_GROUPS[p.meta.id] || 'other';
@@ -70,6 +70,11 @@ const FEATURE_UI = {
     },
     ops: [{ act: 'music-align-now', label: '立即增量净化' }],
     note: '开启后自动持续净化新入库曲目，关闭按记录还原；切换前会再次确认。',
+  },
+  'music-year-review': {
+    icon: 'music', primary: { act: 'music-year-review-open', label: '打开年度总结' },
+    ops: [{ act: 'music-year-review-open', label: '打开年度总结', readOnly: true }, { act: 'music-year-review-collect', label: '立即采集播放' }, { act: 'music-year-review-reset', label: '清空统计记录' }],
+    note: '开关控制后台只读增量采集（全端覆盖且不改音乐库）；打开报告后支持三套原创风格实时切换与本地 1080×1920 海报导出。',
   },
   'docker-icon-manager': {
     icon: 'docker', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },
