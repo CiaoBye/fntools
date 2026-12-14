@@ -339,9 +339,8 @@ def apply_update(*, trigger: str = "manual") -> dict[str, Any]:
     can_up, why_no = can_self_update()
     if not can_up:
         return {**get_status(), "ok": False, "error": why_no}
-    if not locking.OPERATIONS.acquire(blocking=False):
+    if locking.OPERATIONS.is_busy():
         return {**get_status(), "ok": False, "error": "当前有补丁操作正在执行，请稍后再升级"}
-    locking.OPERATIONS.release()
     with _APPLY_LOCK:
         if _APPLYING:
             return {**get_status(), "ok": False, "error": "升级任务已在运行中"}

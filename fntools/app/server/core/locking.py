@@ -108,6 +108,25 @@ class FileLock:
         finally:
             self._thread_lock.release()
 
+    def is_busy(self) -> bool:
+        if not self._thread_lock.acquire(blocking=False):
+            return True
+        try:
+            if self._depth > 0:
+                return True
+            env.DATA_ROOT.mkdir(parents=True, exist_ok=True)
+            fd = os.open(env.DATA_ROOT / self.name, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+        finally:
+            self._thread_lock.release()
+
 
 OPERATIONS = FileLock("operations.lock", rank=RANK_OPERATIONS)
 STATE = FileLock("state.lock", rank=RANK_STATE)

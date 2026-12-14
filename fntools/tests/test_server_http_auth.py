@@ -314,6 +314,12 @@ class ServerHttpAuthTests(unittest.TestCase):
         for p in ("/api/update/status", "/api/update/check", "/api/update/apply"):
             self.assertNotIn(p, srv.Handler.PUBLIC_API_PATHS)
         self.assertIn("auto_install_updates", store.CONFIG_WHITELIST)
+        with H.isolated_env():
+            upd._save_state({"latest_version": "9.9.9", "asset_url": "https://github.com/CiaoBye/fntools/releases/download/v9.9.9/fntools.fpk"})
+            with mock.patch.object(upd, "can_self_update", return_value=(True, "")), \
+                 mock.patch.object(upd, "_run_apply_worker", side_effect=lambda *_: setattr(upd, "_APPLYING", False)):
+                res = upd.apply_update(trigger="manual")
+                self.assertTrue(res["ok"] and res["target_version"] == "9.9.9")
 
 
 if __name__ == "__main__":
