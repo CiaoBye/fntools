@@ -4,9 +4,9 @@ function formatBackupDate(ts) {
   return m ? `${m[1]} ${m[2]}` : String(ts);
 }
 
-let overviewSeq = 0, navBooted = false, patchesReqSeq = 0, backupsReqSeq = 0, lastLogLines = [], MUSIC_WEB = null, configDirty = false;
+let overviewSeq = 0, navBooted = false, patchesReqSeq = 0, backupsReqSeq = 0, logsReqSeq = 0, lastLogLines = [], MUSIC_WEB = null, configDirty = false, embyStatusCache = null;
 
-function renderOverview() {
+function renderOverview(opts = {}) {
   const seq = ++overviewSeq, vis = visiblePatches(), enabled = vis.filter(patchEnabled), broken = vis.filter(p => rowState(p) === 'error');
   $('#ov-sub').textContent = `${enabled.length} 项功能已开启` + (broken.length ? ` · ${broken.length} 项需处理` : '');
   const alerts = broken.map(p => `<div class="ov-alert">${icon('alert', 18)}<b>${esc(FEATURE_UI[p.meta.id]?.title || p.meta.name)} · 需处理</b><span>${esc(patchStatusText(p))}</span><button class="btn btn-sm" data-nav="logs">查看日志</button>${canReapply(p) ? `<button class="btn btn-sm primary" data-act="reapply" data-id="${esc(p.meta.id)}">预演并重新应用</button>` : `<button class="btn btn-sm primary" data-patch-open="${esc(p.meta.id)}" data-nav="group:${esc(patchGroupOf(p))}">去处理</button>`}</div>`).join('');
@@ -19,8 +19,10 @@ function renderOverview() {
       ? `<button class="btn btn-sm" data-act="${esc(pr.act)}" data-id="${esc(p.meta.id)}">${esc(ui.title || p.meta.name)}：${esc(pr.label)}</button>` : '';
   }).join('');
   const embyOn = Boolean(CONFIG.emby_url && CONFIG.emby_token_set) || PATCHES.some(p => ['emby-poster-sync', 'library-cover-sync'].includes(p.meta.id) && patchEnabled(p));
+  const embyKey = `${CONFIG.emby_url || ''}|${Boolean(CONFIG.emby_token_set)}`;
+  const cachedEmby = embyOn && !opts.probeEmby && embyStatusCache && embyStatusCache.key === embyKey && (Date.now() - embyStatusCache.at) < 60000;
   const kpi = (label, id, value, ic) => `<div class="ov-kpi"><span class="ov-kpi__label">${icon(ic, 15)}${label}</span><span class="ov-kpi__value" id="${id}">${value}</span></div>`;
-  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="panel ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check')}${kpi('Emby 连接', 'ov-emby', embyOn ? '检测中…' : '未配置', 'film')}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield')}</div><div class="ov-actions"><span class="ov-actions__label">常用操作</span>${quick}<button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button></div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
+  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="panel ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check')}${kpi('Emby 连接', 'ov-emby', embyOn ? (cachedEmby ? (embyStatusCache.ok ? '在线' : '离线') : '检测中…') : '未配置', 'film')}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield')}</div><div class="ov-actions"><span class="ov-actions__label">常用操作</span>${quick}<button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button></div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
   const live = () => seq === overviewSeq && currentView === 'home';
   const setKpi = (id, text, cls, title = '') => {
     const el = live() && $(id);
@@ -29,7 +31,8 @@ function renderOverview() {
     if (cls) el.dataset.tone = cls; else delete el.dataset.tone;
     if (title) el.title = title; else el.removeAttribute('title');
   };
-  if (embyOn) api('/api/test/emby', { method: 'POST', body: {} }).then(r => setKpi('#ov-emby', r.ok ? '在线' : '离线', r.ok ? 'ok' : 'err')).catch(() => setKpi('#ov-emby', '离线', 'err'));
+  if (cachedEmby) setKpi('#ov-emby', embyStatusCache.ok ? '在线' : '离线', embyStatusCache.ok ? 'ok' : 'err');
+  else if (embyOn) api('/api/test/emby', { method: 'POST', body: {} }).then(r => { embyStatusCache = { key: embyKey, ok: Boolean(r.ok), at: Date.now() }; setKpi('#ov-emby', r.ok ? '在线' : '离线', r.ok ? 'ok' : 'err'); }).catch(() => { embyStatusCache = { key: embyKey, ok: false, at: Date.now() }; setKpi('#ov-emby', '离线', 'err'); });
   api('/api/backups').then(r => {
     const latest = (r.backups || []).map(b => b.created_at).filter(Boolean).sort().pop();
     setKpi('#ov-backup', formatBackupDate(latest), '', latest || '');
@@ -59,7 +62,7 @@ function navigate(view) {
   ['home', 'icons', 'patches', 'config', 'backups', 'logs'].forEach(t => $('#tab-' + t).classList.toggle('hidden', t !== tab));
   document.body.classList.toggle('view-icons', tab === 'icons');
   document.querySelectorAll('.nav-item[data-nav]').forEach(b => b.dataset.nav === view ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
-  ({ home: renderOverview, icons: renderIconsPage, patches: renderPatchGroup, backups: loadBackups, logs: loadLogs })[tab]?.();
+  ({ home: () => renderOverview({ probeEmby: true }), icons: renderIconsPage, patches: renderPatchGroup, backups: loadBackups, logs: loadLogs })[tab]?.();
 }
 
 async function loadPatches(prefetched = null) {
@@ -122,26 +125,30 @@ function backupStatus(b) {
 }
 
 async function loadBackups() {
-  const seq = ++backupsReqSeq, res = await api('/api/backups');
+  const seq = ++backupsReqSeq, body = $('#backup-body');
+  let res;
+  try { res = await api('/api/backups'); } catch (err) {
+    if (seq === backupsReqSeq && body) body.innerHTML = `<tr><td colspan="6"><div class="empty-state"><b>加载备份失败</b>${esc(err?.message || '请稍后重试')}</div></td></tr>`;
+    return;
+  }
   if (seq !== backupsReqSeq) return;
-  const nameOf = (id) => {
-    if (!id) return '未知（已损坏）';
-    if (id === 'music-artist-enhancer') return '飞牛音乐网页入口（随音乐功能启停）';
-    return (PATCHES.find(p => p.meta.id === id)?.meta.name) || id;
-  };
+  const nameOf = (id) => !id ? '未知（已损坏）' : (id === 'music-artist-enhancer' ? '飞牛音乐网页入口（随音乐功能启停）' : ((PATCHES.find(p => p.meta.id === id)?.meta.name) || id));
   const rows = (res.backups || []).map(b => `<tr>
     <td class="muted nowrap cell-mono" data-label="编号" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
     <td data-label="功能"><b>${esc(nameOf(b.patch_id))}</b></td><td class="muted nowrap" data-label="创建时间">${esc(b.created_at || '—')}</td>
     <td class="nowrap" data-label="项数">${esc(b.items)} 项</td><td class="nowrap" data-label="状态">${backupStatus(b)}</td>
     <td class="nowrap" data-label="操作"><div class="cell-actions">${b.reverted || b.phase === 'corrupt' ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-in-use="${esc(b.in_use_by)}" data-applied="true" title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：建议先停用或回滚，点击可二次确认强制删除">强制删除</button>` : `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></td>
   </tr>`).join('');
-  $('#backup-body').innerHTML = rows || '<tr><td colspan="6"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></td></tr>';
+  body.innerHTML = rows || '<tr><td colspan="6"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></td></tr>';
 }
 
 async function loadLogs() {
-  const res = await api(`/api/logs?type=${$('#log-type').value}&lines=300`);
-  lastLogLines = res.lines || [];
-  renderLogs(lastLogLines);
+  const seq = ++logsReqSeq, view = $('#log-view');
+  try {
+    const res = await api(`/api/logs?type=${$('#log-type').value}&lines=300`);
+    if (seq !== logsReqSeq) return;
+    lastLogLines = res.lines || []; renderLogs(lastLogLines);
+  } catch (err) { if (seq === logsReqSeq && view) { lastLogLines = []; view.innerHTML = `<div class="log-empty">日志加载失败：${esc(err?.message || '请稍后重试')}</div>`; } }
 }
 
 const LOG_RE = /^\[([\d\-: ]+)\]\s*\[(\w+)\]\s*(?:\[([^\]]+)\])?\s*([\s\S]*)$/;
@@ -538,6 +545,7 @@ $('#refresh').onclick = async () => {
   if (btn.disabled) return;
   btn.disabled = true; btn.classList.add('is-spinning');
   try {
+    embyStatusCache = null;
     const tasks = [loadPatches(), loadBackups(), loadEnv()];
     if (currentView === 'group:docker') tasks.push(ensureIconWorkbench().activate({ refreshActiveTab: true, refreshUsed: true }));
     await Promise.all(tasks); toast('已刷新最新状态', 'ok');
@@ -554,7 +562,7 @@ $('#save-config').onclick = async () => {
     for (const k of changedKeys) (CONFIG_PATCH_DEPS[k] || []).forEach(id => affectedIds.add(id));
     const r = await api('/api/config', { method: 'POST', body: data });
     if (r.ok) {
-      CONFIG = r.config || CONFIG; toast('设置已保存', 'ok');
+      CONFIG = r.config || CONFIG; embyStatusCache = null; toast('设置已保存', 'ok');
       if (r.cleared?.length) toast(`地址已变更，已清空对应凭据（${r.cleared.join('、')}），请重新填写`, 'warn');
       renderConfigForm();
       const activeInjects = PATCHES.filter(p => p.status?.enabled && affectedIds.has(p.meta.id));

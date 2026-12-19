@@ -1,4 +1,4 @@
-let bootTimer = null, bootAttempts = 0, bootRunning = false, versionTimer = null, driftAutoApplied = false, versionVisibilityHandler = null, updatePollTimer = null, lastUpdateStatus = null;
+let bootTimer = null, bootAttempts = 0, bootRunning = false, versionTimer = null, driftAutoTimer = null, driftAutoApplied = false, driftPhase = '', driftRestarting = false, versionVisibilityHandler = null, updatePollTimer = null, lastUpdateStatus = null;
 const BOOT_MAX_ATTEMPTS = 6;
 
 function showBootError(msg) {
@@ -51,32 +51,32 @@ async function restartAndWait(btn, codeVersion) {
 }
 
 async function manualRestart(btn, codeVersion) {
+  clearTimeout(driftAutoTimer); driftAutoTimer = null; driftRestarting = true;
   btn.disabled = true; btn.textContent = '正在重启…';
   toast('服务正在重启，页面将在恢复后自动刷新', 'ok');
-  if (!await restartAndWait(btn, codeVersion)) toast('重启后版本仍未切换，请到应用中心停用再启用一次', 'err');
+  const ok = await restartAndWait(btn, codeVersion); driftRestarting = false;
+  if (!ok) { driftPhase = 'manual'; toast('重启后版本仍未切换，请到应用中心停用再启用一次', 'err'); }
 }
 
 function hideVersionBanner() { $('#version-banner')?.remove(); document.documentElement.classList.remove('has-version-banner'); }
 
 function startVersionWatch() {
-  clearInterval(versionTimer);
+  clearInterval(versionTimer); clearTimeout(driftAutoTimer); driftAutoTimer = null;
   if (versionVisibilityHandler) document.removeEventListener('visibilitychange', versionVisibilityHandler);
   const poll = async () => {
     if (document.hidden) return;
     let health;
     try { health = await api('/api/health'); } catch (_) { return; }
     const drifted = health.restart_required && health.code_version && health.code_version !== health.version;
-    if (!drifted) { driftAutoApplied = false; hideVersionBanner(); return; }
-    if (driftAutoApplied) { showVersionBanner(health.version, health.code_version, 'manual'); return; }
-    driftAutoApplied = true;
-    showVersionBanner(health.version, health.code_version, 'auto');
-    const target = health.code_version;
-    setTimeout(async () => {
-      try {
-        const h = await api('/api/health');
-        if (!h.restart_required || h.code_version === h.version) return;
-      } catch (_) { return; }
-      await restartAndWait(null, target);
+    if (!drifted) { clearTimeout(driftAutoTimer); driftAutoTimer = null; driftAutoApplied = driftRestarting = false; driftPhase = ''; hideVersionBanner(); return; }
+    if (driftAutoApplied) { if (driftPhase === 'manual' && !driftRestarting) showVersionBanner(health.version, health.code_version, 'manual'); return; }
+    driftAutoApplied = true; driftPhase = 'auto'; showVersionBanner(health.version, health.code_version, 'auto');
+    const runningVer = health.version, target = health.code_version;
+    driftAutoTimer = setTimeout(async () => {
+      driftAutoTimer = null;
+      try { const h = await api('/api/health'); if (!h.restart_required || h.code_version === h.version) return; } catch (_) { return; }
+      driftRestarting = true; const ok = await restartAndWait(null, target); driftRestarting = false;
+      if (!ok) { driftPhase = 'manual'; showVersionBanner(runningVer, target, 'manual'); }
     }, 8000);
   };
   versionVisibilityHandler = () => { if (!document.hidden) poll(); };
@@ -204,22 +204,20 @@ $('#btn-upd-check')?.addEventListener('click', async (e) => {
   finally { btn.disabled = false; btn.textContent = '检查更新'; }
 });
 $('#btn-upd-apply')?.addEventListener('click', async (e) => {
-  const target = lastUpdateStatus?.latest_version;
+  const btn = e.currentTarget, prevText = btn.textContent, target = lastUpdateStatus?.latest_version;
   if (!target) return;
   const ok = await askConfirm({
-    title: `升级到 FnTools v${target}`,
-    desc: `将从 GitHub 下载 v${target} 安装包并校验 SHA-256 后自动安装。`,
-    items: ['现有配置、备份与音乐年度听歌数据会完整保留', '安装过程中服务会短暂重启约 15 秒，完成后页面自动刷新'],
+    title: `升级到 FnTools v${target}`, desc: `将从 GitHub 下载 v${target} 安装包并校验 SHA-256 后自动安装。`,
+    list: ['现有配置、备份与音乐年度听歌数据会完整保留', '安装过程中服务会短暂重启约 15 秒，完成后页面自动刷新'],
     confirmText: '开始升级', cancelText: '暂不升级',
   });
   if (!ok) return;
-  const btn = e.currentTarget;
   btn.disabled = true; btn.textContent = '启动中…';
   try {
-    const st = await api('/api/update/apply', { method: 'POST', body: {} });
-    renderUpdateStatus(st);
+    const st = await api('/api/update/apply', { method: 'POST', body: {} }); renderUpdateStatus(st);
     toast(st.ok ? `已开始升级至 v${target}` : (st.error || '无法启动升级'), st.ok ? 'ok' : 'err');
-  } catch (err) { toast(err.message || '启动升级失败', 'err'); await refreshUpdateStatus(); }
+    if (!st.ok) { btn.disabled = false; btn.textContent = prevText; await refreshUpdateStatus(); }
+  } catch (err) { btn.disabled = false; btn.textContent = prevText; toast(err.message || '启动升级失败', 'err'); await refreshUpdateStatus(); }
 });
 
 boot();

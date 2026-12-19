@@ -29,7 +29,7 @@ const dataUrlToPngBase64 = (dataUrl, size = 256) => new Promise((resolve, reject
 const appIconUrl = (appid, ver = '') => `/api/docker-icon?source=app&name=${encodeURIComponent(appid)}${ver ? '&v=' + encodeURIComponent(ver) : ''}`;
 const composeIconUrl = (project, ver = '') => `/api/docker-icon?source=compose&name=${encodeURIComponent(project)}${ver ? '&v=' + encodeURIComponent(ver) : ''}`;
 
-let dockerCacheTimer = null, iconWb = null;
+let dockerCacheTimer = null, iconWb = null, dockerAutoRunning = false;
 
 function renderDockerCacheProgress(st) {
   const els = document.querySelectorAll('[data-cache-progress]');
@@ -70,20 +70,23 @@ async function dockerCacheAll() {
 }
 
 async function dockerAutoMatch() {
-  const plan = await api(`${DOCKER_PATCH}/auto-plan`, { method: 'POST', body: { only_missing: true } });
-  const matched = (plan.plan || []).filter(p => p.match);
-  if (!matched.length) { toast('没有可自动匹配的未设图镜像', 'warn'); return; }
-  if (!await askConfirm({
-    title: '一键自动匹配图标', desc: `为 ${matched.length} 个未设图镜像匹配并应用图标（容器与 Compose 自动复用）。`,
-    list: matched.slice(0, 12).map(p => `${p.image} → ${p.match.label}`),
-    note: matched.length > 12 ? `仅展示前 12 项，共 ${matched.length} 项。` : '', confirmText: '开始替换',
-  })) return;
-  let done = 0, failed = 0;
-  for (const item of matched) {
-    try { await api(`${DOCKER_PATCH}/assign`, { method: 'POST', body: { slug: item.slug, source: item.match.source, name: item.match.name } }); done++; } catch (_) { failed++; }
-  }
-  toast(`自动匹配完成：成功 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'warn' : 'ok');
-  if (currentView.startsWith('group:')) loadPatches().catch(() => {});
+  if (dockerAutoRunning || iconWb?.isBusy?.()) return false;
+  dockerAutoRunning = true; const ctrl = iconWb;
+  try {
+    let plan; ctrl?.setExternalBusy?.(true, '正在分析可自动匹配的镜像…', 0, 1);
+    try { plan = await api(`${DOCKER_PATCH}/auto-plan`, { method: 'POST', body: { only_missing: true } }); } finally { ctrl?.setExternalBusy?.(false); }
+    const matched = (plan.plan || []).filter(p => p.match);
+    if (!matched.length) { toast('没有可自动匹配的未设图镜像', 'warn'); return false; }
+    if (!await askConfirm({ title: '一键自动匹配图标', desc: `为 ${matched.length} 个未设图镜像匹配并应用图标（容器与 Compose 自动复用）。`, list: matched.slice(0, 12).map(p => `${p.image} → ${p.match.label}`), note: matched.length > 12 ? `仅展示前 12 项，共 ${matched.length} 项。` : '', confirmText: '开始替换' }) || ctrl?.isBusy?.()) return false;
+    let done = 0, failed = 0;
+    for (let i = 0; i < matched.length; i++) {
+      const item = matched[i]; ctrl?.setExternalBusy?.(true, `正在自动匹配 ${i + 1} / ${matched.length}…`, i, matched.length);
+      try { await api(`${DOCKER_PATCH}/assign`, { method: 'POST', body: { slug: item.slug, source: item.match.source, name: item.match.name } }); done++; } catch (_) { failed++; }
+    }
+    toast(`自动匹配完成：成功 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'warn' : 'ok');
+    if (done > 0) { if (ctrl?.onAutoMatchApplied) await ctrl.onAutoMatchApplied(); if (currentView.startsWith('group:')) loadPatches().catch(() => {}); }
+    return done > 0;
+  } finally { ctrl?.setExternalBusy?.(false); dockerAutoRunning = false; }
 }
 
 const APP_RECOMMEND_HINTS = {
@@ -621,32 +624,34 @@ function ensureIconWorkbench() {
   };
 
   const runAutoDetectSelfHosted = async (btn = null) => {
+    if (applying || dockerAutoRunning) return;
     if (!isPatchOn('images')) { toast('请先开启「镜像与容器图标」', 'warn'); return; }
     const oldText = btn ? btn.textContent : '';
+    applying = true; setBusy(true, '正在扫描自建容器图标…', 0, 1);
     if (btn) { btn.disabled = true; btn.textContent = '扫描中…'; }
     try {
       const res = await api(`${DOCKER_PATCH}/auto-detect`, { method: 'POST', body: { force: true, include_convertible: true } });
       let applied = Number(res.applied || 0), failed = (Array.isArray(res.items) ? res.items : []).filter(i => i?.status === 'failed').length;
-      const checked = Number(res.checked || 0);
-      for (const item of (Array.isArray(res.convertible) ? res.convertible : [])) {
-        if (!item?.data_url) continue;
+      const checked = Number(res.checked || 0), conv = Array.isArray(res.convertible) ? res.convertible : [];
+      for (let idx = 0; idx < conv.length; idx++) {
+        const item = conv[idx]; if (!item?.data_url) continue;
+        setBusy(true, `正在应用自建图标 ${idx + 1} / ${conv.length}…`, idx, conv.length);
         try {
-          const b64 = await dataUrlToPngBase64(item.data_url, 256);
-          const isImg = item.target === 'image' && item.slug;
+          const b64 = await dataUrlToPngBase64(item.data_url, 256), isImg = item.target === 'image' && item.slug;
           const r = isImg
             ? await api(`${DOCKER_PATCH}/assign`, { method: 'POST', body: { slug: item.slug, container: item.container || '', container_id: item.container_id || '', image_id: item.image_id || '', image_base64: b64, source: `auto-${item.origin || 'web'}`, name: item.container || item.slug, auto_commit: true } })
             : item.container ? await api(`${DOCKER_PATCH}/container-upload`, { method: 'POST', body: { container: item.container, container_id: item.container_id || '', image_id: item.image_id || '', data_base64: b64, source: `auto-${item.origin || 'web'}`, filename: `${item.container}.png`, auto_commit: true } }) : null;
-          if (r && r.ok !== false && !r.skipped) applied++;
-          else if (r && r.ok === false && !r.skipped) failed++;
+          if (r && r.ok !== false && !r.skipped) applied++; else if (r && r.ok === false && !r.skipped) failed++;
         } catch (_) { failed++; }
       }
       if (applied > 0) {
         toast(`已自动识别并应用 ${applied} 个自建容器图标（共检查 ${checked} 个${failed ? `，${failed} 个转换/写入失败` : ''}）`, failed ? 'warn' : 'ok');
         loadedByTab.images = loadedByTab.containers = loadedByTab.compose = false;
+        setBusy(true, '识别完成，正在刷新列表…', conv.length || 1, conv.length || 1);
         await Promise.all([loadTab(activeTab, true), loadUsedIcons()]); loadPatches().catch(() => {});
       } else toast(failed > 0 ? `已检查 ${checked} 个容器，${failed} 个图标转换或写入失败` : `已检查 ${checked} 个容器，未发现新增可自动应用的自建图标`, 'warn');
     } catch (err) { toast('自动识别失败：' + (err.message || err), 'err'); }
-    finally { if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = oldText; } }
+    finally { applying = false; setBusy(false); if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = oldText; } }
   };
 
   const openSettingsDrawer = async () => {
@@ -763,8 +768,8 @@ function ensureIconWorkbench() {
   danglingCbEl.onchange = (e) => { showDangling = Boolean(e.target.checked); renderList(); };
   selAllBtn.onclick = () => { visibleRows().forEach(r => selectedKeys.add(r.key)); closePop(); refreshSelectionViews(); };
   batchCancelEl.onclick = () => { selectedKeys.clear(); refreshSelectionViews(); };
-  autoDetectBtn.onclick = () => { if (!applying) runAutoDetectSelfHosted(autoDetectBtn); };
-  autoBtn.onclick = () => { if (applying) return; dockerAutoMatch().then(() => { loadedByTab.containers = loadedByTab.compose = false; return Promise.all([loadTab('images', true), loadUsedIcons()]); }).catch(err => toast('自动匹配失败：' + err.message, 'err')); };
+  autoDetectBtn.onclick = () => runAutoDetectSelfHosted(autoDetectBtn);
+  autoBtn.onclick = () => dockerAutoMatch().catch(err => toast('自动匹配失败：' + err.message, 'err'));
   settingsBtn.onclick = () => openSettingsDrawer().catch(() => {});
 
   let listTimer = null, libTimer = null;
@@ -790,6 +795,8 @@ function ensureIconWorkbench() {
   q('#wb-lib-url-apply').onclick = () => { const url = urlInputEl.value.trim(); if (!url) { toast('请先粘贴 PNG 直链', 'warn'); return; } applyToTargets({ url }, '直链图片'); };
 
   iconWb = {
+    isBusy: () => applying, setExternalBusy: (on, text = '', done = 0, total = 1) => { applying = on; setBusy(on, text, done, total); },
+    onAutoMatchApplied: async () => { loadedByTab.containers = loadedByTab.compose = false; if (currentView === 'group:docker') await Promise.all([loadTab('images', true), loadUsedIcons()]); else loadedByTab.images = false; },
     prepareTab: (tab) => { if (!validTabs.includes(tab) || tab === activeTab) return; activeTab = tab; selectedKeys.clear(); syncTabUI(true); },
     activate: async ({ tab = null, refreshActiveTab = true, refreshUsed = false } = {}) => {
       const tasks = [];

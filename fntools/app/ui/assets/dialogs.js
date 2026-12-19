@@ -284,9 +284,10 @@ function showMetadataDrift(data) {
   const mask = mkEl('div', 'confirm-mask');
   mask.innerHTML = `<div class="confirm-panel drift-panel"><div><h3>元数据差异检测</h3><div class="desc">对比文件标签、已有内嵌及外置歌词与飞牛音乐库里的值。</div></div><div class="muted">${stats}${data.full ? ' · 全量模式' : ''}</div>${warn}${body}<div class="muted drift-note">飞牛的「扫描音乐库」不会重新解析已入库的文件，所以这些差异<b>点多少次扫描都不会消失</b>。</div><div class="row drift-actions">${items.length ? '<button class="btn primary" id="drift-refresh" disabled>刷新选中曲目（0）</button>' : ''}${data.full ? '' : '<button class="btn ghost" id="drift-full">全量检查</button>'}<button class="btn ghost" id="drift-close">关闭</button></div></div>`;
   const driftCloseBtn = mask.querySelector('#drift-close');
-  const closeDrift = attachModalBehavior(mask, { label: '元数据差异检测', initialFocus: driftCloseBtn });
+  const closeDrift = attachModalBehavior(mask, { label: '元数据差异检测', canClose: () => mask.dataset.writing !== 'true', initialFocus: driftCloseBtn });
   driftCloseBtn.onclick = closeDrift;
   const refreshBtn = mask.querySelector('#drift-refresh');
+  const fullBtn = mask.querySelector('#drift-full');
   if (refreshBtn) {
     const checks = [...mask.querySelectorAll('[data-drift-index]')], selectAll = mask.querySelector('#drift-select-all');
     const selected = () => checks.filter(c => c.checked).map(c => items[Number(c.dataset.driftIndex)]);
@@ -299,19 +300,20 @@ function showMetadataDrift(data) {
     refreshBtn.addEventListener('metadata-refresh-idle', updateSelection);
     selectAll.onchange = () => { checks.forEach(c => { c.checked = selectAll.checked; }); updateSelection(); };
     refreshBtn.onclick = async () => {
+      mask.dataset.writing = 'true'; driftCloseBtn.disabled = true; if (fullBtn) fullBtn.disabled = true;
       checks.forEach(c => { c.disabled = true; }); selectAll.disabled = true;
-      await refreshDriftedMetadata(selected(), refreshBtn);
-      checks.forEach(c => { c.disabled = false; }); selectAll.disabled = false;
+      try { await refreshDriftedMetadata(selected(), refreshBtn); }
+      finally { mask.dataset.writing = 'false'; driftCloseBtn.disabled = false; if (fullBtn) fullBtn.disabled = false; checks.forEach(c => { c.disabled = false; }); selectAll.disabled = false; }
     };
   }
-  const fullBtn = mask.querySelector('#drift-full');
   if (fullBtn) fullBtn.onclick = async () => {
     fullBtn.disabled = true; fullBtn.textContent = '全量检查中…（可能几分钟）';
     try {
       const r = await api('/api/patch-custom/music-artist-enhancer/metadata-drift?full=1');
       if (!r.ok) throw new Error(r.error || '检测失败');
+      if (!mask.isConnected) return;
       closeDrift(); showMetadataDrift(r.data);
-    } catch (err) { toast('全量检查失败：' + (err.message || err), 'err'); fullBtn.disabled = false; fullBtn.textContent = '全量检查'; }
+    } catch (err) { if (!mask.isConnected) return; toast('全量检查失败：' + (err.message || err), 'err'); fullBtn.disabled = false; fullBtn.textContent = '全量检查'; }
   };
 }
 
@@ -401,9 +403,9 @@ function showAlbumMaintenance() {
       status.textContent = msg + (d.warnings?.length ? '；' + d.warnings.join('；') : '');
       await loadPatches().catch(() => {});
     } catch (err) {
-      status.textContent = '整理失败：' + err.message; toast('整理专辑失败：' + err.message, 'err'); syncCommit();
+      status.textContent = '整理失败：' + err.message; toast('整理专辑失败：' + err.message, 'err');
     } finally {
-      setToolWriting(dialog, false); rescanBtn.disabled = false;
+      setToolWriting(dialog, false); rescanBtn.disabled = false; if (dialog.isConnected) syncCommit();
     }
   };
   loadPlan();

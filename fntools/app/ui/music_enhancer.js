@@ -45,7 +45,7 @@
         .fn-enh-confirm-panel h3 { margin: 0 0 12px !important; font-size: 16px !important; font-weight: 600 !important; line-height: 1.4 !important; display: flex !important; align-items: center !important; gap: 9px !important; }
         .fn-enh-confirm-panel h3::before { content: "" !important; width: 3px !important; height: 15px !important; border-radius: 2px !important; background: #3b82f6 !important; flex-shrink: 0 !important; }
         .fn-enh-confirm-panel.danger h3::before { background: #ef4444 !important; }
-        .fn-enh-confirm-desc { margin: 0 0 14px !important; font-size: 13.5px !important; line-height: 1.65 !important; color: rgba(255, 255, 255, 0.72) !important; }
+        .fn-enh-confirm-desc { margin: 0 0 14px !important; font-size: 13.5px !important; line-height: 1.65 !important; color: rgba(255, 255, 255, 0.72) !important; white-space: pre-line !important; }
         .fn-enh-confirm-list { margin: 0 0 14px !important; padding: 0 !important; list-style: none !important; display: flex !important; flex-direction: column !important; gap: 7px !important; }
         .fn-enh-confirm-list li { position: relative !important; padding-left: 18px !important; font-size: 13px !important; line-height: 1.55 !important; color: rgba(255, 255, 255, 0.72) !important; }
         .fn-enh-confirm-list li::before { content: "" !important; position: absolute !important; left: 4px !important; top: 8px !important; width: 5px !important; height: 5px !important; border-radius: 50% !important; background: rgba(255, 255, 255, 0.28) !important; }
@@ -188,7 +188,7 @@
             };
             const onKey = (e) => {
                 if (e.key === 'Escape') { e.preventDefault(); close(false); }
-                else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); close(document.activeElement !== cancelBtn); }
+                else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (document.activeElement === okBtn) close(true); else if (document.activeElement === cancelBtn) close(false); else if (!danger) close(true); }
                 else if (e.key === 'Tab') {
                     if (e.shiftKey && document.activeElement === cancelBtn) { e.preventDefault(); okBtn.focus(); }
                     else if (!e.shiftKey && document.activeElement === okBtn) { e.preventDefault(); cancelBtn.focus(); }
@@ -198,7 +198,7 @@
             mask.addEventListener('click', (e) => { if (e.target === mask) close(false); });
             cancelBtn.onclick = () => close(false);
             okBtn.onclick = () => close(true);
-            okBtn.focus();
+            (danger ? cancelBtn : okBtn).focus();
         });
     }
 
@@ -279,7 +279,7 @@
         modalEl.querySelector('#fn-mm-align-btn').onclick = doAlignAlbumArtists;
         modalEl.querySelector('#fn-mm-revert-btn').onclick = doRevertAlbumArtists;
         const input = modalEl.querySelector('#fn-mm-filter-input');
-        input.oninput = () => { state.searchKw = input.value.trim().toLowerCase(); applyFilter(); };
+        input.oninput = () => { state.searchKw = input.value.trim().toLowerCase(); applyFilter(null, { autoSearch: false }); };
         modalEl.querySelectorAll('.fn-mm-tab-pill').forEach(pill => {
             pill.onclick = () => {
                 modalEl.querySelectorAll('.fn-mm-tab-pill').forEach(p => { p.classList.remove('active'); p.setAttribute('aria-pressed', 'false'); });
@@ -320,7 +320,7 @@
         modalReturnFocus = null;
     }
 
-    async function loadArtistsAndStats(selectName = null) {
+    async function loadArtistsAndStats(selectName = null, opts = {}) {
         try {
             const [artResp, statResp] = await Promise.all([
                 fetch(`${API_BASE}/artists`, { credentials: 'include' }),
@@ -336,7 +336,7 @@
             modalEl.querySelector('#fn-mm-status-tag').textContent = `全库 ${state.stats.total || state.artists.length} 位歌手 · ${state.stats.has_cover || 0} 位已有封面`;
             modalEl.querySelector('#fn-mm-revert-btn').style.display = state.albumStats.has_backup ? 'inline-flex' : 'none';
             updateTabCounts();
-            applyFilter(selectName);
+            applyFilter(selectName, opts);
             if (!modalEl.contains(document.activeElement)) modalEl.querySelector('#fn-mm-filter-input').focus();
         } catch (e) {
             console.error('[FnMusicEnhancer] 加载数据失败:', e);
@@ -361,7 +361,7 @@
         }
     }
 
-    function applyFilter(selectName = null) {
+    function applyFilter(selectName = null, opts = {}) {
         const kw = state.searchKw, tab = state.activeTab;
         const guestIds = new Set((state.albumStats?.guest_artists || []).map(g => g.id));
         state.filteredArtists = state.artists.filter(a => {
@@ -372,14 +372,14 @@
             if (tab === 'guest') return guestIds.has(a.id);
             return true;
         });
-        renderArtistList(selectName, guestIds);
+        renderArtistList(selectName, guestIds, opts);
     }
 
-    function renderArtistList(selectName = null, guestIds = null) {
+    function renderArtistList(selectName = null, guestIds = null, opts = {}) {
         const listEl = modalEl.querySelector('#fn-mm-artist-list');
         listEl.innerHTML = '';
         if (!state.filteredArtists.length) {
-            state.selectedArtist = null;
+            state.selectedArtist = null; searchRequestId++;
             listEl.innerHTML = '<div style="text-align:center;padding:40px;color:#64748b;font-size:13px;">无匹配歌手</div>';
             modalEl.querySelector('#fn-mm-detail').textContent = '请在左侧选择一位歌手';
             return;
@@ -402,20 +402,23 @@
             if (selectName && String(item.name ?? '').toLowerCase() === selectName.toLowerCase()) targetToSelect = item;
         });
         const visibleSelection = state.filteredArtists.find(a => a.id === state.selectedArtist?.id);
-        selectArtist(targetToSelect || visibleSelection || state.filteredArtists[0]);
+        selectArtist(targetToSelect || visibleSelection || state.filteredArtists[0], opts);
     }
 
-    function selectArtist(artist) {
-        state.selectedArtist = artist;
-        modalEl.querySelectorAll('.fn-mm-artist-item').forEach(el => {
-            const selected = el.dataset.id === String(artist.id);
-            el.classList.toggle('selected', selected);
-            el.setAttribute('aria-pressed', String(selected));
-        });
-        renderDetailPanel(artist);
+    function selectArtist(artist, opts = {}) {
+        const changed = state.selectedArtist?.id !== artist.id; state.selectedArtist = artist;
+        modalEl.querySelectorAll('.fn-mm-artist-item').forEach(el => { const selected = el.dataset.id === String(artist.id); el.classList.toggle('selected', selected); el.setAttribute('aria-pressed', String(selected)); });
+        const detailEl = modalEl.querySelector('#fn-mm-detail'), hasDetail = Boolean(detailEl.querySelector('#fn-mm-results'));
+        if (!changed && hasDetail) {
+            const mainAvatar = detailEl.querySelector('#fn-mm-main-avatar'), singleBtn = detailEl.querySelector('#fn-mm-import-single-btn');
+            if (mainAvatar) mainAvatar.src = coverImageUrl(artist.cover_guid, true);
+            if (singleBtn) singleBtn.onclick = () => doImportSingleLocal(artist, singleBtn);
+            return;
+        }
+        renderDetailPanel(artist, { autoSearch: opts.autoSearch !== false && !opts.preserveResults });
     }
 
-    function renderDetailPanel(artist) {
+    function renderDetailPanel(artist, { autoSearch = true } = {}) {
         const detailEl = modalEl.querySelector('#fn-mm-detail');
         detailEl.innerHTML = `
             <div class="fn-mm-artist-card">
@@ -440,13 +443,13 @@
         mainAvatar.src = coverImageUrl(artist.cover_guid, true);
         mainAvatar.onerror = () => { mainAvatar.onerror = null; mainAvatar.src = DEFAULT_AVATAR; };
         const singleBtn = detailEl.querySelector('#fn-mm-import-single-btn');
-        if (singleBtn) singleBtn.onclick = () => doImportSingleLocal(artist);
+        if (singleBtn) singleBtn.onclick = () => doImportSingleLocal(artist, singleBtn);
         const searchBtn = detailEl.querySelector('#fn-mm-do-search-btn');
         const searchInp = detailEl.querySelector('#fn-mm-online-input');
         searchInp.value = String(artist.name ?? '');
         searchBtn.onclick = () => doSearchOnline(searchInp.value.trim() || artist.name);
         searchInp.onkeydown = (e) => { if (e.key === 'Enter') doSearchOnline(searchInp.value.trim() || artist.name); };
-        doSearchOnline(artist.name);
+        if (autoSearch) doSearchOnline(artist.name); else searchRequestId++;
     }
 
     async function doSearchOnline(kw) {
@@ -510,20 +513,22 @@
             const row = Array.from(modalEl.querySelectorAll('.fn-mm-artist-item')).find(el => el.dataset.id === String(artist.id));
             if (row?.querySelector('.fn-mm-artist-thumb')) row.querySelector('.fn-mm-artist-thumb').src = newUrl;
             showToast(`歌手【${artist.name}】封面已更换！全端秒级生效。`);
-            await loadArtistsAndStats(state.selectedArtist?.name || artist.name);
+            await loadArtistsAndStats(state.selectedArtist?.name || artist.name, { preserveResults: true });
         } catch (e) { showToast('应用封面失败：' + e.message); }
         finally { state.isSaving = false; }
     }
 
-    async function doImportSingleLocal(artist) {
-        if (!artist.local_cover) return;
+    async function doImportSingleLocal(artist, btn = null) {
+        if (state.isSaving || state.isBatchOperating || !artist?.local_cover) return;
+        state.isSaving = true;
+        const labelEl = btn?.querySelector('span'), prevText = labelEl?.textContent;
+        if (btn) { btn.disabled = true; if (labelEl) labelEl.textContent = '导入中…'; }
         showToast(`正在导入【${artist.name}】本地封面...`);
         try {
-            const data = await postJson(`${API_BASE}/scan-import-local`, { artist_id: artist.id, artist_guid: artist.guid || '' });
-            const imported = Number(data.data?.imported_count || 0), upToDate = Number(data.data?.up_to_date_count || 0);
+            const data = await postJson(`${API_BASE}/scan-import-local`, { artist_id: artist.id, artist_guid: artist.guid || '' }), imported = Number(data.data?.imported_count || 0), upToDate = Number(data.data?.up_to_date_count || 0);
             showToast(imported ? `已导入【${artist.name}】本地封面！` : (upToDate ? `【${artist.name}】本地封面已是最新。` : `【${artist.name}】未找到可导入的本地封面。`));
-            await loadArtistsAndStats(artist.name);
-        } catch (e) { showToast('导入失败：' + e.message); }
+            await loadArtistsAndStats(artist.name, { preserveResults: true });
+        } catch (e) { showToast('导入失败：' + e.message); } finally { state.isSaving = false; if (btn?.isConnected) { btn.disabled = false; if (labelEl && prevText != null) labelEl.textContent = prevText; } }
     }
 
     async function doImportAllLocal(force = false) {
@@ -539,7 +544,7 @@
             const data = await postJson(`${API_BASE}/scan-import-local`, { force: !!force });
             const count = data.data?.imported_count || 0, upToDate = data.data?.up_to_date_count || 0;
             showToast(force ? `强制刷新完成！已重新导入 ${count} 位歌手封面。` : `导入完成：新导入 ${count} 位${upToDate ? `，另有 ${upToDate} 位已是最新` : ''}。`);
-            await loadArtistsAndStats();
+            await loadArtistsAndStats(null, { preserveResults: true });
         } catch (e) { showToast('批量导入失败：' + e.message); }
         finally { state.isBatchOperating = false; }
     }
@@ -550,14 +555,14 @@
         if (!await askConfirm({
             title: '仅保留专辑艺术家',
             desc: `确认将全库曲目歌手对齐为专辑艺术家？\n\n1. 合唱/客串曲目将统一归入对应专辑的主艺术家；\n2. ${guestCount} 位无独立专辑的客串歌手将从歌手列表中移除；\n3. 系统已自动生成备份表，可随时一键【还原】。`,
-            confirmText: '确认净化',
+            danger: true, confirmText: '确认净化',
         })) return;
         state.isBatchOperating = true;
         showToast('正在执行曲目歌手对齐与客串艺人净化...');
         try {
             const data = await postJson(`${API_BASE}/align-album-artists`);
             showToast(`净化完成！已对齐 ${data.data?.aligned_tracks_count || 0} 首合唱歌曲，清理 ${data.data?.removed_artists_count || 0} 位冗余客串歌手，当前歌手列表收敛至 ${data.data?.total_artists_now || 0} 位专辑艺术家！`, 5000);
-            await loadArtistsAndStats();
+            await loadArtistsAndStats(null, { preserveResults: true });
         } catch (e) { showToast('执行对齐失败：' + e.message); }
         finally { state.isBatchOperating = false; }
     }
@@ -947,12 +952,11 @@
                 const watch = scanWatch = { startedAt: 0, afterId: null, sawTask: false, taskIds: new Set(), repairStarted: false, fallbackTimer: null };
                 return (async () => {
                     try {
+                        const ac = typeof AbortController === 'function' ? new AbortController() : null, markTimer = ac ? setTimeout(() => ac.abort(), 1500) : null;
                         try {
-                            const markResp = await nativeFetch(`${API_BASE}/ingest-watermark`, { credentials: 'include' });
-                            const mark = await responseJson(markResp);
-                            const rawMark = mark?.data?.max_track_id;
+                            const markResp = await nativeFetch(`${API_BASE}/ingest-watermark`, { credentials: 'include', signal: ac?.signal }), mark = await responseJson(markResp), rawMark = mark?.data?.max_track_id;
                             if (markResp.ok && mark?.ok === true && Number.isSafeInteger(rawMark) && rawMark >= 0) watch.afterId = rawMark;
-                        } catch (markErr) { console.warn('[FnTools] 无法读取入库边界，扫描后将跳过自动补年：', markErr); }
+                        } catch (markErr) { console.warn('[FnTools] 无法读取入库边界，扫描后将跳过自动补年：', markErr); } finally { if (markTimer) clearTimeout(markTimer); }
                         watch.startedAt = Date.now();
                         const response = await nativeFetch.apply(this, arguments);
                         if (!response.ok && scanWatch === watch) scanWatch = null;

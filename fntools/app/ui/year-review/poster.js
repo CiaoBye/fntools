@@ -38,11 +38,10 @@
   function loadImg(url) {
     if (!url) return Promise.resolve(null);
     return new Promise((resolve) => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      img.src = url;
+      let done = false;
+      const finish = (val) => { if (done) return; done = true; clearTimeout(t); resolve(val); };
+      const t = setTimeout(() => finish(null), 3500), img = new Image();
+      img.decoding = 'async'; img.onload = () => finish(img); img.onerror = () => finish(null); img.src = url;
     });
   }
 

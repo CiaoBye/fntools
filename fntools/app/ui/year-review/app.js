@@ -450,8 +450,8 @@
   async function fetchReport() {
     const seq = ++fetchSeq;
     if (fetchAbort) { try { fetchAbort.abort(); } catch (_) {} }
-    fetchAbort = typeof AbortController === 'function' ? new AbortController() : null;
-    const abortTimer = fetchAbort ? setTimeout(() => { try { fetchAbort.abort(); } catch (_) {} }, 12000) : null;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null; fetchAbort = controller;
+    let timedOut = false; const abortTimer = controller ? setTimeout(() => { timedOut = true; try { controller.abort(); } catch (_) {} }, 12000) : null;
     const scope = $('#yr-scope').value, uid = $('#yr-user').value || '';
     const qs = new URLSearchParams();
     if (scope) qs.set('scope', scope);
@@ -459,7 +459,7 @@
     if (forceSample) qs.set('sample', '1');
     try {
       const res = await fetch(`/api/patch-custom/music-year-review/report?${qs.toString()}`, {
-        credentials: 'same-origin', signal: fetchAbort ? fetchAbort.signal : undefined,
+        credentials: 'same-origin', signal: controller ? controller.signal : undefined,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -489,11 +489,13 @@
         paintAmbient();
       });
     } catch (err) {
-      if (seq !== fetchSeq || err?.name === 'AbortError') return;
-      showToast('切换失败：' + (err.message || err));
-      if (!report) $('#yr-slide-stage').innerHTML = `<div class="yr-center"><p class="yr-sub">加载失败：${esc(err.message || err)}</p></div>`;
+      if (seq !== fetchSeq || (!timedOut && err?.name === 'AbortError')) return;
+      const msg = timedOut ? '请求超时，请稍后重试' : (err?.message || err);
+      showToast((report ? '切换失败：' : '加载失败：') + msg);
+      if (!report) $('#yr-slide-stage').innerHTML = `<div class="yr-center"><p class="yr-sub">加载失败：${esc(msg)}</p></div>`;
     } finally {
       if (abortTimer) clearTimeout(abortTimer);
+      if (fetchAbort === controller) fetchAbort = null;
     }
   }
 
