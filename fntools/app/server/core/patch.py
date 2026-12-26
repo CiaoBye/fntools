@@ -82,6 +82,7 @@ class PatchContext:
     settings: dict = field(default_factory=dict)
     planned: list[str] = field(default_factory=list)
     force: bool = False
+    background: bool = False
 
     def __post_init__(self) -> None:
         if self.runner is None: self.runner = Runner(dry_run=self.dry_run)
@@ -191,9 +192,9 @@ def load_patches() -> list[str]:
     return loaded
 
 
-def build_ctx(patch: Patch, *, dry_run: bool = False, with_backup: bool = True, force: bool = False) -> PatchContext:
+def build_ctx(patch: Patch, *, dry_run: bool = False, with_backup: bool = True, force: bool = False, background: bool = False) -> PatchContext:
     mgr = _backup.BackupManager(patch.meta.id, reason=f"{'dry-run' if dry_run else 'apply'} {patch.meta.name}", meta={"dry_run": dry_run}) if with_backup else None
-    return PatchContext(dry_run=dry_run, runner=Runner(dry_run=dry_run, patch=patch.meta.id), backup=mgr, settings=_store.CONFIG.all(), force=force)
+    return PatchContext(dry_run=dry_run, runner=Runner(dry_run=dry_run, patch=patch.meta.id), backup=mgr, settings=_store.CONFIG.all(), force=force, background=background)
 
 
 def _finish_dry_run(ctx: PatchContext, result: ApplyResult, patch: Patch) -> None:
@@ -221,12 +222,12 @@ def _finish_dry_run(ctx: PatchContext, result: ApplyResult, patch: Patch) -> Non
         _log.warn(f"清理预演备份记录失败：{exc}", tag=patch.meta.id)
 
 
-def status_of(patch: Patch) -> PatchStatus:
+def status_of(patch: Patch, *, background: bool = False) -> PatchStatus:
     ok, missing = patch.dep_status()
     if not ok:
         return PatchStatus(available=False, message="缺少依赖：" + "、".join(missing), details={"missing": missing})
     try:
-        return patch.check(build_ctx(patch, with_backup=False))
+        return patch.check(build_ctx(patch, with_backup=False, background=background))
     except Exception as exc:
         _log.error(f"补丁 {patch.meta.id} check 失败: {exc}")
         return PatchStatus(available=True, enabled=False, healthy=False, message=f"检测异常：{exc}")

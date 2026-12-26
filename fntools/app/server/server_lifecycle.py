@@ -81,7 +81,7 @@ def _check_enabled_patches(stop: threading.Event) -> None:
         pid = p.meta.id
         try:
             if not _store.patch_state(pid).get("enabled"): continue
-            status = _patch.status_of(p)
+            status = _patch.status_of(p, background=True)
             with _store.STATE_LOCK:
                 state = _store.patch_state(pid)
                 if not state.get("enabled"): continue

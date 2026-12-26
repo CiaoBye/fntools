@@ -753,6 +753,47 @@ class MusicFullSuiteTests(unittest.TestCase):
                 now_box[0] += myr._MIN_POLL_GAP + 5.0
                 _run_with_timeout(lambda: patch_obj.reconcile_worker(ctx))
 
+    def test_background_health_check_skips_local_music_dir_scan(self):
+        import threading
+        import server_lifecycle as sl
+
+        with H.isolated_env() as root:
+            db, cover_root, web_html = _setup_music_fixture(root)
+            loader = patch.get(mf.LOADER_ID) or mae.MusicArtistEnhancer()
+            cover = patch.get(mf.COVER_ID) or mf.MusicArtistCover()
+            patch._REGISTRY[mf.LOADER_ID] = loader
+            patch._REGISTRY[mf.COVER_ID] = cover
+
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_find_cover_root", return_value=cover_root), \
+                 mock.patch.object(loader, "_find_web_html", return_value=web_html):
+                self.assertTrue(patch.enable(cover).ok)
+
+                # 1) 交互查询（默认 background=False）仍返回本地封面统计
+                ui_st = patch.status_of(cover)
+                self.assertEqual(ui_st.details["stats"]["has_local"], 1)
+
+                # 2) 后台健康巡检（background=True 及 _check_enabled_patches）绝不触碰音乐目录 / artist.jpg
+                with mock.patch.object(mae, "is_valid_image_file", side_effect=AssertionError("后台巡检不得读取机械盘本地封面")), \
+                     mock.patch.object(mae.MusicArtistEnhancer, "_match_artist_dir", side_effect=AssertionError("后台巡检不得扫描音乐目录")):
+                    bg_st = patch.status_of(cover, background=True)
+                    self.assertTrue(bg_st.available and bg_st.enabled and bg_st.healthy)
+                    self.assertEqual(bg_st.details["stats"]["total"], 2)
+                    sl._check_enabled_patches(threading.Event())
+
+                # 3) is_valid_image_file 在无 O_NOATIME 权限时可安全回退
+                art_jpg = next(root.rglob("artist.jpg"))
+                real_open = mae.os.open
+                called = []
+                def _deny_noatime(path, flags, *a, **kw):
+                    called.append(flags)
+                    if (na := getattr(mae.os, "O_NOATIME", 0)) and (flags & na):
+                        raise PermissionError("noatime denied")
+                    return real_open(path, flags, *a, **kw)
+                with mock.patch.object(mae.os, "open", side_effect=_deny_noatime):
+                    self.assertTrue(mae.is_valid_image_file(art_jpg))
+                self.assertTrue(called)
+
 
 if __name__ == "__main__":
     unittest.main()

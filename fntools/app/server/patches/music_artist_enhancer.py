@@ -172,7 +172,11 @@ def is_valid_image_file(file_path: Path | str | None) -> bool:
         lst = os.lstat(p)
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_size < 24:
             return False
-        with open(p, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as fp:
+        def _open_img(path, flags):
+            base = flags | os.O_NOFOLLOW | os.O_NONBLOCK
+            try: return os.open(path, base | getattr(os, "O_NOATIME", 0))
+            except PermissionError: return os.open(path, base)
+        with open(p, "rb", opener=_open_img) as fp:
             fst = os.fstat(fp.fileno())
             if not stat.S_ISREG(fst.st_mode) or fst.st_size < 24:
                 return False
@@ -356,13 +360,13 @@ class MusicArtistEnhancer(Patch):
     def verify(self, ctx: PatchContext) -> tuple[bool, str]:
         return (True, "") if self._web_injected(ctx)[1] else (False, "网页脚本未写入飞牛音乐入口文件")
 
-    def get_artist_stats(self, db_path: Path | None = None) -> dict:
+    def get_artist_stats(self, db_path: Path | None = None, *, include_local: bool = True) -> dict:
         empty = {"total": 0, "has_cover": 0, "has_local": 0, "pending_import": 0, "missing": 0}
         if not (db := db_path or self._find_music_db()) or not db.is_file():
             return empty
         try:
             with closing(self._connect_ro(db, timeout=5.0)) as conn:
-                vals = list(self._collect_artists_with_dirs(conn).values())
+                vals = list(self._collect_artists_with_dirs(conn, include_local=include_local).values())
             total = len(vals)
             has_cover = sum(1 for a in vals if a.get("cover_guid"))
             has_local = sum(1 for a in vals if a.get("local_cover"))
@@ -391,7 +395,7 @@ class MusicArtistEnhancer(Patch):
                         pass
         return ""
 
-    def _collect_artists_with_dirs(self, conn: sqlite3.Connection) -> dict[int, dict]:
+    def _collect_artists_with_dirs(self, conn: sqlite3.Connection, *, include_local: bool = True) -> dict[int, dict]:
         c, artists, paths_by_artist = conn.cursor(), {}, {}
         for sql in (
             "SELECT a.id, a.guid, a.name, a.cover_guid, af.path FROM artist a JOIN track_artist ta ON a.id = ta.artist_id JOIN track t ON ta.track_id = t.id JOIN audio_file af ON t.audio_file_id = af.id WHERE af.path IS NOT NULL ORDER BY a.id, af.id",
@@ -407,7 +411,7 @@ class MusicArtistEnhancer(Patch):
         for aid, item in artists.items():
             if (cg := item.get("cover_guid")) and cover_roots and not self._find_existing_cover(cover_roots, cg):
                 item["cover_guid"] = ""
-            if not (item.get("name") or "").strip():
+            if not include_local or not (item.get("name") or "").strip():
                 continue
             item["artist_dir"] = artist_dir = self._match_artist_dir(item["name"], paths_by_artist.get(aid, []))
             if artist_dir:

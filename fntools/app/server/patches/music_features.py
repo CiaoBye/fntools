@@ -134,7 +134,7 @@ class MusicArtistCover(_MusicFeature):
         if not service._find_cover_root(ctx):
             return PatchStatus(available=False, message="未找到飞牛音乐官方封面目录")
         enabled, web_on, injected = _enabled(self.meta.id), _setting_enabled(ctx.settings.get("inject_web_button", True)), self._web_state(ctx)
-        stats = service.get_artist_stats(service._find_music_db(ctx))
+        stats = service.get_artist_stats(service._find_music_db(ctx), include_local=not ctx.background)
         web_missing = enabled and web_on and not injected
         return PatchStatus(
             available=True, enabled=enabled, healthy=None if not enabled else not web_missing,
