@@ -46,11 +46,16 @@ const FEATURE_UI = {
   'music-artist-cover': {
     icon: 'portrait',
     primary: (p) => { const n = p.status?.details?.stats?.has_local || 0; return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面` } : null; },
-    ops: [{ act: 'music-import-local', label: '导入本地封面' }, { act: 'music-force-refresh', label: '重导本地封面' }, { act: 'music-open-web', label: '打开飞牛音乐' }],
+    ops: [
+      { act: 'music-import-local', label: '导入歌手封面' }, { act: 'music-force-refresh', label: '重导歌手封面' },
+      { act: 'music-import-album-covers', label: '导入专辑封面' }, { act: 'music-force-album-covers', label: '重导专辑封面' },
+      { act: 'music-open-web', label: '打开飞牛音乐' },
+    ],
     settings: [
       { k: 'inject_web_button', label: '歌手页换封面按钮', type: 'bool', on: '显示', off: '不显示' },
       { k: 'save_local_artist_jpg', label: '在线换图写回 artist.jpg', type: 'bool', on: '写回歌手目录', off: '只写飞牛封面库' },
     ],
+    note: '歌手封面仅读取 artist.*（避免误读专辑 cover.jpg）；专辑封面按内容哈希优先导入 Cover.*/cover.*/folder.*（不区分大小写，忽略旧时间戳），开启「自动刷新元数据」后自动同步。',
   },
   'music-metadata-sync': {
     icon: 'tag', primary: { act: 'music-metadata-drift', label: '检测差异' },

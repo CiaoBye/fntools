@@ -12,7 +12,10 @@ from core import fs as _fs
 from core import log as _log
 from core import store as _store
 from core import workers
-from patches._music import album_align as _album_align, album_dedup as _album_dedup, common as _music_common, metadata_sync as _metadata_sync
+from patches._music import (
+    album_align as _album_align, album_cover as _album_cover, album_dedup as _album_dedup,
+    common as _music_common, metadata_sync as _metadata_sync,
+)
 
 DEFAULT_INTERVAL = 300
 MAX_BACKOFF_SECONDS = 6 * 3600
@@ -29,8 +32,10 @@ class MusicFileWatcher:
     def __init__(self, service, state_path: Path, *, interval: float = DEFAULT_INTERVAL,
                  stable_seconds: float = 5, backoff_seconds: float = 60, max_per_poll: int = 10,
                  clock: Callable[[], float] = time.time, interval_provider: Callable[[], float] | None = None,
-                 max_backoff_seconds: float = MAX_BACKOFF_SECONDS, max_attempts: int = MAX_ATTEMPTS, patch_id: str = ""):
+                 max_backoff_seconds: float = MAX_BACKOFF_SECONDS, max_attempts: int = MAX_ATTEMPTS,
+                 patch_id: str = "", write_lock: Any = None):
         self.service, self.state_path, self.interval_provider, self.patch_id = service, Path(state_path), interval_provider, patch_id
+        self.write_lock = write_lock
         self.interval = max(0.01, float(interval))
         self.stable_seconds, self.backoff_seconds = max(0, float(stable_seconds)), max(0, float(backoff_seconds))
         self.max_backoff_seconds = max(self.backoff_seconds, float(max_backoff_seconds))
@@ -389,6 +394,7 @@ class MusicFileWatcher:
                     if updated or year_repair_guids or cur_stamp != self._last_housekeep_stamp:
                         self._post_poll_housekeep(db_path, token)
                         self._last_housekeep_stamp = self.service._db_stamp(db_path) if hasattr(self.service, "_db_stamp") else cur_stamp
+                    self._sync_album_covers(db_path)
             except Exception as exc:
                 errors.append({"error": f"自动检测失败：{type(exc).__name__}: {exc}"})
 
@@ -417,6 +423,20 @@ class MusicFileWatcher:
             elif not pending_failures:
                 self._last_logged_failure = ""
             return self.status()
+
+    def _sync_album_covers(self, db_path: Path) -> None:
+        if self.write_lock is None or not self._active():
+            return
+        try:
+            st = _store.patch_state("music-artist-cover")
+            if not st.get("enabled") or st.get("stopping"):
+                return
+            _album_cover.scan_and_import_album_covers(
+                db_path, self.write_lock,
+                cover_root=_album_cover.resolve_album_cover_root(self.service),
+            )
+        except Exception as exc:
+            _log.warn(f"自动同步专辑本地封面失败：{exc}", tag="music-auto-refresh")
 
     def _post_poll_housekeep(self, db_path: Path, token: str) -> None:
         try:

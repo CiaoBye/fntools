@@ -15,10 +15,9 @@ from core import patch as _patch
 from core import store as _store
 from core import workers
 from core.patch import ApplyResult, Patch, PatchContext, PatchMeta, PatchStatus, register
-from patches._music import album_align as _album_align
-from patches._music import common as _music_common
+from patches._music import album_align as _album_align, album_cover as _album_cover, common as _music_common
 
-from .music_artist_enhancer import MusicArtistEnhancer, _setting_enabled
+from .music_artist_enhancer import MusicArtistEnhancer, _music_write_lock, _setting_enabled
 from .music_auto_refresh import DEFAULT_INTERVAL as _AUTO_REFRESH_DEFAULT_INTERVAL, MusicFileWatcher
 
 LOADER_ID, COVER_ID, METADATA_ID, ALIGN_ID, AUTO_REFRESH_ID = (
@@ -123,7 +122,7 @@ class _MusicFeature(Patch):
 
 @register
 class MusicArtistCover(_MusicFeature):
-    meta = PatchMeta(id=COVER_ID, group="music", name="歌手封面", desc="导入目录里的 artist.jpg 或在线搜图，为歌手换封面。",
+    meta = PatchMeta(id=COVER_ID, group="music", name="歌手封面", desc="导入目录里的 artist.jpg 或在线搜图，并优先导入专辑目录 Cover.jpg / cover.jpg / folder.jpg（不区分大小写）。",
                      version="1.0.0", mode="inject", risk="low", needs_root=True, default_enabled=True)
     uses_web = True
 
@@ -147,6 +146,17 @@ class MusicArtistCover(_MusicFeature):
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         return self._sync(ctx, False, ApplyResult(ok=True, message="歌手封面已关闭，已换好的封面保留"))
+
+    def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
+        if path == "/scan-import-album-covers" and method == "POST":
+            svc = _music_service()
+            res = _album_cover.scan_and_import_album_covers(
+                svc._find_music_db(), _music_write_lock,
+                cover_root=_album_cover.resolve_album_cover_root(svc),
+                force=bool((body or {}).get("force")),
+            )
+            return 200, {"ok": bool(res.get("ok")), "data": res, **({"error": res["error"]} if res.get("error") else {})}
+        return None
 
 
 @register
@@ -211,7 +221,8 @@ class MusicAutoRefresh(_MusicFeature):
         with self._watcher_lock:
             if self._watcher is None:
                 self._watcher = MusicFileWatcher(_music_service(), _env.DATA_ROOT / "music-auto-refresh.json",
-                                                 interval_provider=auto_refresh_interval, patch_id=self.meta.id)
+                                                 interval_provider=auto_refresh_interval, patch_id=self.meta.id,
+                                                 write_lock=_music_write_lock)
             return self._watcher
 
     def _token(self) -> str:

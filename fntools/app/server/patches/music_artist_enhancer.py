@@ -44,7 +44,7 @@ SCAN_CACHE_TTL = 60.0
 SCAN_BUSY_MESSAGE = "已有曲库扫描正在进行，请稍候再试"
 HTML_MARKER_START, HTML_MARKER_END = "<!-- FnTools:music-enhancer:start -->", "<!-- FnTools:music-enhancer:end -->"
 _owner_for, _apply_owner = _fs.owner_for, _fs.apply_owner
-COVER_FILENAMES = ["artist.jpg", "artist.png", "artist.jpeg", "artist.webp", "folder.jpg", "cover.jpg"]
+COVER_FILENAMES = ["artist.jpg", "artist.png", "artist.jpeg", "artist.webp"]
 _IMAGE_MAGIC_TYPES = ("image/jpeg", "image/png", "image/webp")
 
 
