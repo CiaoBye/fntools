@@ -552,8 +552,14 @@ class MusicArtistEnhancer(Patch):
         return {"ok": True, "id": aid, "name": name, "cover_guid": cover_guid, "saved_local_path": saved_local_path,
                 "local_backup_id": local_backup.record.backup_id if local_backup else None, "removed_old_cover": bool(removed_old)}
 
-    def get_album_artist_stats(self, db_path: Path | None = None) -> dict: return _album_align.get_album_artist_stats(db_path or self._find_music_db())
-    def align_album_artists(self, *, can_write: Any = None) -> dict: return _album_align.align_album_artists(self._find_music_db(), _music_write_lock, can_write=can_write)
+    def fold_combo_enabled(self) -> bool: return _setting_enabled(_store.CONFIG.get("fold_combo_album_artists", False))
+    def get_album_artist_stats(self, db_path: Path | None = None) -> dict:
+        return {**_album_align.get_album_artist_stats(db_path or self._find_music_db()), "fold_combo_enabled": self.fold_combo_enabled()}
+    def align_album_artists(self, *, can_write: Any = None, fold_combo: bool | None = None) -> dict:
+        return _album_align.align_album_artists(
+            self._find_music_db(), _music_write_lock, can_write=can_write,
+            fold_combo=self.fold_combo_enabled() if fold_combo is None else bool(fold_combo),
+        )
     def revert_album_artists(self, *, force: bool = False) -> dict: return _album_align.revert_album_artists(self._find_music_db(), _music_write_lock, force=force)
     def plan_album_maintenance(self, *, include_backfill: bool = True) -> dict: return _album_dedup.plan_album_maintenance(self._find_music_db(), include_backfill=include_backfill)
     def apply_album_maintenance(self, **kw) -> dict: return _album_dedup.apply_album_maintenance(self._find_music_db(), _music_write_lock, service=self, **kw)

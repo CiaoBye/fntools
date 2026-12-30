@@ -551,17 +551,18 @@
 
     async function doAlignAlbumArtists() {
         if (state.isBatchOperating) return;
-        const guestCount = state.albumStats?.guest_artists_count || 0;
+        const guestCount = state.albumStats?.guest_artists_count || 0, comboCount = state.albumStats?.fold_combo_enabled === true ? (state.albumStats?.combo_artists_count || 0) : 0;
+        const tail = comboCount ? `\n3. 同时将 ${comboCount} 位合体专辑艺术家归并到已存在的首位主歌手名下；\n4. 系统已自动生成逐行记录，可随时一键【还原】。` : '\n3. 系统已自动生成逐行记录，可随时一键【还原】。';
         if (!await askConfirm({
             title: '仅保留专辑艺术家',
-            desc: `确认将全库曲目歌手对齐为专辑艺术家？\n\n1. 合唱/客串曲目将统一归入对应专辑的主艺术家；\n2. ${guestCount} 位无独立专辑的客串歌手将从歌手列表中移除；\n3. 系统已自动生成备份表，可随时一键【还原】。`,
+            desc: `确认将全库曲目歌手对齐为专辑艺术家？\n\n1. 合唱/客串曲目将统一归入对应专辑的主艺术家；\n2. ${guestCount} 位无独立专辑的客串歌手将从歌手列表中移除；${tail}`,
             danger: true, confirmText: '确认净化',
         })) return;
         state.isBatchOperating = true;
         showToast('正在执行曲目歌手对齐与客串艺人净化...');
         try {
-            const data = await postJson(`${API_BASE}/align-album-artists`);
-            showToast(`净化完成！已对齐 ${data.data?.aligned_tracks_count || 0} 首合唱歌曲，清理 ${data.data?.removed_artists_count || 0} 位冗余客串歌手，当前歌手列表收敛至 ${data.data?.total_artists_now || 0} 位专辑艺术家！`, 5000);
+            const data = await postJson(`${API_BASE}/align-album-artists`), folded = data.data?.folded_albums_count || 0;
+            showToast(`净化完成！${folded ? `已归并 ${folded} 张合体歌手专辑、` : '已'}对齐 ${data.data?.aligned_tracks_count || 0} 首合唱歌曲，清理 ${data.data?.removed_artists_count || 0} 位冗余${folded ? '客串/合体' : '客串'}歌手，当前收敛至 ${data.data?.total_artists_now || 0} 位专辑艺术家！`, 5000);
             await loadArtistsAndStats(null, { preserveResults: true });
         } catch (e) { showToast('执行对齐失败：' + e.message); }
         finally { state.isBatchOperating = false; }

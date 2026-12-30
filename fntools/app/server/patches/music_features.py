@@ -282,11 +282,11 @@ class MusicAutoRefresh(_MusicFeature):
 
 @register
 class MusicArtistAlign(_MusicFeature):
-    _NOOP_MESSAGE = "没有需要净化的合唱曲目或客串歌手，歌手列表保持不变"
+    _NOOP_MESSAGE = "没有需要净化的合唱曲目、客串歌手或待归并合体歌手，歌手列表保持不变"
     _SETTLE_SECONDS = 10.0
     _MIN_RUN_GAP = 15.0
     meta = PatchMeta(id=ALIGN_ID, group="music", name="歌手列表净化",
-                     desc="合唱曲目归入专辑艺术家，移除无独立专辑的客串歌手，新入库曲目自动持续保持净化；关闭即还原。",
+                     desc="合唱曲目归入专辑艺术家，移除无独立专辑的客串歌手（可选同时归并合体专辑艺术家），新入库自动持续保持净化；关闭即还原。",
                      version="1.1.0", mode="inject", risk="medium", needs_root=True, default_enabled=False)
 
     def __init__(self):
@@ -308,17 +308,24 @@ class MusicArtistAlign(_MusicFeature):
         except sqlite3.Error as exc:
             return PatchStatus(available=True, enabled=_enabled(self.meta.id), healthy=False, message=f"无法读取歌手净化记录：{exc}")
         enabled = bool(aligned or _enabled(self.meta.id))
-        album, guests, pending_tracks = (
-            stats.get("album_artists_count", 0), stats.get("guest_artists_count", 0), stats.get("pending_tracks_count", 0),
+        fold_on = bool(stats.get("fold_combo_enabled"))
+        album, guests, pending_tracks, combos = (
+            stats.get("album_artists_count", 0), stats.get("guest_artists_count", 0),
+            stats.get("pending_tracks_count", 0), stats.get("combo_artists_count", 0),
         )
+        pending_combos = combos if fold_on else 0
         if enabled:
-            if guests or pending_tracks:
-                extra = f"另有 {guests} 位新增客串歌手待净化" if guests else f"另有 {pending_tracks} 首曲目待对齐"
-                msg = f"已开启：{album} 位专辑艺术家，{extra}"
+            if guests or pending_tracks or pending_combos:
+                parts = ([f"{pending_combos} 位合体歌手待归并"] if pending_combos else [])
+                if guests:
+                    parts.append(f"{guests} 位新增客串歌手待净化")
+                elif pending_tracks:
+                    parts.append(f"{pending_tracks} 首曲目待对齐")
+                msg = f"已开启：{album} 位专辑艺术家，另有 {'、'.join(parts)}"
             else:
                 msg = f"已净化：{album} 位专辑艺术家" + ("，关闭开关即可还原" if aligned else "（持续生效中）")
         else:
-            msg = f"{album} 位专辑艺术家，{guests} 位客串歌手"
+            msg = f"{album} 位专辑艺术家，{guests} 位客串歌手" + (f"，{combos} 位合体歌手可归并" if combos else "")
         if legacy and not aligned:
             msg += "；存在旧版全表快照（无法自动还原，已保留）"
         return PatchStatus(available=True, enabled=enabled, healthy=True if enabled else None, message=msg,
@@ -329,21 +336,26 @@ class MusicArtistAlign(_MusicFeature):
         return not self._stop_ev.is_set() and workers.is_host() and bool(st.get("enabled")) and not st.get("stopping")
 
     def apply(self, ctx: PatchContext) -> ApplyResult:
+        fold_on = _music_service().fold_combo_enabled()
         if ctx.dry_run:
-            return ApplyResult(ok=True, message="预演：将把合唱曲目归入专辑艺术家并持续保持净化")
+            return ApplyResult(ok=True, message="预演：将把合唱曲目" + ("及合体专辑艺术家" if fold_on else "") + "归入专辑艺术家并持续保持净化")
         _store.set_patch_state(self.meta.id, stopping=False)
         self._stop_ev.clear()
-        res: dict[str, Any] = _music_service().align_album_artists()
+        res: dict[str, Any] = _music_service().align_album_artists(fold_combo=fold_on)
         if not res.get("ok"):
             return ApplyResult(ok=False, message=str(res.get("error") or "净化未完成"))
         with self._bg_lock:
             self._last_stamp = _music_service()._db_stamp(_music_service()._find_music_db(ctx))
             self._dirty_since = 0.0
             self._last_run = time.monotonic()
-        aligned_n, removed_n, total_now = res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0), res.get("total_artists_now", 0)
-        if not aligned_n and not removed_n:
+        a, r, f, total_now = (
+            res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0),
+            res.get("folded_albums_count", 0), res.get("total_artists_now", 0),
+        )
+        if not a and not r and not f:
             return ApplyResult(ok=True, message=f"已开启歌手列表净化，当前 {total_now} 位专辑艺术家无需调整，后续新入库将自动保持净化")
-        return ApplyResult(ok=True, message=f"已对齐 {aligned_n} 首合唱曲目，清理 {removed_n} 位客串歌手，当前 {total_now} 位专辑艺术家")
+        fold_txt = f"归并 {f} 张合体歌手专辑，" if f else ""
+        return ApplyResult(ok=True, message=f"已{fold_txt}对齐 {a} 首合唱曲目，清理 {r} 位{'客串/合体' if f else '客串'}歌手，当前 {total_now} 位专辑艺术家")
 
     def revert(self, ctx: PatchContext) -> ApplyResult:
         if ctx.dry_run:
@@ -381,12 +393,14 @@ class MusicArtistAlign(_MusicFeature):
             if not self._bg_can_write():
                 return
             svc = _music_service()
-            db_path = svc._find_music_db()
-            if not db_path or not _album_align.needs_align(db_path):
+            db_path, fold_on = svc._find_music_db(), svc.fold_combo_enabled()
+            if not db_path or not _album_align.needs_align(db_path, fold_combo=fold_on):
                 return
-            res = svc.align_album_artists(can_write=self._bg_can_write)
-            if res.get("ok") and (res.get("aligned_tracks_count") or res.get("removed_artists_count")):
-                _log.info(f"检测到曲库变更，自动增量净化 {res.get('aligned_tracks_count', 0)} 首合唱曲目、清理 {res.get('removed_artists_count', 0)} 位客串歌手", tag="music")
+            res = svc.align_album_artists(can_write=self._bg_can_write, fold_combo=fold_on)
+            a, r, f = res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0), res.get("folded_albums_count", 0)
+            if res.get("ok") and (a or r or f):
+                fold_txt = f"归并 {f} 张专辑、" if f else ""
+                _log.info(f"检测到曲库变更，自动增量{fold_txt}净化 {a} 首曲目、清理 {r} 位{'客串/合体' if f else '客串'}歌手", tag="music")
         except Exception as exc:
             _log.warn(f"后台自动净化歌手列表失败：{exc}", tag="music")
         finally:
@@ -407,13 +421,13 @@ class MusicArtistAlign(_MusicFeature):
         db_path = svc._find_music_db(ctx)
         if not db_path:
             return
-        stamp, now = svc._db_stamp(db_path), time.monotonic()
+        stamp, now, fold_on = svc._db_stamp(db_path), time.monotonic(), svc.fold_combo_enabled()
         with self._bg_lock:
             if self._bg_running:
                 return
             if not self._last_stamp:
                 self._last_stamp = stamp
-                if _album_align.needs_align(db_path):
+                if _album_align.needs_align(db_path, fold_combo=fold_on):
                     self._dirty_since = now - self._SETTLE_SECONDS
                 else:
                     return
@@ -428,6 +442,12 @@ class MusicArtistAlign(_MusicFeature):
         threading.Thread(target=self._run_background_align, daemon=True, name="fntools-music-align").start()
 
     def handle_request(self, method: str, path: str, body: dict) -> tuple[int, Any] | None:
+        if path == "/combo-preview" and method in ("GET", "POST"):
+            svc = _music_service()
+            stats = svc.get_album_artist_stats()
+            items = stats.get("combo_artists") or []
+            return 200, {"ok": True, "enabled": svc.fold_combo_enabled(), "patch_enabled": _enabled(self.meta.id),
+                         "total": len(items), "items": items}
         if path == "/align-now" and method == "POST":
             res = _music_service().align_album_artists()
             if not res.get("ok"):
@@ -437,8 +457,12 @@ class MusicArtistAlign(_MusicFeature):
                 if db := _music_service()._find_music_db():
                     self._last_stamp = _music_service()._db_stamp(db)
                 self._dirty_since = 0.0
-            a, r, total = res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0), res.get("total_artists_now", 0)
-            msg = (f"增量净化完成：对齐 {a} 首曲目，清理 {r} 位客串歌手，当前 {total} 位专辑艺术家"
-                   if (a or r) else f"歌手列表已是最新净化状态（{total} 位专辑艺术家）")
+            a, r, f, total = (
+                res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0),
+                res.get("folded_albums_count", 0), res.get("total_artists_now", 0),
+            )
+            fold_txt = f"归并 {f} 张合体歌手专辑，" if f else ""
+            msg = (f"增量净化完成：{fold_txt}对齐 {a} 首曲目，清理 {r} 位{'客串/合体' if f else '客串'}歌手，当前 {total} 位专辑艺术家"
+                   if (a or r or f) else f"歌手列表已是最新净化状态（{total} 位专辑艺术家）")
             return 200, {"ok": True, "message": msg, "data": res}
         return None

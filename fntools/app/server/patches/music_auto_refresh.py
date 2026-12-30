@@ -452,10 +452,13 @@ class MusicFileWatcher:
             _log.warn(f"自动刷新后专辑整理失败：{exc}", tag="music-auto-refresh")
         try:
             align_live = lambda: self._active() and bool((st := _store.patch_state("music-artist-align")).get("enabled")) and not st.get("stopping")
-            if align_live() and _album_align.needs_align(db_path):
-                res = self.service.align_album_artists(can_write=align_live)
-                if res.get("ok") and (res.get("aligned_tracks_count") or res.get("removed_artists_count")):
-                    _log.info(f"自动刷新后增量净化歌手：{res.get('aligned_tracks_count', 0)} 首曲目 / {res.get('removed_artists_count', 0)} 位客串歌手", tag="music-auto-refresh")
+            fold_on = bool(getattr(self.service, "fold_combo_enabled", lambda: False)())
+            if align_live() and _album_align.needs_align(db_path, fold_combo=fold_on):
+                res = self.service.align_album_artists(can_write=align_live, fold_combo=fold_on)
+                a, r, f = res.get("aligned_tracks_count", 0), res.get("removed_artists_count", 0), res.get("folded_albums_count", 0)
+                if res.get("ok") and (a or r or f):
+                    fold_txt = f"归并 {f} 张专辑 / " if f else ""
+                    _log.info(f"自动刷新后增量净化歌手：{fold_txt}{a} 首曲目 / {r} 位{'客串/合体' if f else '客串'}歌手", tag="music-auto-refresh")
         except Exception as exc:
             _log.warn(f"自动刷新后增量净化失败：{exc}", tag="music-auto-refresh")
 

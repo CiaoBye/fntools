@@ -25,7 +25,7 @@ const CONFIG_PATCH_DEPS = {
   filter_crew: ['hide-no-avatar-actors'], tmdb_token: ['poster-search-all-langs'], tmdb_proxy_url: ['poster-search-all-langs'],
   fanart_token: ['poster-search-all-langs'], fanart_proxy_url: ['poster-search-all-langs'], poster_proxy_url: ['poster-search-all-langs'],
   inject_web_button: ['music-artist-cover'], save_local_artist_jpg: ['music-artist-cover'], sync_local_album_covers: ['music-artist-cover'],
-  music_auto_refresh_interval: ['music-auto-refresh'], icon_local_dir: ['docker-icon-manager'], icon_cache_dir: ['docker-icon-manager'],
+  fold_combo_album_artists: ['music-artist-align'], music_auto_refresh_interval: ['music-auto-refresh'], icon_local_dir: ['docker-icon-manager'], icon_cache_dir: ['docker-icon-manager'],
 };
 
 const FEATURE_UI = {
@@ -71,11 +71,12 @@ const FEATURE_UI = {
     icon: 'users', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
     primary: (p) => {
       const a = p.status?.details?.align;
-      return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0)
+      return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0 || (a?.fold_combo_enabled && (a?.combo_artists_count || 0) > 0))
         ? { act: 'music-align-now', label: '立即再净化' } : null;
     },
-    ops: [{ act: 'music-align-now', label: '立即增量净化' }],
-    note: '开启后自动持续净化新入库曲目，关闭按记录还原；切换前会再次确认。',
+    ops: [{ act: 'music-align-now', label: '立即增量净化' }, { act: 'music-combo-preview', label: '预览合体歌手归并', readOnly: true }],
+    settings: [{ k: 'fold_combo_album_artists', label: '合体专辑艺术家归并', type: 'bool', on: '归并到首位主歌手', off: '保留原样（默认）' }],
+    note: '默认仅对齐合唱曲目客串歌手；开启合体归并前可先预览待归并清单（自动保护乐队名），关闭总开关按记录完整还原。',
   },
   'music-year-review': {
     icon: 'music', primary: { act: 'music-year-review-open', label: '打开年度总结' },

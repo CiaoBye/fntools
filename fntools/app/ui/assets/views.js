@@ -378,6 +378,8 @@ document.addEventListener('click', async (e) => {
     });
   } else if (act === 'music-album-maintenance') {
     showAlbumMaintenance();
+  } else if (act === 'music-combo-preview') {
+    showComboArtistPreview();
   } else if (act === 'music-align-now') {
     await runBtnAction(actBtn, async () => {
       try {

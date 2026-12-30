@@ -411,6 +411,23 @@ function showAlbumMaintenance() {
   loadPlan();
 }
 
+function showComboArtistPreview() {
+  const d = openToolDialog('合体专辑艺术家归并预览', '<div class="tool-filters"><button type="button" class="btn btn-sm" data-refresh>重新检查</button></div><div class="tool-content" tabindex="0" data-results></div><div role="status" aria-live="polite" data-status></div>');
+  const results = d.querySelector('[data-results]'), status = d.querySelector('[data-status]'), refresh = d.querySelector('[data-refresh]');
+  let seq = 0;
+  const load = async () => {
+    const id = ++seq; refresh.disabled = true; status.textContent = '正在扫描合体专辑艺术家…'; results.textContent = '';
+    try {
+      const r = await api('/api/patch-custom/music-artist-align/combo-preview'), items = r.items || [];
+      if (id !== seq || !d.isConnected) return;
+      if (!r.ok) throw new Error(r.error || '预览失败');
+      results.innerHTML = items.length ? `<ul class="tool-results">${items.map(it => `<li><strong>${esc(it.name)}</strong> → <strong>${esc(it.target_name)}</strong><div class="muted">涉及 ${esc(it.album_count || 0)} 张专辑</div></li>`).join('')}</ul>` : '<p>当前曲库没有符合安全归并条件的合体专辑艺术家。</p>';
+      status.textContent = (items.length ? `共命中 ${items.length} 位合体歌手` : '无需归并') + (r.enabled ? ' · 已开启合体归并（净化时生效，关闭总开关可按记录还原）' : ' · 当前未开启合体归并（仅预览），如需生效请在设置中开启并保存');
+    } catch (err) { if (id === seq && d.isConnected) status.textContent = '预览失败：' + err.message; } finally { if (id === seq && d.isConnected) refresh.disabled = false; }
+  };
+  refresh.onclick = load; load();
+}
+
 function setupDrawerModal(overlay, label, options = {}) {
   overlay.className = 'fn-drawer-scrim';
   return attachModalBehavior(overlay, { label, ...options });

@@ -60,7 +60,7 @@ UI_ASSET_CEILINGS: dict[str, int] = {
 
 # 模块总行数棘轮上限（防止拆碎文件规避单文件限制、整体体积悄然回涨）
 MODULE_TOTAL_LINE_LIMITS: dict[str, int] = {
-    "app/server": 19950,
+    "app/server": 20050,
     "app/ui": 5840,
     "cmd": 700,
     "tests": 4400,

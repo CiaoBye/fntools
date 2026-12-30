@@ -201,7 +201,7 @@ CONFIG = Store(env.CONFIG_FILE, defaults={
     "sync_enabled": True, "poll_interval": 60,
     "image_types": ["Primary", "Backdrop", "Logo"], "sync_mode": "upload",
     "max_width": 2000, "first_run_mode": "baseline",
-    "save_local_artist_jpg": True, "inject_web_button": True, "music_auto_fill_year": True, "sync_local_album_covers": False,
+    "save_local_artist_jpg": True, "inject_web_button": True, "music_auto_fill_year": True, "sync_local_album_covers": False, "fold_combo_album_artists": False,
     "icon_cache_dir": "", "library_cover_interval": 600, "icon_local_dir": "",
     "docker_auto_detect_icons": True, "icon_index_auto_update": True,
     "auto_check_updates": True, "auto_install_updates": False, "update_proxy_url": "",
@@ -286,7 +286,7 @@ class ConfigValueError(ValueError):
 CONFIG_WHITELIST: frozenset[str] = frozenset({
     "emby_url", "emby_token", "media_base", "media_token", "image_types", "sync_mode", "max_width", "poll_interval",
     "webhook_token", "sync_enabled", "first_run_mode", "tmdb_token", "tmdb_proxy_url", "poster_proxy_url", "assets_dir",
-    "filter_crew", "fanart_token", "fanart_proxy_url", "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year", "sync_local_album_covers",
+    "filter_crew", "fanart_token", "fanart_proxy_url", "save_local_artist_jpg", "inject_web_button", "music_auto_fill_year", "sync_local_album_covers", "fold_combo_album_artists",
     "icon_cache_dir", "icon_local_dir", "library_cover_interval", "music_auto_refresh_interval",
     "docker_auto_detect_icons", "icon_index_auto_update",
     "auto_check_updates", "auto_install_updates", "update_proxy_url",

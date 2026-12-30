@@ -955,6 +955,144 @@ class MusicFullSuiteTests(unittest.TestCase):
                 res_fresh = album_cover.scan_and_import_album_covers(db, mae._music_write_lock, cover_root=fresh_album_root, force=True)
                 self.assertTrue(res_fresh["ok"] and res_fresh["imported_count"] == 3 and fresh_album_root.is_dir())
 
+    def test_combo_album_artist_optin_band_guards_preview_and_safe_revert(self):
+        with H.isolated_env() as root:
+            self.assertIn("fold_combo_album_artists", store.CONFIG_WHITELIST)
+            self.assertFalse(store.CONFIG.get("fold_combo_album_artists"))
+
+            db = H.make_music_db(root / "music_combo.db")
+            conn = sqlite3.connect(str(db))
+            conn.executescript("""
+                INSERT INTO artist (id, guid, name) VALUES
+                    (1, 'a-jay', '周杰伦'),
+                    (2, 'a-combo', '周杰伦, Hosea, 柯有伦 & 杨瑞代'),
+                    (3, 'a-ewf', 'Earth, Wind & Fire'),
+                    (4, 'a-tyler', 'Tyler, The Creator'),
+                    (5, 'a-tyler-solo', 'Tyler'),
+                    (6, 'a-sg', 'Simon & Garfunkel'),
+                    (7, 'a-bm', 'Bob Marley'),
+                    (8, 'a-bmw', 'Bob Marley & The Wailers'),
+                    (9, 'a-foo', 'Foo'),
+                    (10, 'a-foof', 'Foo Feature'),
+                    (11, 'a-fooftw', 'Foo FTW'),
+                    (12, 'a-feat', '周杰伦 (feat. 温岚)'),
+                    (13, 'a-wknd', 'The Weeknd'),
+                    (14, 'a-jwknd', '周杰伦, The Weeknd'),
+                    (15, 'a-m', 'M'),
+                    (16, 'a-mm', 'M & M'),
+                    (17, 'a-orphan-combo', '周杰伦, 孤儿合作者');
+                INSERT INTO album (id, guid, name, release_year) VALUES
+                    (10, 'al-fan', '范特西', 2001), (20, 'al-rock', '摇滚圣徒', 2026),
+                    (30, 'al-ewf', 'September', 1978), (40, 'al-tyler', 'IGOR', 2019),
+                    (50, 'al-tyler-solo', 'Other', 2020), (60, 'al-sg', 'Bridge', 1970),
+                    (70, 'al-bm', 'Legend', 1984), (80, 'al-bmw', 'Exodus', 1977),
+                    (90, 'al-foo', 'Foo1', 2020), (100, 'al-foof', 'FooF', 2021),
+                    (110, 'al-fooftw', 'FooW', 2021), (120, 'al-feat', '屋顶', 2001),
+                    (130, 'al-wknd', 'After Hours', 2020), (140, 'al-jwknd', 'Collab', 2025),
+                    (150, 'al-m', 'M1', 2010), (160, 'al-mm', 'MM', 2011);
+                INSERT INTO album_artist (album_id, artist_id, artist_order) VALUES
+                    (10, 1, 0), (20, 2, 0), (30, 3, 0), (40, 4, 0), (50, 5, 0), (60, 6, 0),
+                    (70, 7, 0), (80, 8, 0), (90, 9, 0), (100, 10, 0), (110, 11, 0),
+                    (120, 12, 0), (130, 13, 0), (140, 14, 0), (150, 15, 0), (160, 16, 0),
+                    (999, 17, 0);
+                INSERT INTO audio_file (id, path) VALUES (1, '/m/1.mp3'), (2, '/m/2.m4a'), (12, '/m/12.mp3'), (14, '/m/14.mp3');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id, path) VALUES
+                    (101, 't-1', '爱在西元前', 10, 1, '/m/1.mp3'),
+                    (102, 't-2', '摇滚圣徒', 20, 2, '/m/2.m4a'),
+                    (112, 't-12', '屋顶', 120, 12, '/m/12.mp3'),
+                    (114, 't-14', 'Collab', 140, 14, '/m/14.mp3');
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES
+                    (101, 1, 0), (102, 2, 0), (112, 12, 0), (114, 14, 0);
+            """)
+            conn.commit(); conn.close()
+
+            # 1) 默认关闭：不触发自动对齐，也不折叠合体歌手，但统计与预览端点可读出命中清单
+            self.assertFalse(album_align.needs_align(db))
+            self.assertTrue(album_align.needs_align(db, fold_combo=True))
+            st = album_align.get_album_artist_stats(db)
+            self.assertEqual({c["name"] for c in st["combo_artists"]},
+                             {"周杰伦, Hosea, 柯有伦 & 杨瑞代", "周杰伦 (feat. 温岚)", "周杰伦, The Weeknd"})
+            self.assertEqual(album_align.align_album_artists(db, mae._music_write_lock)["folded_albums_count"], 0)
+
+            loader = mae.MusicArtistEnhancer()
+            patch._REGISTRY[mf.LOADER_ID] = loader
+            align_patch = mf.MusicArtistAlign()
+            with mock.patch.object(loader, "_find_music_db", return_value=db):
+                code, prev = align_patch.handle_request("GET", "/combo-preview", {})
+                self.assertEqual(code, 200)
+                self.assertFalse(prev["enabled"])
+                self.assertEqual(prev["total"], 3)
+
+                # 2) 开启子选项后执行净化：精准归并 3 张专辑，保护所有乐队/词边界/单字母，且孤儿 album_artist 不崩溃
+                store.CONFIG.set("fold_combo_album_artists", True)
+                res_apply = align_patch.apply(patch.build_ctx(align_patch, with_backup=False))
+                self.assertTrue(res_apply.ok, res_apply.message)
+                self.assertIn("归并 3 张合体歌手专辑", res_apply.message)
+
+            conn = sqlite3.connect(str(db))
+            names = {r[0] for r in conn.execute("SELECT name FROM artist").fetchall()}
+            for removed in ("周杰伦, Hosea, 柯有伦 & 杨瑞代", "周杰伦 (feat. 温岚)", "周杰伦, The Weeknd"):
+                self.assertNotIn(removed, names)
+            for keep in ("周杰伦", "Earth, Wind & Fire", "Tyler, The Creator", "Tyler", "Simon & Garfunkel",
+                         "Bob Marley", "Bob Marley & The Wailers", "Foo", "Foo Feature", "Foo FTW", "The Weeknd", "M", "M & M"):
+                self.assertIn(keep, names)
+            for aid in (20, 120, 140):
+                self.assertEqual(conn.execute("SELECT artist_id FROM album_artist WHERE album_id=?", (aid,)).fetchall(), [(1,)])
+            conn.close()
+            self.assertFalse(album_align.needs_align(db, fold_combo=True))
+
+            # 3) 完整可逆还原
+            rev = album_align.revert_album_artists(db, mae._music_write_lock)
+            self.assertTrue(rev["ok"], rev)
+            conn = sqlite3.connect(str(db))
+            self.assertIn("周杰伦, Hosea, 柯有伦 & 杨瑞代", {r[0] for r in conn.execute("SELECT name FROM artist").fetchall()})
+            self.assertEqual(conn.execute("SELECT artist_id FROM album_artist WHERE album_id=20").fetchall(), [(2,)])
+            conn.close()
+
+            # 4) 推断补齐 + 折叠遇冲突还原：不静默丢弃 album_artist 日志，冲突解除后可完整删回空
+            db_inf = H.make_music_db(root / "music_combo_inf.db")
+            conn = sqlite3.connect(str(db_inf))
+            conn.executescript("""
+                INSERT INTO artist (id, guid, name) VALUES (1, 'a1', '周杰伦'), (2, 'a2', '周杰伦, Hosea'), (99, 'a99', '第三方');
+                INSERT INTO album (id, guid, name) VALUES (10, 'al10', '范特西'), (20, 'al20', '无AA单曲');
+                INSERT INTO album_artist (album_id, artist_id, artist_order) VALUES (10, 1, 0);
+                INSERT INTO audio_file (id, path) VALUES (1, '/m/1.mp3'), (2, '/m/2.mp3');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id, path) VALUES
+                    (101, 't1', '爱在西元前', 10, 1, '/m/1.mp3'), (102, 't2', '单曲', 20, 2, '/m/2.mp3');
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (101, 1, 0), (102, 2, 0);
+            """)
+            conn.commit(); conn.close()
+            r_inf = album_align.align_album_artists(db_inf, mae._music_write_lock, fold_combo=True)
+            self.assertTrue(r_inf["ok"] and r_inf["folded_albums_count"] == 1)
+            conn = sqlite3.connect(str(db_inf))
+            conn.execute("UPDATE album_artist SET artist_id = 99 WHERE album_id = 20")
+            conn.commit(); conn.close()
+            rev1 = album_align.revert_album_artists(db_inf, mae._music_write_lock)
+            self.assertFalse(rev1["ok"])
+            self.assertEqual(rev1["pending_count"], 2)
+            conn = sqlite3.connect(str(db_inf))
+            conn.execute("UPDATE album_artist SET artist_id = 1 WHERE album_id = 20")
+            conn.commit(); conn.close()
+            rev2 = album_align.revert_album_artists(db_inf, mae._music_write_lock)
+            self.assertTrue(rev2["ok"], rev2)
+            conn = sqlite3.connect(str(db_inf))
+            self.assertEqual(conn.execute("SELECT artist_id FROM album_artist WHERE album_id = 20").fetchall(), [])
+            conn.close()
+
+            # 5) album_artist 含未兼容 NOT NULL 必填列时直接中止并报错
+            db_col = H.make_music_db(root / "music_combo_col.db")
+            conn = sqlite3.connect(str(db_col))
+            conn.executescript("""
+                DROP TABLE album_artist;
+                CREATE TABLE album_artist (album_id INTEGER, artist_id INTEGER, artist_order INTEGER DEFAULT 0, extra_req TEXT NOT NULL);
+                INSERT INTO artist (id, guid, name) VALUES (1, 'a1', '周杰伦'), (2, 'a2', '周杰伦, 费玉清');
+                INSERT INTO album (id, guid, name) VALUES (10, 'al10', '范特西'), (20, 'al20', '千里之外');
+                INSERT INTO album_artist (album_id, artist_id, artist_order, extra_req) VALUES (10, 1, 0, 'x'), (20, 2, 0, 'y');
+            """)
+            conn.commit(); conn.close()
+            with self.assertRaisesRegex(RuntimeError, "album_artist 表存在未兼容的必填列"):
+                album_align.align_album_artists(db_col, mae._music_write_lock, fold_combo=True)
+
 
 if __name__ == "__main__":
     unittest.main()
