@@ -429,6 +429,20 @@ document.addEventListener('click', async (e) => {
         await loadPatches();
       } catch (err) { toast('导入失败：' + err, 'err'); }
     });
+  } else if (act === 'music-import-album-covers' || act === 'music-force-album-covers') {
+    const force = act === 'music-force-album-covers';
+    if (force && !await askConfirm({ title: '重导专辑封面', desc: '忽略当前封面记录，把独占专辑目录内的 Cover.*/cover.*/folder.* 全部重新导入一遍。', list: ['自动跳过多专辑共享目录（如平铺单曲目录）与多目录封面冲突专辑', '不删除仍被单曲引用的原内嵌封面文件，不影响单曲独立封面'], confirmText: '重导专辑封面' })) return;
+    toast(force ? '正在强制重导本地专辑封面...' : '正在扫描独占专辑目录 Cover/cover/folder 封面并导入...', '');
+    await runBtnAction(actBtn, async () => {
+      try {
+        const r = await api('/api/patch-custom/music-artist-cover/scan-import-album-covers', { method: 'POST', body: { force } });
+        if (r.ok && r.data) {
+          const d = r.data, up = d.up_to_date_count || 0, sh = d.shared_dir_skipped_count || 0, cf = d.conflict_count ?? (d.conflicts || []).length, er = (d.errors || []).length;
+          toast(`专辑封面${force ? '重导' : '导入'}完成：更新 ${d.imported_count || 0} 张${up ? `，${up} 张已是最新` : ''}${sh ? `，跳过共享目录 ${sh} 张` : ''}${cf ? `，跳过冲突 ${cf} 张` : ''}${er ? `，异常 ${er} 张` : ''}。`, er ? 'err' : 'ok');
+        } else toast('专辑封面导入未完成：' + (r.error || '未知原因'), 'err');
+        await loadPatches();
+      } catch (err) { toast('专辑封面导入失败：' + err, 'err'); }
+    });
   } else if (act === 'save-feature') {
     const row = actBtn.closest('.feature-row'), body = collectConfigFields(row, 'fk');
     await runBtnAction(actBtn, async () => {

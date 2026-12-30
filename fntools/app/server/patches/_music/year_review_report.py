@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta
-import glob
 import hashlib
 import re
 import sqlite3
@@ -13,7 +12,7 @@ from typing import Any
 
 from clients import image_format
 from core import fs as _fs
-from patches._music.common import connect_ro
+from patches._music.common import connect_ro, discover_cover_base_roots as _discover_cover_base_roots
 from patches._music.year_review_store import YearReviewEventStore, parse_music_ts
 
 _SAFE_GUID = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -24,19 +23,7 @@ _MAX_COVER_BYTES = 8 * 1024 * 1024
 
 def discover_cover_base_roots() -> list[Path]:
     """探测多存储卷飞牛音乐封面根目录（含 album/track/artist 子目录）。"""
-    cands = [
-        *sorted(glob.glob("/vol*/@appmeta/trim.music/cover")),
-        *sorted(glob.glob("/volume*/@appmeta/trim.music/cover")),
-        "/usr/local/apps/@appdata/trim.music/cover",
-        "/var/apps/trim.music/cover",
-    ]
-    roots, seen = [], set()
-    for raw in cands:
-        p = Path(raw)
-        if str(p) not in seen and p.is_dir():
-            seen.add(str(p))
-            roots.append(p)
-    return roots
+    return _discover_cover_base_roots()
 
 
 def _iter_cover_candidates(cover_roots: list[Path], kind: str, guid: str) -> list[Path]:

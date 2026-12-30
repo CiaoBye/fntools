@@ -315,7 +315,51 @@ class ServerHttpAuthTests(unittest.TestCase):
             self.assertNotIn(p, srv.Handler.PUBLIC_API_PATHS)
         self.assertIn("auto_install_updates", store.CONFIG_WHITELIST)
         with H.isolated_env():
-            upd._save_state({"latest_version": "9.9.9", "asset_url": "https://github.com/CiaoBye/fntools/releases/download/v9.9.9/fntools.fpk"})
+            # 异仓缓存应被屏蔽且禁止用于升级
+            upd._save_state({"repo": "other/fork", "latest_version": "9.9.9", "checked_ts": 9e9, "message": "旧仓消息",
+                             "asset_url": "https://github.com/other/fork/releases/download/v9.9.9/fntools.fpk"})
+            st_other = upd.get_status()
+            self.assertEqual(st_other["latest_version"], "")
+            self.assertEqual(st_other["message"], "")
+            with mock.patch.object(upd, "can_self_update", return_value=(True, "")):
+                self.assertFalse(upd.apply_update(trigger="manual")["ok"])
+            # 404 检查失败：友好提示、清除旧仓残留、不推进 checked_ts 且按正常间隔冷却
+            t0 = 1_700_000_000.0
+            with mock.patch.object(upd.time, "time", return_value=t0), \
+                 mock.patch.object(upd, "_fetch_bytes", side_effect=RuntimeError("下载失败：HTTP 404")):
+                r404 = upd.check_for_updates(silent=True)
+                self.assertFalse(r404["ok"])
+                self.assertIn("尚未发布正式 Release", r404["error"])
+                st_404 = upd._load_state()
+                self.assertEqual(st_404.get("checked_ts"), 0.0)
+                self.assertEqual(st_404.get("retry_after_ts"), t0 + upd.CHECK_INTERVAL_SEC)
+                self.assertEqual(r404["latest_version"], "")
+            # 普通临时失败按 1h -> 2h 指数退避，且冷却期内 update_loop 不重复请求
+            upd._save_state({"repo": upd.GITHUB_REPO, "checked_ts": 0.0, "check_fail_count": 0, "retry_after_ts": 0.0})
+            with mock.patch.object(upd.time, "time", return_value=t0), \
+                 mock.patch.object(upd, "_fetch_bytes", side_effect=RuntimeError("网络超时")):
+                upd.check_for_updates(silent=True)
+                self.assertEqual(upd._load_state().get("retry_after_ts"), t0 + upd.ERROR_RETRY_INTERVAL_SEC)
+                upd.check_for_updates(silent=True)
+                self.assertEqual(upd._load_state().get("retry_after_ts"), t0 + upd.ERROR_RETRY_INTERVAL_SEC * 2)
+            stop_ev = threading.Event()
+            with mock.patch.object(upd.time, "time", return_value=t0 + 1800.0), \
+                 mock.patch.object(upd, "check_for_updates") as m_chk:
+                def _stop_after_wait(_interval): stop_ev.set(); return True
+                with mock.patch.object(stop_ev, "wait", side_effect=[False, _stop_after_wait]):
+                    upd.update_loop(stop_ev, initial_delay=0.0, wake_interval=0.01)
+                m_chk.assert_not_called()
+            # 同仓库领先版本判定：展示 is_ahead 但仍遵守 12h 冷却，不绕过 CHECK_INTERVAL_SEC
+            upd._save_state({"repo": upd.GITHUB_REPO, "latest_version": "0.1.0", "checked_ts": t0, "retry_after_ts": 0.0})
+            self.assertTrue(upd.get_status()["is_ahead"])
+            stop_ev2 = threading.Event()
+            with mock.patch.object(upd.time, "time", return_value=t0 + 1800.0), \
+                 mock.patch.object(upd, "check_for_updates") as m_chk2:
+                with mock.patch.object(stop_ev2, "wait", side_effect=[False, True]):
+                    upd.update_loop(stop_ev2, initial_delay=0.0, wake_interval=0.01)
+                m_chk2.assert_not_called()
+            # 正常同仓触发升级
+            upd._save_state({"repo": upd.GITHUB_REPO, "latest_version": "9.9.9", "asset_url": "https://github.com/CiaoBye/fntools/releases/download/v9.9.9/fntools.fpk"})
             with mock.patch.object(upd, "can_self_update", return_value=(True, "")), \
                  mock.patch.object(upd, "_run_apply_worker", side_effect=lambda *_: setattr(upd, "_APPLYING", False)):
                 res = upd.apply_update(trigger="manual")

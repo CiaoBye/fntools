@@ -79,23 +79,35 @@ class FileLock:
     def __init__(self, name: str, *, rank: int | None = None):
         self.name, self.rank, self._thread_lock, self._depth, self._fd = name, rank, threading.RLock(), 0, None
 
-    def __enter__(self):
+    def _acquire(self, *, blocking: bool = True) -> bool:
         reentrant = _check_order(self, self.name, self.rank)
-        self._thread_lock.acquire()
+        if not self._thread_lock.acquire(blocking=blocking):
+            return False
         try:
             if self._depth == 0:
                 env.DATA_ROOT.mkdir(parents=True, exist_ok=True)
                 fd = os.open(env.DATA_ROOT / self.name, os.O_CREAT | os.O_RDWR, 0o600)
-                try: fcntl.flock(fd, fcntl.LOCK_EX)
-                except BaseException: os.close(fd); raise
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                except BlockingIOError:
+                    os.close(fd)
+                    self._thread_lock.release()
+                    return False
+                except BaseException:
+                    os.close(fd)
+                    raise
                 self._fd = fd
             self._depth += 1
             if self._depth == 1 and not reentrant:
                 _push_held(self, self.name, self.rank)
-            return self
+            return True
         except BaseException:
             self._thread_lock.release()
             raise
+
+    def try_acquire(self) -> bool: return self._acquire(blocking=False)
+    def release(self) -> None: self.__exit__(None, None, None)
+    def __enter__(self): self._acquire(blocking=True); return self
 
     def __exit__(self, *exc):
         try:

@@ -13,7 +13,6 @@ import re
 import sqlite3
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -43,9 +42,10 @@ _scan_generation = 0
 SCAN_CACHE_TTL = 60.0
 SCAN_BUSY_MESSAGE = "已有曲库扫描正在进行，请稍候再试"
 HTML_MARKER_START, HTML_MARKER_END = "<!-- FnTools:music-enhancer:start -->", "<!-- FnTools:music-enhancer:end -->"
-_owner_for, _apply_owner = _fs.owner_for, _fs.apply_owner
-COVER_FILENAMES = ["artist.jpg", "artist.png", "artist.jpeg", "artist.webp", "folder.jpg", "cover.jpg"]
+COVER_FILENAMES = ["artist.jpg", "artist.png", "artist.jpeg", "artist.webp"]
 _IMAGE_MAGIC_TYPES = ("image/jpeg", "image/png", "image/webp")
+_is_reg_nofollow, _unlink_reg_nofollow = _music_common.is_reg_nofollow, _music_common.unlink_reg_nofollow
+_ensure_dir_like_parent, _atomic_write_image = _music_common.ensure_dir_like_parent, _music_common.atomic_write_image
 
 
 def _invalidate_scan_cache() -> None:
@@ -82,17 +82,6 @@ def _serialized_music_write(fn):
     return run
 
 
-def _is_reg_nofollow(path: Path) -> bool:
-    try: return stat.S_ISREG(os.lstat(path).st_mode)
-    except OSError: return False
-
-
-def _unlink_reg_nofollow(path: Path) -> bool:
-    if not _is_reg_nofollow(path): return False
-    try: path.unlink(); return True
-    except OSError: return False
-
-
 def make_inject_tag(port: int = 18080, https_port: int = 0) -> str:
     path, https_port = "/api/patch-custom/music-artist-enhancer/script.js?t=", int(https_port or 0)
     https_src = f"'https://'+location.hostname+':{https_port}{path}'+Date.now()" if https_port else "''"
@@ -105,32 +94,6 @@ def make_inject_tag(port: int = 18080, https_port: int = 0) -> str:
         "document.head.appendChild(s);}catch(e){console.error('[FnMusicEnhancer] Loader error:',e);}}();"
     )
     return f"{HTML_MARKER_START}<script>{js_code}</script>{HTML_MARKER_END}"
-
-
-def _ensure_dir_like_parent(directory: Path) -> Path:
-    if not directory.is_dir():
-        owner = _owner_for(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        _apply_owner(directory, owner)
-    return directory
-
-
-def _atomic_write_image(target: Path, data: bytes, mode: int = 0o644) -> None:
-    tmp_path, owner = None, _owner_for(target)
-    try:
-        with tempfile.NamedTemporaryFile(prefix=f".{target.name}.fntools-", dir=target.parent, delete=False) as fp:
-            tmp_path = Path(fp.name)
-            fp.write(data)
-            fp.flush()
-            os.fsync(fp.fileno())
-        _apply_owner(tmp_path, owner)
-        tmp_path.chmod(mode)
-        os.replace(tmp_path, target)
-        tmp_path = None
-        _fs.fsync_dir(target.parent)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 def search_all_sources(keyword: str, platform: str = "all", limit: int = 12, max_results: int = 0) -> list[dict]:
@@ -503,39 +466,7 @@ class MusicArtistEnhancer(Patch):
 
     @classmethod
     def _remove_unreferenced_covers(cls, conn: sqlite3.Connection, cover_root: Path | list[Path], guids) -> list[str]:
-        roots = [cover_root] if isinstance(cover_root, Path) else [Path(r) for r in (cover_root or ()) if r]
-        guids = {g for g in (guids or ()) if g and cls._SAFE_COVER_GUID.fullmatch(str(g))}
-        if not guids or not roots:
-            return []
-        try:
-            ref_tables = [t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                          if "cover_guid" in {r[1] for r in conn.execute(f'PRAGMA table_info("{t.replace(chr(34), chr(34) * 2)}")').fetchall()}]
-        except sqlite3.Error as exc:
-            logger.warning(f"无法读取封面引用表结构，跳过清理：{exc}")
-            return []
-        if "artist" not in ref_tables:
-            return []
-        removed: list[str] = []
-        for guid in sorted(guids):
-            targets = [c for root in roots if (c := root / guid[:2] / guid) and _is_reg_nofollow(c)]
-            if not targets:
-                continue
-            started_tx, is_referenced = False, True
-            try:
-                if not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
-                    started_tx = True
-                is_referenced = any(conn.execute(f'SELECT 1 FROM "{t.replace(chr(34), chr(34) * 2)}" WHERE cover_guid = ? LIMIT 1', (guid,)).fetchone() for t in ref_tables)
-            except sqlite3.Error as exc:
-                logger.warning(f"无法在写锁下确认旧封面引用，跳过清理：{exc}")
-                return removed
-            finally:
-                if started_tx and conn.in_transaction:
-                    try: conn.execute("ROLLBACK")
-                    except sqlite3.Error: pass
-            if not is_referenced and any(_unlink_reg_nofollow(t) for t in targets):
-                removed.append(guid)
-        return removed
+        return _music_common.remove_unreferenced_covers(conn, cover_root, guids, required_table="artist")
 
     def save_artist_cover(self, artist_id: int | None = None, artist_name: str | None = None, artist_guid: str | None = None,
                           image_bytes: bytes | None = None, image_url: str | None = None, save_local: bool = True) -> dict:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,9 +14,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _helpers as H  # noqa: E402
 
-from core import patch, store  # noqa: E402
+from core import locking, patch, store  # noqa: E402
 from patches import music_artist_enhancer as mae, music_auto_refresh as mar, music_features as mf, music_lyrics_refresh as mlr  # noqa: E402
-from patches._music import album_align, album_dedup, metadata_sync  # noqa: E402
+from patches._music import album_align, album_cover, album_dedup, metadata_sync  # noqa: E402
 
 
 def _setup_music_fixture(root: Path) -> tuple[Path, Path, Path]:
@@ -793,6 +795,165 @@ class MusicFullSuiteTests(unittest.TestCase):
                 with mock.patch.object(mae.os, "open", side_effect=_deny_noatime):
                     self.assertTrue(mae.is_valid_image_file(art_jpg))
                 self.assertTrue(called)
+
+    def test_album_cover_import_safety_shared_dir_optin_and_cancellation(self):
+        with H.isolated_env() as root:
+            db = H.make_music_db(root / "music_alb.db")
+            artist_root = root / "cover" / "artist"; artist_root.mkdir(parents=True)
+            # 故意不预建 cover/album，验证首用自动建目录
+            album_root = root / "cover" / "album"
+            web_html = root / "web" / "index.html"; web_html.parent.mkdir(parents=True)
+            web_html.write_text("<!doctype html><html><head></head><body></body></html>", encoding="utf-8")
+
+            def _jpeg(tag: bytes) -> bytes:
+                return H.make_jpeg()[:-2] + tag + b"\xff\xd9"
+
+            # 专辑 1：Cover.jpg（2024 mtime）优先于 folder.jpg 覆盖内嵌，且保护被 track 引用的旧封面不删
+            dir1 = root / "media" / "许嵩" / "单曲合辑"; dir1.mkdir(parents=True)
+            s1 = dir1 / "01.flac"; s1.write_bytes(b"fLaC-1")
+            jpg_local = _jpeg(b"local-cover")
+            local_cov = dir1 / "Cover.jpg"; local_cov.write_bytes(jpg_local)
+            os.utime(local_cov, (1726963200, 1726963200))
+            (dir1 / "folder.jpg").write_bytes(_jpeg(b"folder-fallback"))
+            old_shared_guid = "aa" + "1" * 30
+            old_shared_file = album_root / old_shared_guid[:2] / old_shared_guid
+            old_shared_file.parent.mkdir(parents=True, exist_ok=True)
+            old_shared_file.write_bytes(_jpeg(b"old-embed-shared"))
+
+            # 专辑 2：只有 Folder.PNG，旧封面未被任何 track 引用 → 更新后应自动清理旧封面与缩略图
+            dir2 = root / "media" / "歌手B" / "专辑2"; dir2.mkdir(parents=True)
+            s2 = dir2 / "01.mp3"; s2.write_bytes(b"ID3-2")
+            (dir2 / "Folder.PNG").write_bytes(H.make_png())
+            old_orphan_guid = "bb" + "2" * 30
+            old_orphan_file = album_root / old_orphan_guid[:2] / old_orphan_guid
+            old_orphan_thumb = album_root / old_orphan_guid[:2] / f"{old_orphan_guid}_w600.jpg"
+            old_orphan_file.parent.mkdir(parents=True, exist_ok=True)
+            old_orphan_file.write_bytes(_jpeg(b"old-orphan"))
+            old_orphan_thumb.write_bytes(_jpeg(b"old-thumb"))
+
+            # 专辑 3：单专辑跨双碟目录且封面内容不同 → 冲突跳过
+            dir3a = root / "media" / "合辑" / "Disc1"; dir3a.mkdir(parents=True)
+            dir3b = root / "media" / "合辑" / "Disc2"; dir3b.mkdir(parents=True)
+            s3a = dir3a / "01.flac"; s3a.write_bytes(b"fLaC-3a")
+            s3b = dir3b / "02.flac"; s3b.write_bytes(b"fLaC-3b")
+            (dir3a / "cover.jpg").write_bytes(_jpeg(b"disc1"))
+            (dir3b / "COVER.JPG").write_bytes(_jpeg(b"disc2"))
+
+            # 专辑 4：歌手目录仅有 cover.jpg → 歌手封面不误读，但独占专辑正常导入
+            art_only_dir = root / "media" / "纯专辑歌手"; art_only_dir.mkdir(parents=True)
+            s4 = art_only_dir / "track.flac"; s4.write_bytes(b"fLaC-4")
+            (art_only_dir / "cover.jpg").write_bytes(_jpeg(b"artist-only-album"))
+
+            # 专辑 5 & 6：多专辑共享同一「单曲杂锦」目录，目录内有 cover.jpg → 必须全部跳过防误覆盖
+            shared_dir = root / "media" / "华语单曲"; shared_dir.mkdir(parents=True)
+            s5 = shared_dir / "song5.flac"; s5.write_bytes(b"fLaC-5")
+            s6 = shared_dir / "song6.flac"; s6.write_bytes(b"fLaC-6")
+            (shared_dir / "cover.jpg").write_bytes(_jpeg(b"shared-dir-cover"))
+
+            conn = sqlite3.connect(str(db))
+            conn.executescript(f"""
+                INSERT INTO artist (id, guid, name, cover_guid) VALUES (1, 'a-1', '纯专辑歌手', NULL);
+                INSERT INTO album (id, guid, name, cover_guid, release_year) VALUES
+                    (10, 'al-10', '单曲合辑', '{old_shared_guid}', 2024),
+                    (20, 'al-20', '专辑2', '{old_orphan_guid}', 2025),
+                    (30, 'al-30', '双碟合辑', NULL, 2025),
+                    (40, 'al-40', '纯专辑歌手专辑', NULL, 2025),
+                    (50, 'al-50', '共享目录专辑A', 'keep-orig-50', 2025),
+                    (60, 'al-60', '共享目录专辑B', 'keep-orig-60', 2025);
+                INSERT INTO audio_file (id, path) VALUES
+                    (1, '{s1}'), (2, '{s2}'), (3, '{s3a}'), (4, '{s3b}'), (5, '{s4}'), (6, '{s5}'), (7, '{s6}');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id, path, cover_guid) VALUES
+                    (101, 't-101', '七号公园', 10, 1, '{s1}', '{old_shared_guid}'),
+                    (102, 't-102', '歌2', 20, 2, '{s2}', NULL),
+                    (103, 't-103', '歌3a', 30, 3, '{s3a}', NULL),
+                    (104, 't-104', '歌3b', 30, 4, '{s3b}', NULL),
+                    (105, 't-105', '歌4', 40, 5, '{s4}', NULL),
+                    (106, 't-106', '歌5', 50, 6, '{s5}', NULL),
+                    (107, 't-107', '歌6', 60, 7, '{s6}', NULL);
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES (105, 1, 0);
+            """)
+            conn.commit(); conn.close()
+
+            # 1) 歌手封面候选不再包含 cover.jpg / folder.jpg
+            self.assertNotIn("cover.jpg", mae.COVER_FILENAMES)
+            self.assertNotIn("folder.jpg", mae.COVER_FILENAMES)
+            loader = mae.MusicArtistEnhancer()
+            cover_patch = mf.MusicArtistCover()
+            patch._REGISTRY[mf.LOADER_ID] = loader
+            patch._REGISTRY[mf.COVER_ID] = cover_patch
+
+            with mock.patch.object(loader, "_find_music_db", return_value=db), \
+                 mock.patch.object(loader, "_find_cover_root", return_value=artist_root), \
+                 mock.patch.object(loader, "_find_web_html", return_value=web_html):
+                self.assertEqual(loader.scan_and_import_local_covers(force=True)["imported_count"], 0)
+                self.assertIsNone(sqlite3.connect(str(db)).execute("SELECT cover_guid FROM artist WHERE id=1").fetchone()[0])
+
+                # 2) API 导入：专辑 10/20/40 导入；专辑 30 冲突跳过；专辑 50/60 共享目录跳过且原封面不受影响
+                code, resp = cover_patch.handle_request("POST", "/scan-import-album-covers", {})
+                self.assertEqual(code, 200)
+                self.assertTrue(resp["ok"], resp)
+                d = resp["data"]
+                self.assertEqual(d["imported_count"], 3)
+                self.assertEqual(d["shared_dir_skipped_count"], 2)
+                self.assertEqual(d["conflict_count"], 1)
+                self.assertEqual(d["removed_old_covers"], 1)
+
+                conn = sqlite3.connect(str(db))
+                g10, g20, g50, g60 = [conn.execute("SELECT cover_guid FROM album WHERE id=?", (i,)).fetchone()[0] for i in (10, 20, 50, 60)]
+                t101 = conn.execute("SELECT cover_guid FROM track WHERE id=101").fetchone()[0]
+                conn.close()
+                self.assertNotEqual(g10, old_shared_guid)
+                self.assertEqual(t101, old_shared_guid)
+                self.assertTrue(old_shared_file.is_file(), "旧内嵌封面仍被 track 引用，禁止删除")
+                self.assertFalse(old_orphan_file.exists(), "零引用旧专辑封面应自动清理")
+                self.assertFalse(old_orphan_thumb.exists(), "零引用旧专辑缩略图应一并清理")
+                self.assertEqual((g50, g60), ("keep-orig-50", "keep-orig-60"))
+                written_10 = album_root / g10[:2] / g10
+                self.assertEqual(written_10.read_bytes(), jpg_local)
+                self.assertEqual(written_10.stat().st_mode & 0o777, 0o644)
+
+                # 3) 幂等
+                res2 = album_cover.scan_and_import_album_covers(db, mae._music_write_lock, cover_root=album_root)
+                self.assertEqual(res2["imported_count"], 0)
+                self.assertEqual(res2["up_to_date_count"], 3)
+
+                # 4) 自动刷新默认关闭 sync_local_album_covers，不静默覆盖；显式开启后才自动同步
+                store.set_patch_state(mf.COVER_ID, enabled=True)
+                jpg_updated = _jpeg(b"updated-cover")
+                (dir2 / "Cover.jpg").write_bytes(jpg_updated)
+                watcher = mar.MusicFileWatcher(loader, root / "watch_alb.json", stable_seconds=0, write_lock=mae._music_write_lock)
+                watcher.poll_once("")
+                self.assertEqual(sqlite3.connect(str(db)).execute("SELECT cover_guid FROM album WHERE id=20").fetchone()[0], g20)
+
+                store.update_config({"sync_local_album_covers": True})
+                watcher.poll_once("")
+                g20_new = sqlite3.connect(str(db)).execute("SELECT cover_guid FROM album WHERE id=20").fetchone()[0]
+                self.assertNotEqual(g20_new, g20)
+                self.assertEqual((album_root / g20_new[:2] / g20_new).read_bytes(), jpg_updated)
+
+                # 5) 停用/锁竞争时不阻塞死锁且不写入：主线程持有 OPERATIONS 时后台同步应快速取消退出且不遗留孤儿文件
+                jpg_v3 = _jpeg(b"blocked-by-ops")
+                (dir2 / "Cover.jpg").write_bytes(jpg_v3)
+                before_files = sorted(p.name for p in album_root.rglob("*") if p.is_file())
+                bg_res: dict = {}
+                with locking.OPERATIONS:
+                    t = threading.Thread(target=lambda: bg_res.update(
+                        album_cover.scan_and_import_album_covers(db, mae._music_write_lock, cover_root=album_root, can_write=lambda: True)
+                    ))
+                    t.start(); t.join(timeout=3.0)
+                    self.assertFalse(t.is_alive(), "后台同步在 OPERATIONS 被占用时不得长期阻塞死锁")
+                self.assertTrue(bg_res.get("cancelled"))
+                self.assertEqual(bg_res.get("imported_count"), 0)
+                self.assertEqual(sqlite3.connect(str(db)).execute("SELECT cover_guid FROM album WHERE id=20").fetchone()[0], g20_new)
+                self.assertEqual(sorted(p.name for p in album_root.rglob("*") if p.is_file()), before_files)
+
+                # 6) 无 cover/album 子目录（仅 cover/ 存在）时能自动创建并导入
+                fresh_cover_base = root / "fresh_cover"
+                (fresh_cover_base / "artist").mkdir(parents=True)
+                fresh_album_root = fresh_cover_base / "album"
+                self.assertFalse(fresh_album_root.exists())
+                res_fresh = album_cover.scan_and_import_album_covers(db, mae._music_write_lock, cover_root=fresh_album_root, force=True)
+                self.assertTrue(res_fresh["ok"] and res_fresh["imported_count"] == 3 and fresh_album_root.is_dir())
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ ALLOWED_UPDATE_HOSTS = frozenset({
     "objects.githubusercontent.com", "release-assets.githubusercontent.com", "codeload.github.com",
 })
 CHECK_INTERVAL_SEC = 12 * 3600
+ERROR_RETRY_INTERVAL_SEC = 3600
 MAX_API_BYTES = 512 * 1024
 MAX_FPK_BYTES = 24 * 1024 * 1024
 INSTALL_STALE_SEC = 300
@@ -250,30 +251,41 @@ def _spawn_installer(stage: Path, target_version: str) -> None:
                      start_new_session=True, close_fds=True)
 
 
+def _is_repo_state(st: dict[str, Any]) -> bool:
+    return st.get("repo") == GITHUB_REPO
+
+
 def get_status() -> dict[str, Any]:
     st = _load_state()
     cur = env.APP_VERSION
-    latest = str(st.get("latest_version") or "")
     phase = str(st.get("phase") or "idle")
     target = str(st.get("target_version") or "")
     started_ts = float(st.get("apply_started_ts") or 0.0)
     if phase == "installing" and target and not is_newer_version(target, cur):
-        st = _save_state({"phase": "idle", "message": f"已升级至 v{cur}", "error": "", "target_version": "", "last_upgraded_version": cur})
+        st = _save_state({"repo": GITHUB_REPO, "phase": "idle", "message": f"已升级至 v{cur}", "error": "", "target_version": "", "last_upgraded_version": cur})
         phase = "idle"
     elif phase in ("downloading", "installing") and not _APPLYING and started_ts and (time.time() - started_ts) > INSTALL_STALE_SEC:
         st = _save_state({"phase": "error", "error": "上次升级超时未完成，可重试或查看 upgrade.log"})
         phase = "error"
+    same_repo = _is_repo_state(st)
+    latest = str(st.get("latest_version") or "") if same_repo else ""
     can_up, why_no = can_self_update()
     cfg = _store.CONFIG.all()
     has_up = bool(latest and is_newer_version(latest, cur))
+    is_ahead = bool(latest and is_newer_version(cur, latest))
     return {
-        "ok": True, "current_version": cur, "latest_version": latest, "has_update": has_up,
-        "tag_name": str(st.get("tag_name") or ""), "published_at": str(st.get("published_at") or ""),
-        "release_url": str(st.get("release_url") or f"https://github.com/{GITHUB_REPO}/releases/latest"),
-        "release_notes": str(st.get("release_notes") or ""), "asset_size": int(st.get("asset_size") or 0),
-        "has_asset": bool(st.get("asset_url")), "checked_at": str(st.get("checked_at") or ""),
-        "phase": phase, "target_version": str(st.get("target_version") or ""),
-        "message": str(st.get("message") or ""), "error": str(st.get("error") or ""),
+        "ok": True, "repo": GITHUB_REPO, "current_version": cur, "latest_version": latest,
+        "has_update": has_up, "is_ahead": is_ahead,
+        "tag_name": str(st.get("tag_name") or "") if same_repo else "",
+        "published_at": str(st.get("published_at") or "") if same_repo else "",
+        "release_url": (str(st.get("release_url") or "") if same_repo else "") or f"https://github.com/{GITHUB_REPO}/releases/latest",
+        "release_notes": str(st.get("release_notes") or "") if same_repo else "",
+        "asset_size": int(st.get("asset_size") or 0) if same_repo else 0,
+        "has_asset": bool(same_repo and st.get("asset_url")),
+        "checked_at": str(st.get("checked_at") or "") if same_repo else "",
+        "phase": phase, "target_version": str(st.get("target_version") or "") if (same_repo or phase in ("downloading", "installing")) else "",
+        "message": str(st.get("message") or "") if (same_repo or phase != "idle") else "",
+        "error": str(st.get("error") or "") if (same_repo or phase == "error") else "",
         "can_self_update": can_up, "self_update_reason": why_no,
         "auto_check_updates": bool(cfg.get("auto_check_updates", True)),
         "auto_install_updates": bool(cfg.get("auto_install_updates", False)),
@@ -286,12 +298,28 @@ def check_for_updates(*, silent: bool = False) -> dict[str, Any]:
         raw = _fetch_bytes(RELEASE_API_URL, max_bytes=MAX_API_BYTES, timeout=15.0, accept="application/vnd.github+json")
         info = parse_release_payload(json.loads(raw.decode("utf-8")))
     except Exception as exc:
-        msg = f"检查更新失败：{http_ipv4.sanitize_error_text(exc)}"
+        err_txt = http_ipv4.sanitize_error_text(exc)
+        is_404 = "HTTP 404" in err_txt
+        msg = f"仓库 {GITHUB_REPO} 尚未发布正式 Release" if is_404 else f"检查更新失败：{err_txt}"
         if not silent:
             _log.warn(msg, tag="update")
-        _save_state({"checked_at": now_str, "checked_ts": time.time(), "error": msg})
+        now_ts = time.time()
+        st_cur = _load_state()
+        same_repo = _is_repo_state(st_cur)
+        fail_count = (int(st_cur.get("check_fail_count") or 0) + 1) if same_repo else 1
+        retry_delay = CHECK_INTERVAL_SEC if is_404 else min(ERROR_RETRY_INTERVAL_SEC * (2 ** min(fail_count - 1, 4)), CHECK_INTERVAL_SEC)
+        patch: dict[str, Any] = {
+            "repo": GITHUB_REPO, "checked_at": now_str, "error": msg,
+            "check_fail_count": fail_count, "retry_after_ts": now_ts + retry_delay,
+        }
+        if not same_repo:
+            patch.update({"latest_version": "", "tag_name": "", "published_at": "", "release_url": "",
+                          "release_notes": "", "asset_url": "", "asset_size": 0, "asset_digest": "",
+                          "sha256_url": "", "checked_ts": 0.0})
+        _save_state(patch)
         return {**get_status(), "ok": False, "error": msg}
-    patch: dict[str, Any] = {**info, "checked_at": now_str, "checked_ts": time.time(), "error": ""}
+    patch = {**info, "repo": GITHUB_REPO, "checked_at": now_str, "checked_ts": time.time(),
+             "error": "", "check_fail_count": 0, "retry_after_ts": 0.0}
     if _load_state().get("phase") == "error":
         patch["phase"] = "idle"
     _save_state(patch)
@@ -346,6 +374,8 @@ def apply_update(*, trigger: str = "manual") -> dict[str, Any]:
         if _APPLYING:
             return {**get_status(), "ok": False, "error": "升级任务已在运行中"}
         st = _load_state()
+        if not _is_repo_state(st):
+            return {**get_status(), "ok": False, "error": "更新源已变更，请先检查更新"}
         latest = str(st.get("latest_version") or "")
         if not latest or not is_newer_version(latest):
             return {**get_status(), "ok": False, "error": "当前已是最新版本，请先检查更新"}
@@ -366,7 +396,10 @@ def update_loop(stop: threading.Event | None = None, *, initial_delay: float = 6
             cfg = _store.CONFIG.all()
             if cfg.get("auto_check_updates", True):
                 st = _load_state()
-                if time.time() - float(st.get("checked_ts") or 0.0) >= CHECK_INTERVAL_SEC:
+                same_repo, now_ts = _is_repo_state(st), time.time()
+                retry_after = float(st.get("retry_after_ts") or 0.0) if same_repo else 0.0
+                stale = (not same_repo) or (now_ts - float(st.get("checked_ts") or 0.0) >= CHECK_INTERVAL_SEC)
+                if stale and now_ts >= retry_after:
                     res = check_for_updates(silent=True)
                     if res.get("ok") and res.get("has_update") and cfg.get("auto_install_updates", False):
                         latest = str(res.get("latest_version") or "")

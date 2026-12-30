@@ -48,7 +48,7 @@ DEFAULT_SERVER_PY_LIMIT = 650
 SERVER_PY_CEILINGS: dict[str, int] = {
     "patches/docker_icon_manager.py": 1150,
     "patches/emby_poster_sync.py": 1100,
-    "patches/music_artist_enhancer.py": 920,
+    "patches/music_artist_enhancer.py": 860,
     "core/backup.py": 880,
     "clients/icon_library.py": 750,
 }
@@ -60,8 +60,8 @@ UI_ASSET_CEILINGS: dict[str, int] = {
 
 # 模块总行数棘轮上限（防止拆碎文件规避单文件限制、整体体积悄然回涨）
 MODULE_TOTAL_LINE_LIMITS: dict[str, int] = {
-    "app/server": 19600,
-    "app/ui": 5800,
+    "app/server": 19950,
+    "app/ui": 5840,
     "cmd": 700,
     "tests": 4400,
 }

@@ -24,7 +24,7 @@ const CONFIG_PATCH_DEPS = {
   image_types: ['emby-poster-sync'], poll_interval: ['emby-poster-sync'], library_cover_interval: ['library-cover-sync'],
   filter_crew: ['hide-no-avatar-actors'], tmdb_token: ['poster-search-all-langs'], tmdb_proxy_url: ['poster-search-all-langs'],
   fanart_token: ['poster-search-all-langs'], fanart_proxy_url: ['poster-search-all-langs'], poster_proxy_url: ['poster-search-all-langs'],
-  inject_web_button: ['music-artist-cover'], save_local_artist_jpg: ['music-artist-cover'],
+  inject_web_button: ['music-artist-cover'], save_local_artist_jpg: ['music-artist-cover'], sync_local_album_covers: ['music-artist-cover'],
   music_auto_refresh_interval: ['music-auto-refresh'], icon_local_dir: ['docker-icon-manager'], icon_cache_dir: ['docker-icon-manager'],
 };
 
@@ -46,11 +46,17 @@ const FEATURE_UI = {
   'music-artist-cover': {
     icon: 'portrait',
     primary: (p) => { const n = p.status?.details?.stats?.has_local || 0; return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面` } : null; },
-    ops: [{ act: 'music-import-local', label: '导入本地封面' }, { act: 'music-force-refresh', label: '重导本地封面' }, { act: 'music-open-web', label: '打开飞牛音乐' }],
+    ops: [
+      { act: 'music-import-local', label: '导入歌手封面' }, { act: 'music-force-refresh', label: '重导歌手封面' },
+      { act: 'music-import-album-covers', label: '导入专辑封面' }, { act: 'music-force-album-covers', label: '重导专辑封面' },
+      { act: 'music-open-web', label: '打开飞牛音乐' },
+    ],
     settings: [
       { k: 'inject_web_button', label: '歌手页换封面按钮', type: 'bool', on: '显示', off: '不显示' },
       { k: 'save_local_artist_jpg', label: '在线换图写回 artist.jpg', type: 'bool', on: '写回歌手目录', off: '只写飞牛封面库' },
+      { k: 'sync_local_album_covers', label: '自动刷新时同步专辑封面', type: 'bool', on: '自动同步（仅独占目录）', off: '仅手动导入' },
     ],
+    note: '歌手封面仅读取 artist.*（避免误读 cover.jpg）；专辑封面按内容哈希优先导入独占专辑目录的 Cover.*/cover.*/folder.*（自动跳过多专辑共享目录与冲突目录）。',
   },
   'music-metadata-sync': {
     icon: 'tag', primary: { act: 'music-metadata-drift', label: '检测差异' },
