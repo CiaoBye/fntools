@@ -315,7 +315,23 @@ class ServerHttpAuthTests(unittest.TestCase):
             self.assertNotIn(p, srv.Handler.PUBLIC_API_PATHS)
         self.assertIn("auto_install_updates", store.CONFIG_WHITELIST)
         with H.isolated_env():
-            upd._save_state({"latest_version": "9.9.9", "asset_url": "https://github.com/CiaoBye/fntools/releases/download/v9.9.9/fntools.fpk"})
+            # 异仓缓存应被屏蔽且禁止用于升级
+            upd._save_state({"repo": "other/fork", "latest_version": "9.9.9", "checked_ts": 9e9,
+                             "asset_url": "https://github.com/other/fork/releases/download/v9.9.9/fntools.fpk"})
+            self.assertEqual(upd.get_status()["latest_version"], "")
+            with mock.patch.object(upd, "can_self_update", return_value=(True, "")):
+                self.assertFalse(upd.apply_update(trigger="manual")["ok"])
+            # 404 检查失败：友好提示、清除旧仓库残留且不推进 checked_ts
+            with mock.patch.object(upd, "_fetch_bytes", side_effect=RuntimeError("下载失败：HTTP 404")):
+                r404 = upd.check_for_updates(silent=True)
+                self.assertFalse(r404["ok"])
+                self.assertIn("尚未发布正式 Release", r404["error"])
+                self.assertEqual(upd._load_state().get("checked_ts"), 0.0)
+                self.assertEqual(r404["latest_version"], "")
+            # 同仓库版本领先判定与正常触发升级
+            upd._save_state({"repo": upd.GITHUB_REPO, "latest_version": "0.1.0", "checked_ts": 123.0})
+            self.assertTrue(upd.get_status()["is_ahead"])
+            upd._save_state({"repo": upd.GITHUB_REPO, "latest_version": "9.9.9", "asset_url": "https://github.com/CiaoBye/fntools/releases/download/v9.9.9/fntools.fpk"})
             with mock.patch.object(upd, "can_self_update", return_value=(True, "")), \
                  mock.patch.object(upd, "_run_apply_worker", side_effect=lambda *_: setattr(upd, "_APPLYING", False)):
                 res = upd.apply_update(trigger="manual")

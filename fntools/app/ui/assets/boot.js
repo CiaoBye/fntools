@@ -142,7 +142,8 @@ function renderUpdateStatus(st) {
   badge.textContent = busy ? '升级中…' : st.has_update ? `新版本 v${st.latest_version}` : (st.latest_version ? '已是最新' : '未检查');
   if (desc) {
     const bits = [`当前 v${st.current_version}`];
-    if (st.latest_version) bits.push(`最新 v${st.latest_version}`);
+    if (st.latest_version) bits.push(st.is_ahead ? `高于远端最新 v${st.latest_version}` : `最新 v${st.latest_version}`);
+    else if (st.repo) bits.push(`来源 ${st.repo}`);
     if (st.checked_at) bits.push(`检查于 ${st.checked_at}`);
     desc.textContent = bits.join(' · ');
   }
