@@ -71,11 +71,11 @@ const FEATURE_UI = {
     icon: 'users', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
     primary: (p) => {
       const a = p.status?.details?.align;
-      return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0)
+      return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0 || (a?.combo_artists_count || 0) > 0)
         ? { act: 'music-align-now', label: '立即再净化' } : null;
     },
     ops: [{ act: 'music-align-now', label: '立即增量净化' }],
-    note: '开启后自动持续净化新入库曲目，关闭按记录还原；切换前会再次确认。',
+    note: '开启后自动持续净化新入库曲目，并将「主歌手, 合作者 & 合作者」等合体歌手归并到已存在的主歌手名下（保留 Earth, Wind & Fire 等乐队名），关闭按记录还原。',
   },
   'music-year-review': {
     icon: 'music', primary: { act: 'music-year-review-open', label: '打开年度总结' },

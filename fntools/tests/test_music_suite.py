@@ -955,6 +955,78 @@ class MusicFullSuiteTests(unittest.TestCase):
                 res_fresh = album_cover.scan_and_import_album_covers(db, mae._music_write_lock, cover_root=fresh_album_root, force=True)
                 self.assertTrue(res_fresh["ok"] and res_fresh["imported_count"] == 3 and fresh_album_root.is_dir())
 
+    def test_combo_album_artist_fold_preserves_bands_and_reverts_cleanly(self):
+        with H.isolated_env() as root:
+            db = H.make_music_db(root / "music_combo.db")
+            conn = sqlite3.connect(str(db))
+            conn.executescript("""
+                INSERT INTO artist (id, guid, name) VALUES
+                    (1, 'a-jay', '周杰伦'),
+                    (2, 'a-combo', '周杰伦, Hosea, 柯有伦 & 杨瑞代'),
+                    (3, 'a-ewf', 'Earth, Wind & Fire'),
+                    (4, 'a-tyler', 'Tyler, The Creator'),
+                    (5, 'a-tyler-solo', 'Tyler'),
+                    (6, 'a-sg', 'Simon & Garfunkel');
+                INSERT INTO album (id, guid, name, release_year) VALUES
+                    (10, 'al-fan', '范特西', 2001),
+                    (20, 'al-rock', '摇滚圣徒 - Single', 2026),
+                    (30, 'al-ewf', 'September', 1978),
+                    (40, 'al-tyler', 'IGOR', 2019),
+                    (50, 'al-tyler-solo', 'Other', 2020),
+                    (60, 'al-sg', 'Bridge', 1970);
+                INSERT INTO album_artist (album_id, artist_id, artist_order) VALUES
+                    (10, 1, 0),
+                    (20, 2, 0),
+                    (30, 3, 0),
+                    (40, 4, 0),
+                    (50, 5, 0),
+                    (60, 6, 0);
+                INSERT INTO audio_file (id, path) VALUES
+                    (1, '/m/1.mp3'), (2, '/m/2.m4a'), (3, '/m/3.mp3'), (4, '/m/4.mp3'), (5, '/m/5.mp3'), (6, '/m/6.mp3');
+                INSERT INTO track (id, guid, title, album_id, audio_file_id, path) VALUES
+                    (101, 't-1', '爱在西元前', 10, 1, '/m/1.mp3'),
+                    (102, 't-2', '摇滚圣徒', 20, 2, '/m/2.m4a'),
+                    (103, 't-3', 'September', 30, 3, '/m/3.mp3'),
+                    (104, 't-4', 'EARFQUAKE', 40, 4, '/m/4.mp3'),
+                    (105, 't-5', 'Solo', 50, 5, '/m/5.mp3'),
+                    (106, 't-6', 'Bridge', 60, 6, '/m/6.mp3');
+                INSERT INTO track_artist (track_id, artist_id, artist_order) VALUES
+                    (101, 1, 0), (102, 2, 0), (103, 3, 0), (104, 4, 0), (105, 5, 0), (106, 6, 0);
+            """)
+            conn.commit(); conn.close()
+
+            self.assertTrue(album_align.needs_align(db))
+            st = album_align.get_album_artist_stats(db)
+            self.assertEqual(st["combo_artists_count"], 1)
+
+            res = album_align.align_album_artists(db, mae._music_write_lock)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["folded_albums_count"], 1)
+            self.assertEqual(res["aligned_tracks_count"], 1)
+            self.assertEqual(res["removed_artists_count"], 1)
+            self.assertEqual(res["removed_artists"][0]["name"], "周杰伦, Hosea, 柯有伦 & 杨瑞代")
+
+            conn = sqlite3.connect(str(db))
+            artist_names = {r[0] for r in conn.execute("SELECT name FROM artist").fetchall()}
+            self.assertNotIn("周杰伦, Hosea, 柯有伦 & 杨瑞代", artist_names)
+            for keep in ("周杰伦", "Earth, Wind & Fire", "Tyler, The Creator", "Tyler", "Simon & Garfunkel"):
+                self.assertIn(keep, artist_names)
+            self.assertEqual(conn.execute("SELECT artist_id FROM album_artist WHERE album_id=20").fetchall(), [(1,)])
+            self.assertEqual(conn.execute("SELECT artist_id FROM track_artist WHERE track_id=102").fetchall(), [(1,)])
+            conn.close()
+
+            # 幂等：再次检查无需再对齐
+            self.assertFalse(album_align.needs_align(db))
+
+            # 完整可逆还原：关闭后原合体歌手、album_artist 与 track_artist 全部恢复
+            rev = album_align.revert_album_artists(db, mae._music_write_lock)
+            self.assertTrue(rev["ok"], rev)
+            conn = sqlite3.connect(str(db))
+            self.assertIn("周杰伦, Hosea, 柯有伦 & 杨瑞代", {r[0] for r in conn.execute("SELECT name FROM artist").fetchall()})
+            self.assertEqual(conn.execute("SELECT artist_id FROM album_artist WHERE album_id=20").fetchall(), [(2,)])
+            self.assertEqual(conn.execute("SELECT artist_id FROM track_artist WHERE track_id=102").fetchall(), [(2,)])
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

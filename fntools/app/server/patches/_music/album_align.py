@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ from core import backup as _backup
 from patches._music.common import connect_ro, connect_rw
 
 logger = logging.getLogger("FnTools.MusicArtistEnhancer")
+_COMBO_SEP_RE = re.compile(r"\s*(?:[,，、&＆×]|(?i:\bfeat\.?|\bft\.?|\bwith\b))\s*")
+_COMMA_THE_RE = re.compile(r",\s*the\b", re.IGNORECASE)
 
 
 def align_journal_status(db_path: Path | None) -> tuple[bool, bool]:
@@ -33,6 +36,52 @@ def _aa_pairs(rows: list[dict] | None) -> list[tuple[int, int, int]]:
 def _table_columns(cur: sqlite3.Cursor, table: str) -> dict[str, dict[str, Any]]:
     return {r[1]: {"type": str(r[2] or "").upper(), "notnull": int(r[3] or 0), "default": r[4], "pk": int(r[5] or 0)}
             for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _combo_artist_map(cur: sqlite3.Cursor) -> dict[int, int]:
+    """识别形如「周杰伦, Hosea, 柯有伦 & 杨瑞代」且首位主歌手已独立存在于 album_artist 的合体歌手。"""
+    rows = cur.execute("""
+        SELECT a.id, a.name, COUNT(DISTINCT aa.album_id) AS alb_cnt
+        FROM artist a JOIN album_artist aa ON aa.artist_id = a.id
+        GROUP BY a.id, a.name
+    """).fetchall()
+    if not rows:
+        return {}
+    canonical: dict[str, tuple[int, int]] = {}
+    for aid, name, cnt in rows:
+        key = str(name or "").strip().lower()
+        if not key:
+            continue
+        prev = canonical.get(key)
+        if prev is None or (int(cnt), -int(aid)) > (prev[0], -prev[1]):
+            canonical[key] = (int(cnt), int(aid))
+    primary_by_name = {k: v[1] for k, v in canonical.items()}
+    direct: dict[int, int] = {}
+    for aid, name, _ in rows:
+        raw = str(name or "").strip()
+        if not raw or _COMMA_THE_RE.search(raw):
+            continue
+        parts = [p.strip() for p in _COMBO_SEP_RE.split(raw) if p.strip()]
+        if len(parts) < 2:
+            continue
+        target_id = primary_by_name.get(parts[0].lower())
+        if target_id is not None and target_id != int(aid):
+            direct[int(aid)] = target_id
+    resolved: dict[int, int] = {}
+    for cid, tgt in direct.items():
+        seen, cur_tgt = {cid}, tgt
+        for _ in range(5):
+            if cur_tgt in seen:
+                cur_tgt = cid
+                break
+            seen.add(cur_tgt)
+            nxt = direct.get(cur_tgt)
+            if nxt is None:
+                break
+            cur_tgt = nxt
+        if cur_tgt != cid:
+            resolved[cid] = cur_tgt
+    return resolved
 
 
 def _pending_tracks_count(cur: sqlite3.Cursor) -> int:
@@ -60,14 +109,14 @@ def needs_align(db_path: Path | None) -> bool:
     try:
         with closing(connect_ro(db_path, timeout=5.0)) as conn:
             cur = conn.cursor()
-            return _pending_tracks_count(cur) > 0 or _inferable_single_artist_albums(cur) > 0
+            return _pending_tracks_count(cur) > 0 or _inferable_single_artist_albums(cur) > 0 or bool(_combo_artist_map(cur))
     except sqlite3.Error:
         return False
 
 
 def get_album_artist_stats(db_path: Path | None) -> dict:
     empty = {"total_artists": 0, "album_artists_count": 0, "guest_artists_count": 0,
-             "pending_tracks_count": 0, "has_backup": False, "guest_artists": []}
+             "combo_artists_count": 0, "pending_tracks_count": 0, "has_backup": False, "guest_artists": []}
     if not db_path or not db_path.is_file():
         return empty
     try:
@@ -77,13 +126,15 @@ def get_album_artist_stats(db_path: Path | None) -> dict:
             has_backup = bool(cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('_fntools_align_journal', '_fntools_backup_track_artist') LIMIT 1").fetchone())
             album_cnt = cur.execute("SELECT COUNT(DISTINCT artist_id) FROM album_artist").fetchone()[0]
             pending_tracks = _pending_tracks_count(cur)
+            combo_cnt = len(_combo_artist_map(cur))
             guests = [{"id": r[0], "name": r[1], "track_count": r[2]} for r in cur.execute("""
                 SELECT a.id, a.name, COUNT(ta.track_id) as track_count FROM artist a
                 LEFT JOIN track_artist ta ON a.id = ta.artist_id
                 WHERE a.id NOT IN (SELECT DISTINCT artist_id FROM album_artist)
                 GROUP BY a.id, a.name ORDER BY track_count DESC, a.name ASC""").fetchall()]
             return {"total_artists": total, "album_artists_count": album_cnt, "guest_artists_count": len(guests),
-                    "pending_tracks_count": pending_tracks, "has_backup": has_backup, "guest_artists": guests}
+                    "combo_artists_count": combo_cnt, "pending_tracks_count": pending_tracks,
+                    "has_backup": has_backup, "guest_artists": guests}
     except Exception as e:
         logger.warning(f"获取专辑艺术家统计异常: {e}")
         return {**empty, "error": str(e)}
@@ -102,12 +153,12 @@ def insert_db_row(cur: sqlite3.Cursor, table: str, row: dict, *, omit_cols: set[
     cur.execute(f"INSERT INTO {table} ({quoted}) VALUES ({', '.join('?' for _ in names)})", tuple(row[n] for n in names))
 
 
-def _insert_track_artist_row(cur: sqlite3.Cursor, row: dict) -> None:
-    cols = _table_columns(cur, "track_artist")
+def _insert_assoc_row(cur: sqlite3.Cursor, table: str, row: dict) -> None:
+    cols = _table_columns(cur, table)
     omit = {c for c in ("created_at", "updated_at") if c in cols and cols[c]["default"] is not None}
     if "id" in cols and cols["id"]["pk"] == 1:
         omit.add("id")
-    insert_db_row(cur, "track_artist", row, omit_cols=omit)
+    insert_db_row(cur, table, row, omit_cols=omit)
 
 
 def record_journal(cur: sqlite3.Cursor, kind: str, key: str, before: Any, after: Any) -> None:
@@ -117,7 +168,7 @@ def record_journal(cur: sqlite3.Cursor, kind: str, key: str, before: Any, after:
                     (kind, key, json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False)))
         return
     merged_before = json.loads(existing[0])
-    if kind == "track_artist" and isinstance(merged_before, dict) and isinstance(before, dict):
+    if kind in ("track_artist", "album_artist_fold") and isinstance(merged_before, dict) and isinstance(before, dict):
         identities = dict(merged_before.get("artist_identities") or {})
         for ak, av in (before.get("artist_identities") or {}).items():
             identities.setdefault(ak, av)
@@ -159,6 +210,45 @@ def align_album_artists(db_path: Path | None, write_lock: Any, *, incremental: b
             return _align_album_artists_tx(cur, incremental=incremental)
 
 
+def _fold_combo_album_artists(cur: sqlite3.Cursor, detached_ids: set[int]) -> int:
+    fold_map = _combo_artist_map(cur)
+    if not fold_map:
+        return 0
+    placeholders = ",".join("?" for _ in fold_map)
+    album_ids = [r[0] for r in cur.execute(
+        f"SELECT DISTINCT album_id FROM album_artist WHERE artist_id IN ({placeholders}) ORDER BY album_id",
+        tuple(sorted(fold_map)),
+    ).fetchall()]
+    folded = 0
+    for aid in album_ids:
+        before = db_rows(cur, "album_artist", "WHERE album_id = ?", (aid,))
+        merged: dict[int, int] = {}
+        for row in before:
+            orig_id = int(row["artist_id"])
+            tgt_id = fold_map.get(orig_id, orig_id)
+            ord_val = int(row.get("artist_order") or 0)
+            if tgt_id not in merged or ord_val < merged[tgt_id]:
+                merged[tgt_id] = ord_val
+            if tgt_id != orig_id:
+                detached_ids.add(orig_id)
+        expected_pairs = sorted(merged.items(), key=lambda p: (p[1], p[0]))
+        if sorted((int(r["artist_id"]), int(r.get("artist_order") or 0)) for r in before) == expected_pairs:
+            continue
+        album_identity = row_identity(db_rows(cur, "album", "WHERE id = ?", (aid,))[0])
+        identities = {str(x): row_identity(db_rows(cur, "artist", "WHERE id = ?", (x,))[0])
+                      for x in sorted({int(r["artist_id"]) for r in before} | {x for x, _ in expected_pairs})}
+        cur.execute("DELETE FROM album_artist WHERE album_id = ?", (aid,))
+        for artist_id, order in expected_pairs:
+            cur.execute("INSERT INTO album_artist (album_id, artist_id, artist_order) VALUES (?, ?, ?)", (aid, artist_id, order))
+        after = db_rows(cur, "album_artist", "WHERE album_id = ?", (aid,))
+        if [(int(r["artist_id"]), int(r.get("artist_order") or 0)) for r in sorted(after, key=lambda r: (r["artist_order"], r["artist_id"]))] != expected_pairs:
+            raise RuntimeError(f"专辑 {aid} 艺术家折叠写入校验失败，已整笔回滚")
+        record_journal(cur, "album_artist_fold", str(aid),
+                       {"rows": before, "album_identity": album_identity, "artist_identities": identities}, after)
+        folded += 1
+    return folded
+
+
 def _align_album_artists_tx(cur: sqlite3.Cursor, *, incremental: bool = True) -> dict:
     had_journal = bool(cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name = '_fntools_align_journal' LIMIT 1").fetchone())
     if had_journal and not incremental:
@@ -178,6 +268,9 @@ def _align_album_artists_tx(cur: sqlite3.Cursor, *, incremental: bool = True) ->
                 "track_identities": [row_identity(r) for r in db_rows(cur, "track", "WHERE album_id = ?", (aid,))],
             }, added)
 
+    aligned_count, detached_ids = 0, set()
+    folded_albums = _fold_combo_album_artists(cur, detached_ids)
+
     tracks_to_align = cur.execute("""
         SELECT t.id, a.id FROM track t JOIN album a ON t.album_id = a.id
         WHERE EXISTS (SELECT 1 FROM album_artist aa WHERE aa.album_id = a.id) AND (
@@ -195,7 +288,6 @@ def _align_album_artists_tx(cur: sqlite3.Cursor, *, incremental: bool = True) ->
     if extra := [r[1] for r in ta_cols if r[1] not in required_ta and int(r[3] or 0) == 1 and r[4] is None and int(r[5] or 0) == 0]:
         raise RuntimeError(f"track_artist 表存在未兼容的必填列（{', '.join(extra)}），已中止净化")
 
-    aligned_count, detached_ids = 0, set()
     for tid, aid in tracks_to_align:
         if not (target_artists := album_artists_map.get(aid)):
             continue
@@ -227,6 +319,7 @@ def _align_album_artists_tx(cur: sqlite3.Cursor, *, incremental: bool = True) ->
     if not had_journal and cur.execute("SELECT COUNT(*) FROM _fntools_align_journal").fetchone()[0] == 0:
         cur.execute("DROP TABLE _fntools_align_journal")
     return {"ok": True, "incremental": had_journal, "aligned_tracks_count": aligned_count,
+            "folded_albums_count": folded_albums,
             "removed_artists_count": len(removed_artists), "removed_artists": removed_artists,
             "total_artists_now": cur.execute("SELECT COUNT(*) FROM artist").fetchone()[0]}
 
@@ -252,7 +345,7 @@ def revert_album_artists(db_path: Path | None, write_lock: Any, *, force: bool =
                    for r in cur.execute("SELECT kind, row_key, before_json, after_json FROM _fntools_align_journal").fetchall()]
         restored, obsolete, skipped, unresolved = 0, 0, [], set()
         orig_artists = {int(k): row_identity(b) for kind, k, b, _ in entries if kind == "artist"}
-        for kind in ("artist", "track_artist", "album_artist"):
+        for kind in ("artist", "track_artist", "album_artist_fold", "album_artist"):
             for entry_kind, key, before, after in entries:
                 if entry_kind != kind:
                     continue
@@ -291,9 +384,37 @@ def revert_album_artists(db_path: Path | None, write_lock: Any, *, force: bool =
                                     raise ValueError(f"关联歌手 {aid} 已不存在")
                             cur.execute("DELETE FROM track_artist WHERE track_id = ?", (int(key),))
                             for row in before_rows:
-                                _insert_track_artist_row(cur, row)
+                                _insert_assoc_row(cur, "track_artist", row)
                         else:
                             raise ValueError("曲目歌手关联在对齐后又被修改")
+                    elif kind == "album_artist_fold":
+                        album_id = int(key)
+                        if not cur.execute("SELECT 1 FROM album WHERE id = ?", (album_id,)).fetchone():
+                            obsolete += 1
+                            cur.execute("DELETE FROM _fntools_align_journal WHERE kind = ? AND row_key = ?", (kind, key))
+                            cur.execute("RELEASE SAVEPOINT fntools_revert_row")
+                            continue
+                        require_identity(cur, "album", before["album_identity"])
+                        artist_identities = before.get("artist_identities") or {}
+                        before_rows = before["rows"]
+                        current = db_rows(cur, "album_artist", "WHERE album_id = ?", (album_id,))
+                        cur_pairs, after_pairs, before_pairs = _aa_pairs(current), _aa_pairs(after), _aa_pairs(before_rows)
+                        if cur_pairs == before_pairs:
+                            pass
+                        elif cur_pairs == after_pairs:
+                            for row in before_rows:
+                                aid = row["artist_id"]
+                                if aid in unresolved:
+                                    raise ValueError("关联歌手还原尚未完成")
+                                if identity := (artist_identities.get(str(aid)) or orig_artists.get(aid)):
+                                    require_identity(cur, "artist", identity)
+                                elif not cur.execute("SELECT 1 FROM artist WHERE id = ?", (aid,)).fetchone():
+                                    raise ValueError(f"关联歌手 {aid} 已不存在")
+                            cur.execute("DELETE FROM album_artist WHERE album_id = ?", (album_id,))
+                            for row in before_rows:
+                                _insert_assoc_row(cur, "album_artist", row)
+                        else:
+                            raise ValueError("专辑艺术家关联在折叠后又被修改")
                     else:
                         album_id, artist_id = (int(p) for p in key.split(":"))
                         if not cur.execute("SELECT 1 FROM album WHERE id = ?", (album_id,)).fetchone():
