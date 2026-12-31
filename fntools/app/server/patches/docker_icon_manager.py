@@ -286,7 +286,7 @@ class DockerIconManager(Patch):
         if writable and overridden:
             note = f"{len(overridden)} 个图标已被系统覆盖，可重新应用"
         cur_slugs = {i["slug"] for i in images}
-        cur_cnames = {c.get("name") for c in containers if c.get("name")}
+        cur_cnames = {c.name for c in containers if getattr(c, "name", "")}
         active_assigned = sum(1 for s in assignments if s in cur_slugs)
         active_c = sum(1 for c in container_assignments if c in cur_cnames)
         summary = f"{len(images)} 个镜像（已换 {active_assigned}）· {len(containers)} 个容器"

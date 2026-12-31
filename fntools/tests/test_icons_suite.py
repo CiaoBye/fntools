@@ -171,11 +171,22 @@ class IconLibraryAndCodecTests(unittest.TestCase):
                 self.assertEqual(len(ctrs), 1)
                 self.assertEqual([(p["private_port"], p["public_port"]) for p in ctrs[0].ports], [(80, 8080), (443, 0), (0, 9000)])
 
-            # 三个图标补丁元数据与 check 正常
+            # 三个图标补丁元数据与 check 正常（含 ContainerInfo 活跃计数口径防回归）
             for cls, grp in ((docker_icon_manager.DockerIconManager, "docker"), (compose_icons.ComposeIcons, "docker"), (fnos_app_icons.FnosAppIcons, "docker")):
                 p = cls()
                 self.assertEqual(p.meta.group, grp)
                 self.assertIsInstance(p.check(patch.build_ctx(p, with_backup=False)), patch.PatchStatus)
+            mgr_chk = docker_icon_manager.DockerIconManager()
+            fake_sock = mock.Mock(); fake_sock.exists.return_value = True
+            with mock.patch.object(docker_icon_manager, "DOCKER_SOCKET", fake_sock), \
+                 mock.patch.object(mgr_chk, "_docker", return_value=mock.Mock(list_images=lambda: [{"slug": "nginx"}])), \
+                 mock.patch.object(mgr_chk, "_containers", return_value=ctrs), \
+                 mock.patch.object(mgr_chk, "_assignments", return_value={"nginx": {}, "stale-img": {}}), \
+                 mock.patch.object(mgr_chk, "_container_assignments", return_value={"web": {}, "stale-ctr": {}}), \
+                 mock.patch.object(mgr_chk, "_icon_state", return_value={"overridden": False}), \
+                 mock.patch.object(docker_icon_manager, "_probe_writable", return_value=True):
+                st_chk = mgr_chk.check(patch.build_ctx(mgr_chk, with_backup=False))
+                self.assertEqual(st_chk.message, "1 个镜像（已换 1）· 1 个容器（独立 1）")
 
             # M3: Docker 拓扑不可用时延后不提交；独占转共享迁移若旧镜像还原失败返回 False
             from patches._icons import auto_detect
