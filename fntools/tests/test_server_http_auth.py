@@ -349,9 +349,13 @@ class ServerHttpAuthTests(unittest.TestCase):
                 with mock.patch.object(stop_ev, "wait", side_effect=[False, _stop_after_wait]):
                     upd.update_loop(stop_ev, initial_delay=0.0, wake_interval=0.01)
                 m_chk.assert_not_called()
-            # 同仓库领先版本判定：展示 is_ahead 但仍遵守 12h 冷却，不绕过 CHECK_INTERVAL_SEC
-            upd._save_state({"repo": upd.GITHUB_REPO, "latest_version": "0.1.0", "checked_ts": t0, "retry_after_ts": 0.0})
-            self.assertTrue(upd.get_status()["is_ahead"])
+            # 同仓库领先版本判定：展示 is_ahead 但仍遵守 12h 冷却，不绕过 CHECK_INTERVAL_SEC；且屏蔽旧版残留升级提示
+            upd._save_state({"repo": upd.GITHUB_REPO, "latest_version": "0.1.0", "checked_ts": t0, "retry_after_ts": 0.0, "phase": "idle", "message": "已升级至 v0.10.11", "last_upgraded_version": "0.10.11"})
+            st_ahead = upd.get_status()
+            self.assertTrue(st_ahead["is_ahead"])
+            self.assertEqual(st_ahead["message"], "")
+            upd._save_state({"repo": upd.GITHUB_REPO, "phase": "idle", "message": f"已升级至 v{upd.env.APP_VERSION}", "last_upgraded_version": upd.env.APP_VERSION})
+            self.assertEqual(upd.get_status()["message"], f"已升级至 v{upd.env.APP_VERSION}")
             stop_ev2 = threading.Event()
             with mock.patch.object(upd.time, "time", return_value=t0 + 1800.0), \
                  mock.patch.object(upd, "check_for_updates") as m_chk2:

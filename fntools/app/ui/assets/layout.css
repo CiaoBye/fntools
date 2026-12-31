@@ -11,7 +11,7 @@ main > section:not(.hidden) { animation: view-in .22s var(--ease-out); }
 .card { padding: 18px 20px; margin-bottom: 16px; }
 .card h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
 .card h2 .icon { font-size: 18px; }
-.patch-desc { color: var(--fg2); font-size: 13px; line-height: 1.6; margin-bottom: 4px; flex-grow: 1; }
+.patch-desc { color: var(--fg2); font-size: 13px; line-height: 1.6; margin: 0; }
 .fn-drawer-scrim { position: fixed; inset: 0; z-index: 999; display: flex; justify-content: flex-end; background: var(--scrim); backdrop-filter: blur(12px) saturate(130%); -webkit-backdrop-filter: blur(12px) saturate(130%); animation: fn-fade .16s ease-out; }
 .state-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--fg3); }
 .state-dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-subtle); }

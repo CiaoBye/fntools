@@ -127,6 +127,12 @@ $('#boot-retry').onclick = () => {
   boot();
 };
 
+function formatReleaseNotesHtml(raw) {
+  const inline = (s) => esc(s).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const items = String(raw || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !/^#{1,6}\s*/.test(l)).map(l => l.replace(/^[-*•]\s+/, ''));
+  return items.length ? `<ul>${items.map(l => `<li>${inline(l)}</li>`).join('')}</ul>` : '';
+}
+
 function renderUpdateStatus(st) {
   if (!st) return;
   lastUpdateStatus = st;
@@ -148,8 +154,9 @@ function renderUpdateStatus(st) {
     desc.textContent = bits.join(' · ');
   }
   if (notes) {
-    notes.classList.toggle('hidden', !st.release_notes);
-    notes.textContent = st.release_notes || '';
+    const html = st.has_update && st.release_notes ? formatReleaseNotesHtml(st.release_notes) : '';
+    notes.classList.toggle('hidden', !html);
+    notes.innerHTML = html;
   }
   if (link) {
     const safeUrl = st.release_url && safeRemoteImageUrl(st.release_url);
@@ -163,8 +170,11 @@ function renderUpdateStatus(st) {
     applyBtn.title = !st.can_self_update ? (st.self_update_reason || '') : (!st.has_asset ? '该版本未附带安装包' : '');
   }
   if (msg) {
-    msg.className = 'test-result' + (st.error ? ' err' : (st.message ? ' ok' : ''));
-    msg.textContent = st.error || st.message || (!st.can_self_update && st.has_update ? st.self_update_reason : '');
+    const rawMsg = st.message || '', stale = st.phase === 'idle' && /^已升级至\s+v([\d.]+)/.exec(rawMsg);
+    const cleanMsg = stale && stale[1] !== st.current_version ? '' : rawMsg;
+    const text = st.error || cleanMsg || (!st.can_self_update && st.has_update ? st.self_update_reason : '');
+    msg.className = 'test-result' + (st.error ? ' err' : (text ? ' ok' : ''));
+    msg.textContent = text;
   }
   if (busy && st.target_version) watchUpgradeProgress(st.target_version);
 }
@@ -239,7 +249,7 @@ function syncThemeControl() {
   if (btn) {
     const toLight = eff === 'dark';
     btn.innerHTML = icon(toLight ? 'sun' : 'moon', 16);
-    btn.title = toLight ? '切换为浅色外观' : '切换为深色外观';
+    btn.title = toLight ? '切换为日间模式' : '切换为夜间模式';
     btn.setAttribute('aria-label', btn.title);
   }
   document.querySelectorAll('#theme-seg [data-theme-opt]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.themeOpt === mode)));

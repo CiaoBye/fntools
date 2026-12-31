@@ -273,6 +273,11 @@ def get_status() -> dict[str, Any]:
     cfg = _store.CONFIG.all()
     has_up = bool(latest and is_newer_version(latest, cur))
     is_ahead = bool(latest and is_newer_version(cur, latest))
+    raw_msg = str(st.get("message") or "") if (same_repo or phase != "idle") else ""
+    if phase == "idle" and raw_msg.startswith("已升级至 v"):
+        last_up = str(st.get("last_upgraded_version") or "")
+        if (last_up and last_up != cur) or raw_msg != f"已升级至 v{cur}":
+            raw_msg = ""
     return {
         "ok": True, "repo": GITHUB_REPO, "current_version": cur, "latest_version": latest,
         "has_update": has_up, "is_ahead": is_ahead,
@@ -284,7 +289,7 @@ def get_status() -> dict[str, Any]:
         "has_asset": bool(same_repo and st.get("asset_url")),
         "checked_at": str(st.get("checked_at") or "") if same_repo else "",
         "phase": phase, "target_version": str(st.get("target_version") or "") if (same_repo or phase in ("downloading", "installing")) else "",
-        "message": str(st.get("message") or "") if (same_repo or phase != "idle") else "",
+        "message": raw_msg,
         "error": str(st.get("error") or "") if (same_repo or phase == "error") else "",
         "can_self_update": can_up, "self_update_reason": why_no,
         "auto_check_updates": bool(cfg.get("auto_check_updates", True)),

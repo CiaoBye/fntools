@@ -12,22 +12,25 @@ function renderOverview(opts = {}) {
   const seq = ++overviewSeq, vis = visiblePatches(), enabled = vis.filter(patchEnabled), broken = vis.filter(p => rowState(p) === 'error');
   $('#ov-sub').textContent = broken.length
     ? `${enabled.length} 项已开启 · ${broken.length} 项需处理`
-    : (enabled.length ? `已开启 ${enabled.length} 项功能，全部运行正常` : '尚未开启功能，可随时按需启用');
+    : (enabled.length ? `已开启 ${enabled.length} 项功能` : '尚未开启功能，可随时按需启用');
   const alerts = broken.map(p => `<div class="ov-alert">${icon('alert', 18)}<b>${esc(FEATURE_UI[p.meta.id]?.title || p.meta.name)} · 需处理</b><span>${esc(patchStatusText(p))}</span><button class="btn btn-sm" data-nav="logs">查看日志</button>${canReapply(p) ? `<button class="btn btn-sm primary" data-act="reapply" data-id="${esc(p.meta.id)}">预演并重新应用</button>` : `<button class="btn btn-sm primary" data-patch-open="${esc(p.meta.id)}" data-nav="group:${esc(patchGroupOf(p))}">去处理</button>`}</div>`).join('');
   const banner = broken.length || enabled.length ? '' : '<div class="recommend-banner"><span>还没有开启任何功能，推荐功能均可随时关闭并无损还原。</span><button class="btn btn-sm primary" data-act="enable-recommended">开启推荐功能</button></div>';
   const quick = enabled.filter(p => p.status?.enabled && p.status?.available).map(p => {
     const ui = FEATURE_UI[p.meta.id] || {}, pr = typeof ui.primary === 'function' ? ui.primary(p) : ui.primary;
-    return pr && !pr.act.endsWith('manage') && !pr.act.endsWith('open-web')
-      ? `<button class="btn btn-sm" data-act="${esc(pr.act)}" data-id="${esc(p.meta.id)}">${esc(ui.short || ui.title || p.meta.name)} · ${esc(pr.shortLabel || pr.label)}</button>` : '';
+    if (!pr || pr.act.endsWith('manage') || pr.act.endsWith('open-web')) return '';
+    const toneAttr = ui.tone ? ` data-tone="${esc(ui.tone)}"` : '';
+    return `<button type="button" class="ov-quick-item" data-act="${esc(pr.act)}" data-id="${esc(p.meta.id)}"><span class="feature-icon feature-icon--sm"${toneAttr}>${icon(ui.icon, 16)}</span><span class="ov-quick-item__text"><strong>${esc(pr.shortLabel || pr.label)}</strong><span>${esc(ui.short || ui.title || p.meta.name)}</span></span><span class="ov-quick-item__arrow">${icon('chevronRight', 15)}</span></button>`;
   }).join('');
   const embyOn = Boolean(CONFIG.emby_url && CONFIG.emby_token_set) || PATCHES.some(p => ['emby-poster-sync', 'library-cover-sync'].includes(p.meta.id) && patchEnabled(p));
   const embyKey = `${CONFIG.emby_url || ''}|${Boolean(CONFIG.emby_token_set)}`;
   const cachedEmby = embyOn && !opts.probeEmby && embyStatusCache && embyStatusCache.key === embyKey && (Date.now() - embyStatusCache.at) < 60000;
   const groupFoot = NAV.map(g => `${g.label} ${groupItems(g.id).filter(patchEnabled).length}/${groupItems(g.id).length}`).join(' · ');
-  const kpi = (label, id, value, ic, extra = '', foot = '') => `<div class="ov-kpi"><span class="ov-kpi__label">${icon(ic, 15)}${label}</span><span class="ov-kpi__value" id="${id}">${value}</span>${extra}<span class="ov-kpi__foot" id="${id}-foot">${foot}</span></div>`;
+  const kpi = (label, id, value, ic, extra = '', foot = '', act = '') => `<div class="ov-kpi"><div class="ov-kpi__head"><span class="ov-kpi__label">${icon(ic, 15)}${label}</span>${act}</div><span class="ov-kpi__value" id="${id}">${value}</span>${extra}<span class="ov-kpi__foot" id="${id}-foot">${foot}</span></div>`;
   const prog = vis.length ? `<progress class="ov-progress" value="${enabled.length}" max="${vis.length}"></progress>` : '';
   const embyInitFoot = !embyOn ? '在设置中连接 Emby' : (cachedEmby ? (embyStatusCache.ok ? '连接正常，同步就绪' : '连接异常，请检查设置') : '正在探测服务状态…');
-  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check', prog, esc(groupFoot))}${kpi('Emby 服务', 'ov-emby', embyOn ? (cachedEmby ? (embyStatusCache.ok ? '在线' : '离线') : '检测中…') : '未配置', 'film', '', embyInitFoot)}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield', '', '自动快照保护中')}</div><div class="ov-actions"><div class="ov-section-head"><span class="ov-section-label">常用操作</span><button type="button" class="btn btn-sm ghost" data-nav="backups">管理备份</button></div>${quick ? `<div class="ov-actions__list">${quick}</div>` : ''}</div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3><button type="button" class="btn btn-sm ghost" data-nav="logs">全部日志</button></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
+  const sideCard = quick ? `<section class="panel"><div class="ov-panel__head"><h3 class="ov-title">常用操作</h3></div><div class="ov-quick-list">${quick}</div></section>` : '';
+  const bkLink = '<button type="button" class="ov-kpi__link" data-nav="backups">管理</button>';
+  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check', prog, esc(groupFoot))}${kpi('Emby 服务', 'ov-emby', embyOn ? (cachedEmby ? (embyStatusCache.ok ? '在线' : '离线') : '检测中…') : '未配置', 'film', '', embyInitFoot)}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield', '', '自动快照保护中', bkLink)}</div><div class="ov-workspace${quick ? '' : ' is-single'}">${sideCard}<section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3><button type="button" class="btn btn-sm ghost" data-nav="logs">全部日志</button></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section></div>`;
   const live = () => seq === overviewSeq && currentView === 'home';
   const setKpi = (id, text, cls, title = '', foot = '') => {
     const el = live() && $(id);
@@ -82,6 +85,7 @@ async function loadPatches(prefetched = null) {
   else if (currentView === 'group:docker') renderIconsPage({ refreshActiveTab: false });
   else if (currentView.startsWith('group:')) renderPatchGroup();
   else if (currentView === 'home') renderOverview();
+  refreshOpenFeatureDrawer();
 }
 
 function syncSecretInput(el) {
@@ -96,6 +100,7 @@ function syncSecretInput(el) {
 
 function renderConfigForm() {
   setConfigDirty(false);
+  document.querySelectorAll('#tab-config [data-instant-cfg]').forEach(el => { el.checked = configEnabled(el.dataset.instantCfg); });
   document.querySelectorAll('#tab-config [data-k]').forEach(el => {
     const k = el.dataset.k;
     if (SECRET_FIELDS.has(k)) { syncSecretInput(el); return; }
@@ -129,25 +134,24 @@ function backupStatus(b) {
   if (b.reverted || b.phase === 'reverted') return '<span class="badge off">已回滚</span>';
   if (b.phase === 'rollback-pending') return '<span class="badge warn">回滚未完成</span>';
   if (b.phase === 'pending') return '<span class="badge warn">应用未完成</span>';
-  return b.applied ? '<span class="badge ok">已应用</span>' : '<span class="badge warn">未完成</span>';
+  return b.applied ? '<span class="badge ok">生效中</span>' : '<span class="badge warn">未完成</span>';
 }
 
 async function loadBackups() {
   const seq = ++backupsReqSeq, body = $('#backup-body');
   let res;
   try { res = await api('/api/backups'); } catch (err) {
-    if (seq === backupsReqSeq && body) body.innerHTML = `<tr><td colspan="6"><div class="empty-state"><b>加载备份失败</b>${esc(err?.message || '请稍后重试')}</div></td></tr>`;
+    if (seq === backupsReqSeq && body) body.innerHTML = `<div class="panel"><div class="empty-state"><b>加载备份失败</b>${esc(err?.message || '请稍后重试')}</div></div>`;
     return;
   }
   if (seq !== backupsReqSeq) return;
+  const list = res.backups || [];
+  if (!list.length) { body.innerHTML = '<div class="panel"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></div>'; return; }
   const nameOf = (id) => !id ? '未知（已损坏）' : (id === 'music-artist-enhancer' ? '飞牛音乐网页入口（随音乐功能启停）' : ((PATCHES.find(p => p.meta.id === id)?.meta.name) || id));
-  const rows = (res.backups || []).map(b => `<tr>
-    <td class="muted nowrap cell-mono" data-label="编号" title="${esc(b.backup_id)}">${esc(String(b.backup_id).split('-').pop())}</td>
-    <td data-label="功能"><b>${esc(nameOf(b.patch_id))}</b></td><td class="muted nowrap" data-label="创建时间">${esc(b.created_at || '—')}</td>
-    <td class="nowrap" data-label="项数">${esc(b.items)} 项</td><td class="nowrap" data-label="状态">${backupStatus(b)}</td>
-    <td class="nowrap" data-label="操作"><div class="cell-actions">${b.reverted || b.phase === 'corrupt' ? '' : `<button class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-in-use="${esc(b.in_use_by)}" data-applied="true" title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：建议先停用或回滚，点击可二次确认强制删除">强制删除</button>` : `<button class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></td>
-  </tr>`).join('');
-  body.innerHTML = rows || '<tr><td colspan="6"><div class="empty-state"><b>还没有备份记录</b>每次启用功能前，工具箱都会先自动快照，之后可在这里预演并还原。</div></td></tr>';
+  const rowHtml = (b) => `<div class="bk-row"><div class="bk-row__main"><div class="bk-row__title"><span>${esc(nameOf(b.patch_id))}</span>${backupStatus(b)}</div><div class="bk-row__meta" title="快照编号：${esc(b.backup_id)}">${esc(b.created_at || '—')} · ${esc(b.items)} 项文件快照</div></div><div class="bk-row__actions">${b.reverted || b.phase === 'corrupt' ? '' : `<button type="button" class="btn btn-sm" data-rb="${esc(b.backup_id)}">预演回滚</button>`}${b.in_use_by ? `<button type="button" class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-in-use="${esc(b.in_use_by)}" data-applied="true" title="${esc(nameOf(b.in_use_by))} 当前生效的恢复点：建议先停用或回滚，点击可二次确认强制删除">强制删除</button>` : `<button type="button" class="btn btn-sm ghost" data-del-backup="${esc(b.backup_id)}" data-applied="${Boolean(!b.reverted)}" title="删除此备份记录">删除</button>`}</div></div>`;
+  const active = list.filter(b => b.applied && !b.reverted && b.phase !== 'corrupt'), history = list.filter(b => !(b.applied && !b.reverted && b.phase !== 'corrupt'));
+  const groupHtml = (title, items) => items.length ? `<div class="bk-group"><div class="bk-group__head"><span>${title}</span><span class="badge off">${items.length}</span></div><div class="panel">${items.map(rowHtml).join('')}</div></div>` : '';
+  body.innerHTML = groupHtml('当前生效快照', active) + groupHtml('历史记录', history);
 }
 
 async function loadLogs() {
@@ -162,19 +166,25 @@ async function loadLogs() {
 const LOG_RE = /^\[([\d\-: ]+)\]\s*\[(\w+)\]\s*(?:\[([^\]]+)\])?\s*([\s\S]*)$/;
 
 function renderLogs(lines) {
-  const view = $('#log-view');
-  if (!lines.length) { view.innerHTML = '<div class="log-empty">暂无日志</div>'; return; }
+  const view = $('#log-view'), counts = { '': lines.length, ERROR: 0, WARNING: 0, INFO: 0 };
   const filter = (view.dataset.filter || '').toUpperCase(), q = (view.dataset.q || '').trim().toLowerCase(), rows = [];
   for (const raw of lines) {
     const m = LOG_RE.exec(String(raw).trim());
     let time = '', level = 'INFO', tag = '', msg = String(raw);
     if (m) { time = m[1]; level = (m[2] || 'INFO').toUpperCase(); tag = m[3] || ''; msg = m[4] || ''; }
     const kind = level === 'WARN' ? 'WARNING' : level;
+    if (kind in counts) counts[kind] += 1;
     if (filter && kind !== filter) continue;
     if (q && !String(raw).toLowerCase().includes(q)) continue;
     const cls = ({ ERROR: 'err', WARNING: 'warn', INFO: 'info', DEBUG: 'dbg' })[kind] || 'dbg';
     rows.push(`<div class="log-row ${cls}"><span class="log-time" title="${esc(time)}">${esc(time.slice(11) || time)}</span><span class="log-lv">${esc(kind === 'WARNING' ? 'WARN' : kind)}</span><span class="log-msg">${tag ? '<span class="log-tag">' + esc(tag) + '</span>' : ''}${markKeyword(highlightLog(esc(msg)), q)}</span></div>`);
   }
+  const labels = { '': '全部', ERROR: '错误', WARNING: '警告', INFO: '信息' };
+  document.querySelectorAll('#log-filters .log-chip').forEach(btn => {
+    const lv = btn.dataset.level || '';
+    btn.innerHTML = `${labels[lv] || lv}<span class="log-chip__n">${counts[lv] ?? 0}</span>`;
+  });
+  if (!lines.length) { view.innerHTML = '<div class="log-empty">暂无日志</div>'; return; }
   view.innerHTML = rows.join('') || `<div class="log-empty">${filter && q ? '当前筛选条件下没有匹配的日志' : filter ? `最近 300 行内没有 ${esc(filter)} 级别日志` : '没有包含该关键词的日志'}</div>`;
   view.scrollTop = 0;
 }
@@ -201,16 +211,13 @@ async function loadEnv() {
 
 function setConfigDirty(dirty) {
   configDirty = Boolean(dirty);
-  const hint = $('#save-hint');
-  if (!hint) return;
-  hint.classList.toggle('is-dirty', configDirty);
-  hint.textContent = configDirty ? '有未保存的修改' : '暂无未保存修改';
+  $('#settings-save-bar')?.classList.toggle('hidden', !configDirty);
 }
 window.addEventListener('beforeunload', (e) => { if (configDirty) { e.preventDefault(); e.returnValue = ''; } });
 
 document.addEventListener('input', (e) => {
-  if (e.target.closest('#tab-config')) setConfigDirty(true);
-  if (e.target.matches?.('#patch-list [data-fk]')) e.target.dataset.draft = '1';
+  if (e.target.closest('#tab-config [data-k]')) setConfigDirty(true);
+  if (e.target.matches?.('.fn-feature-drawer [data-fk]')) { e.target.dataset.draft = '1'; setDrawerDirty(e.target.closest('.fn-feature-drawer'), true); }
   const input = e.target.closest('input[data-k], input[data-fk]');
   if (input && SECRET_FIELDS.has(input.dataset.k || input.dataset.fk) && input.value !== '') delete input.dataset.cleared;
 });
@@ -225,7 +232,10 @@ document.addEventListener('click', async (e) => {
   if (clearSecretBtn) {
     const input = clearSecretBtn.closest('.secret-input-wrap')?.querySelector('input');
     if (input) {
-      input.value = ''; input.dataset.cleared = '1'; input.dataset.draft = '1'; setConfigDirty(true);
+      input.value = ''; input.dataset.cleared = '1'; input.dataset.draft = '1';
+      if (input.closest('#tab-config')) setConfigDirty(true);
+      const dr = input.closest('.fn-feature-drawer');
+      if (dr) setDrawerDirty(dr, true);
       input.placeholder = '已标记清除，保存后生效'; clearSecretBtn.classList.add('hidden'); input.focus();
     }
     return;
@@ -239,25 +249,18 @@ document.addEventListener('click', async (e) => {
       if (!leave) return;
       renderConfigForm();
     }
+    closeFeatureDrawer();
     const patchOpen = navBtn.dataset.patchOpen;
     if (patchOpen) {
-      openRows.add(patchOpen);
       const tab = ({ 'docker-icon-manager': 'images', 'compose-icons': 'compose', 'fnos-app-icons': 'apps' })[patchOpen];
       if (tab) { openIconWorkbench(tab).catch(() => {}); return; }
+      navigate(targetView); openFeatureDrawer(patchOpen); return;
     }
     navigate(targetView); return;
   }
   const head = e.target.closest('.feature-head');
-  if (head && (e.target.closest('[data-expand]') || !e.target.closest('button, label, input, select, a'))) {
-    const row = head.closest('.feature-row'), id = row.dataset.feature, isOpen = openRows.has(id);
-    if (isOpen) { openRows.delete(id); row.classList.remove('is-open'); row.querySelector('.feature-detail')?.remove(); }
-    else {
-      openRows.add(id); row.classList.add('is-open');
-      const p = PATCHES.find(x => x.meta.id === id);
-      if (p) { const ui = FEATURE_UI[id] || {}, st = p.status || {}; row.insertAdjacentHTML('beforeend', featureDetail(p, ui, Boolean(st.available) && (!ui.needsEnabled || st.enabled))); }
-    }
-    const chevron = row.querySelector('[data-expand]'), pName = PATCHES.find(x => x.meta.id === id)?.meta.name || '';
-    if (chevron) { chevron.setAttribute('aria-expanded', String(!isOpen)); chevron.setAttribute('aria-label', `${!isOpen ? '收起' : '展开'}${pName}`); }
+  if (head && (e.target.closest('[data-open-drawer]') || !e.target.closest('button, label, input, select, a'))) {
+    openFeatureDrawer(head.closest('.feature-row').dataset.feature);
     return;
   }
   const recBtn = e.target.closest('[data-act="enable-recommended"], #btn-enable-recommended');
@@ -453,20 +456,25 @@ document.addEventListener('click', async (e) => {
         await loadPatches();
       } catch (err) { toast('专辑封面导入失败：' + err, 'err'); }
     });
+  } else if (act === 'discard-feature') {
+    const panel = actBtn.closest('.fn-feature-drawer');
+    panel?.querySelectorAll('[data-fk]').forEach(el => { delete el.dataset.draft; });
+    refreshOpenFeatureDrawer();
   } else if (act === 'save-feature') {
-    const row = actBtn.closest('.feature-row'), body = collectConfigFields(row, 'fk');
+    const panel = actBtn.closest('.fn-feature-drawer'), body = collectConfigFields(panel, 'fk');
     await runBtnAction(actBtn, async () => {
       try {
         const r = await api('/api/config', { method: 'POST', body });
         if (!r.ok) throw new Error(r.error || '保存失败');
         CONFIG = r.config || { ...CONFIG, ...body };
-        row.querySelectorAll('[data-secret]').forEach(syncSecretInput);
-        row.querySelectorAll('[data-fk]').forEach(el => { delete el.dataset.draft; });
+        panel.querySelectorAll('[data-secret]').forEach(syncSecretInput);
+        panel.querySelectorAll('[data-fk]').forEach(el => { delete el.dataset.draft; });
+        setDrawerDirty(panel, false);
         if (PATCHES.find(x => x.meta.id === pid)?.status?.enabled) {
           const res = await api(`/api/patches/${pid}/enable`, { method: 'POST', body: {} });
           if (!res.ok) throw new Error(res.message || '重新应用失败');
         }
-        toast('设置已保存', 'ok'); await loadPatches();
+        toast('参数已保存', 'ok'); await loadPatches();
       } catch (err) { toast('保存失败：' + (err.message || err), 'err'); }
     });
   } else if (act === 'music-open-web') {
@@ -493,7 +501,8 @@ function musicWebOrigin() {
 }
 
 document.addEventListener('change', async (e) => {
-  if (e.target.matches?.('#patch-list [data-fk]')) e.target.dataset.draft = '1';
+  if (e.target.matches?.('[data-instant-cfg]')) { saveInstantConfig(e.target); return; }
+  if (e.target.matches?.('.fn-feature-drawer [data-fk]')) { e.target.dataset.draft = '1'; setDrawerDirty(e.target.closest('.fn-feature-drawer'), true); }
   const toggle = e.target.closest('[data-act="toggle"]');
   if (!toggle) return;
   const pid = toggle.dataset.id, wantEnable = toggle.checked, confirmRule = FEATURE_UI[pid]?.confirmToggle;
@@ -557,6 +566,7 @@ $('#refresh').onclick = async () => {
   } catch (err) { toast('刷新失败：' + err.message, 'err'); } finally { btn.disabled = false; btn.classList.remove('is-spinning'); }
 };
 
+$('#discard-config').onclick = () => { renderConfigForm(); toast('已放弃未保存的修改'); };
 $('#save-config').onclick = async () => {
   const btn = $('#save-config'), label = btn.querySelector('span') || btn, original = label.textContent;
   btn.disabled = true; label.textContent = '正在保存…';

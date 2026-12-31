@@ -13,8 +13,7 @@ const visiblePatches = () => PATCHES.filter(p => !p.meta.hidden);
 let NAV = [];
 const VIEW_KEY = 'fntools.view';
 let currentView = (() => { try { return localStorage.getItem(VIEW_KEY) || 'home'; } catch (_) { return 'home'; } })();
-const openRows = new Set();
-let pendingRowFocus = null;
+let activeDrawerPatchId = null, activeDrawerClose = null;
 const groupItems = (id) => visiblePatches().filter(p => patchGroupOf(p) === id || (id === 'other' && !NAV_GROUPS.some(g => g.id === patchGroupOf(p))));
 
 const SECRET_FIELDS = new Set(['emby_token', 'media_token', 'tmdb_token', 'fanart_token', 'webhook_token']);
@@ -29,7 +28,7 @@ const CONFIG_PATCH_DEPS = {
 };
 
 const FEATURE_UI = {
-  'hide-no-avatar-actors': { icon: 'userX', tone: 'indigo', settings: [{ k: 'filter_crew', label: '无头像的幕后人员', type: 'bool', on: '同时隐藏', off: '保留（只隐藏演员）' }] },
+  'hide-no-avatar-actors': { icon: 'userX', tone: 'indigo', settings: [{ k: 'filter_crew', label: '同时隐藏无头像幕后人员', desc: '开启后同步隐藏导演、编剧等；关闭则仅隐藏演员', type: 'bool' }] },
   'emby-poster-sync': {
     icon: 'refresh', tone: 'blue', title: 'Emby 海报同步', short: 'Emby 海报', needsEnabled: true, primary: { act: 'poll', label: '扫描变更' },
     ops: [{ act: 'poll', label: '扫描变更' }, { act: 'poll-force', label: '全量重新同步' }, { act: 'diagnose', label: '匹配诊断' }, { act: 'poster-exceptions', label: '同步异常清单', readOnly: true }, { act: 'poster-unlock', label: '解除海报锁定' }],
@@ -52,9 +51,9 @@ const FEATURE_UI = {
       { act: 'music-open-web', label: '打开飞牛音乐' },
     ],
     settings: [
-      { k: 'inject_web_button', label: '歌手页换封面按钮', type: 'bool', on: '显示', off: '不显示' },
-      { k: 'save_local_artist_jpg', label: '在线换图写回 artist.jpg', type: 'bool', on: '写回歌手目录', off: '只写飞牛封面库' },
-      { k: 'sync_local_album_covers', label: '自动刷新时同步专辑封面', type: 'bool', on: '自动同步（仅独占目录）', off: '仅手动导入' },
+      { k: 'inject_web_button', label: '歌手页显示换封面按钮', desc: '在飞牛音乐歌手详情页注入在线换图入口', type: 'bool' },
+      { k: 'save_local_artist_jpg', label: '在线换图写回 artist.jpg', desc: '关闭时仅写入飞牛封面库，不改动音乐目录', type: 'bool' },
+      { k: 'sync_local_album_covers', label: '自动刷新时同步专辑封面', desc: '仅处理独占专辑目录，自动跳过共享目录', type: 'bool' },
     ],
     note: '歌手封面仅识别 artist.*，不会误读专辑封面；专辑封面优先导入独占目录的 cover / folder 图片，自动跳过共享目录。',
   },
@@ -75,7 +74,7 @@ const FEATURE_UI = {
         ? { act: 'music-align-now', label: '立即再净化' } : null;
     },
     ops: [{ act: 'music-align-now', label: '立即增量净化' }, { act: 'music-combo-preview', label: '预览合体歌手归并', readOnly: true }],
-    settings: [{ k: 'fold_combo_album_artists', label: '合体专辑艺术家归并', type: 'bool', on: '归并到首位主歌手', off: '保留原样（默认）' }],
+    settings: [{ k: 'fold_combo_album_artists', label: '合体专辑艺术家归并', desc: '将合体名归并到首位主歌手，自动保护常见乐队名', type: 'bool' }],
     note: '默认仅净化合唱客串歌手；开启合体归并前可先预览清单（自动保护乐队名），关闭总开关即可完整还原。',
   },
   'docker-icon-manager': {
@@ -129,12 +128,13 @@ function rowState(p) {
   return st.healthy === false ? 'error' : 'on';
 }
 
+function settingSwitchRow(f, pid = '') {
+  const on = configEnabled(f.k), patchAttr = pid ? ` data-instant-patch="${esc(pid)}"` : '';
+  return `<div class="setting-switch-row"><div class="setting-switch-row__text"><strong>${esc(f.label)}</strong>${f.desc ? `<span>${esc(f.desc)}</span>` : ''}</div><label class="switch" title="${esc(f.label)}"><input type="checkbox" data-instant-cfg="${esc(f.k)}"${patchAttr} aria-label="${esc(f.label)}"${on ? ' checked' : ''}><span class="slider"></span></label></div>`;
+}
+
 function settingField(f) {
   const v = CONFIG[f.k], label = `<span>${esc(f.label)}</span>`;
-  if (f.type === 'bool') {
-    const on = v === true || v === 'true';
-    return `<label class="f">${label}<select data-fk="${esc(f.k)}" data-bool="1"><option value="true"${on ? ' selected' : ''}>${esc(f.on)}</option><option value="false"${on ? '' : ' selected'}>${esc(f.off)}</option></select></label>`;
-  }
   if (f.type === 'array') {
     return `<label class="f">${label}<input data-fk="${esc(f.k)}" data-array="1" value="${esc(Array.isArray(v) ? v.join(',') : (v ?? ''))}" placeholder="${esc(f.placeholder || '')}"></label>`;
   }
@@ -146,10 +146,87 @@ function settingField(f) {
   return `<label class="f">${label}<input data-fk="${esc(f.k)}" type="${f.type === 'number' ? 'number' : 'text'}"${range} value="${esc(v ?? '')}" placeholder="${esc(f.placeholder || '')}"></label>`;
 }
 
-function featureDetail(p, ui, usable) {
-  const m = p.meta, st = p.status || {}, ops = (ui.ops || []).filter(o => usable || o.readOnly), settings = ui.settings || [];
+function setDrawerDirty(panel, dirty) {
+  panel?.querySelector('.fn-drawer-foot')?.classList.toggle('hidden', !dirty);
+}
+
+function renderFeatureDrawerContent(panel, p) {
+  const drafts = new Map();
+  panel.querySelectorAll('[data-fk][data-draft]').forEach(el => {
+    drafts.set(el.dataset.fk, { v: el.value, c: el.dataset.cleared || '', p: el.placeholder });
+  });
+  const m = p.meta, st = p.status || {}, ui = FEATURE_UI[m.id] || {}, displayName = ui.title || m.name;
+  const state = rowState(p), enabled = patchEnabled(p), available = Boolean(st.available), canToggle = available || enabled;
+  const usable = available && (!ui.needsEnabled || st.enabled), toneAttr = ui.tone ? ` data-tone="${esc(ui.tone)}"` : '';
+  const stateBadge = state === 'on' ? '<span class="badge ok">运行中</span>' : state === 'error' ? '<span class="badge err">需处理</span>' : state === 'unsupported' ? '<span class="badge warn">不支持</span>' : '<span class="badge off">未开启</span>';
+  const ops = (ui.ops || []).filter(o => usable || o.readOnly);
   if (canReapply(p)) ops.push({ act: 'reapply', label: '预演并重新应用' });
-  return `<div class="feature-detail"><div class="patch-desc">${esc(m.desc)}</div>${(st.message || '').length > 40 ? `<div class="detail-status">${esc(st.message)}</div>` : ''}${ui.warning ? `<div class="feature-callout"><b>⚠ 说明</b><span>${esc(ui.warning)}</span></div>` : ''}${ops.length ? `<div class="detail-section"><div class="detail-title">操作</div><div class="detail-ops">${ops.map(o => `<button class="btn btn-sm" data-act="${esc(o.act)}" data-id="${esc(m.id)}">${esc(o.label)}</button>`).join('')}</div></div>` : ''}${settings.length ? `<div class="detail-section"><div class="detail-title">设置</div><div class="detail-form">${settings.map(settingField).join('')}</div><div class="detail-foot"><button class="btn btn-sm primary-ghost" data-act="save-feature" data-id="${esc(m.id)}">保存设置</button></div></div>` : ''}${ui.note ? `<div class="detail-section muted">${esc(ui.note)}${ui.note.includes('「设置」') ? ' <a href="#" data-nav-link="config">前往设置</a>' : ''}</div>` : ''}</div>`;
+  const allSettings = ui.settings || [], boolSettings = allSettings.filter(f => f.type === 'bool'), inputSettings = allSettings.filter(f => f.type !== 'bool');
+  panel.innerHTML = `<div class="fn-drawer-head"><span class="feature-icon feature-icon--sm"${toneAttr}>${icon(ui.icon, 16)}</span><div class="fn-drawer-head__meta"><h3>${esc(displayName)} ${stateBadge}</h3></div><button type="button" class="btn btn-sm ghost icon-only" data-drawer-close aria-label="关闭">✕</button></div><div class="fn-drawer-body"><div class="fn-drawer-master" data-state="${state}"><div class="fn-drawer-master__text"><strong>启用此功能</strong><span>${esc(patchStatusText(p))}</span></div><label class="switch" title="${enabled ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" aria-label="${esc(displayName)}"${enabled ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div><div class="patch-desc">${esc(m.desc)}</div>${ui.warning ? `<div class="feature-callout"><b>⚠ 说明</b><span>${esc(ui.warning)}</span></div>` : ''}${ops.length ? `<div class="detail-section"><div class="detail-title">快捷操作</div><div class="detail-ops">${ops.map(o => `<button type="button" class="btn btn-sm" data-act="${esc(o.act)}" data-id="${esc(m.id)}">${esc(o.label)}</button>`).join('')}</div></div>` : ''}${boolSettings.length ? `<div class="detail-section"><div class="detail-title">开关选项</div><div class="setting-switch-list">${boolSettings.map(f => settingSwitchRow(f, m.id)).join('')}</div></div>` : ''}${inputSettings.length ? `<div class="detail-section"><div class="detail-title">参数配置</div><div class="detail-form">${inputSettings.map(settingField).join('')}</div></div>` : ''}${ui.note ? `<div class="detail-note">${esc(ui.note)}${ui.note.includes('「设置」') ? ' <a href="#" data-nav-link="config">前往设置</a>' : ''}</div>` : ''}</div>${inputSettings.length ? `<div class="fn-drawer-foot hidden"><span class="fn-drawer-foot__hint">有未保存的参数</span><button type="button" class="btn btn-sm ghost" data-act="discard-feature" data-id="${esc(m.id)}">放弃</button><button type="button" class="btn btn-sm primary" data-act="save-feature" data-id="${esc(m.id)}">保存参数</button></div>` : ''}`;
+  let hasDraft = false;
+  panel.querySelectorAll('[data-fk]').forEach(el => {
+    const d = drafts.get(el.dataset.fk);
+    if (!d) return;
+    hasDraft = true; el.value = d.v; el.dataset.draft = '1';
+    if (!d.c) return;
+    el.dataset.cleared = d.c; el.placeholder = d.p;
+    el.closest('.secret-input-wrap')?.querySelector('[data-clear-secret]')?.classList.add('hidden');
+  });
+  setDrawerDirty(panel, hasDraft);
+}
+
+function closeFeatureDrawer() {
+  if (activeDrawerClose) activeDrawerClose();
+}
+
+function openFeatureDrawer(patchId) {
+  const p = PATCHES.find(x => x.meta.id === patchId);
+  if (!p) return;
+  if (activeDrawerClose) activeDrawerClose();
+  const ui = FEATURE_UI[patchId] || {}, scrim = mkEl('div', 'fn-drawer-scrim'), panel = mkEl('div', 'card fn-feature-drawer');
+  panel.dataset.feature = patchId;
+  renderFeatureDrawerContent(panel, p);
+  scrim.appendChild(panel);
+  activeDrawerPatchId = patchId;
+  document.querySelectorAll('#patch-list .feature-row').forEach(el => el.classList.toggle('is-open', el.dataset.feature === patchId));
+  const close = attachModalBehavior(scrim, {
+    label: ui.title || p.meta.name,
+    onClose: () => {
+      activeDrawerPatchId = null; activeDrawerClose = null;
+      document.querySelectorAll('#patch-list .feature-row.is-open').forEach(el => el.classList.remove('is-open'));
+    },
+  });
+  activeDrawerClose = close;
+  panel.addEventListener('click', (e) => { if (e.target.closest('[data-drawer-close]')) close(); });
+}
+
+function refreshOpenFeatureDrawer() {
+  if (!activeDrawerPatchId) return;
+  const panel = document.querySelector('.fn-feature-drawer'), p = PATCHES.find(x => x.meta.id === activeDrawerPatchId);
+  if (!panel || !p) { closeFeatureDrawer(); return; }
+  renderFeatureDrawerContent(panel, p);
+}
+
+async function saveInstantConfig(cb) {
+  const key = cb.dataset.instantCfg, pid = cb.dataset.instantPatch || '', want = cb.checked;
+  if (!key) return;
+  cb.disabled = true;
+  try {
+    const r = await api('/api/config', { method: 'POST', body: { [key]: want } });
+    if (!r.ok || (Array.isArray(r.ignored) && r.ignored.includes(key))) throw new Error(r.error || '配置项未被服务端接受');
+    CONFIG = r.config || { ...CONFIG, [key]: want };
+    const depIds = pid ? [pid] : (CONFIG_PATCH_DEPS[key] || []);
+    const activeDeps = PATCHES.filter(p => p.status?.enabled && depIds.includes(p.meta.id));
+    for (const p of activeDeps) {
+      const res = await api(`/api/patches/${encodeURIComponent(p.meta.id)}/enable`, { method: 'POST', body: {} });
+      if (!res.ok) throw new Error(res.message || `重新应用 ${p.meta.name} 失败`);
+    }
+    toast('设置已生效', 'ok');
+    if (activeDeps.length) await loadPatches();
+  } catch (err) {
+    cb.checked = !want;
+    toast('保存失败：' + (err.message || err), 'err');
+  } finally { cb.disabled = false; }
 }
 
 function featureRow(p) {
@@ -157,15 +234,14 @@ function featureRow(p) {
   const state = rowState(p), enabled = patchEnabled(p), available = Boolean(st.available), canToggle = available || enabled;
   const usable = available && (!ui.needsEnabled || st.enabled);
   const primary = usable ? (typeof ui.primary === 'function' ? ui.primary(p) : ui.primary) : null;
-  const open = openRows.has(m.id), exp = isExperimentalPatch(p), tags = [];
+  const open = activeDrawerPatchId === m.id, exp = isExperimentalPatch(p), tags = [];
   if (ui.tag) tags.push(`<span class="feature-tag ${ui.tag.cls}">${esc(ui.tag.text)}</span>`);
   if (!enabled && m.default_enabled && available && !exp) tags.push('<span class="feature-tag rec">推荐</span>');
   if (exp) tags.push('<span class="feature-tag warn">不建议</span>');
   if (state === 'error') tags.push('<span class="feature-tag err">需处理</span>');
   if (state === 'unsupported') tags.push('<span class="feature-tag warn">环境不支持</span>');
-  const status = patchStatusText(p);
-  const toneAttr = ui.tone ? ` data-tone="${esc(ui.tone)}"` : '';
-  return `<div class="feature-row${open ? ' is-open' : ''}" data-feature="${esc(m.id)}" data-state="${state}"><div class="feature-head"><span class="feature-icon"${toneAttr}>${icon(ui.icon)}</span><div class="feature-main"><div class="feature-name">${esc(displayName)}${tags.join('')}</div><div class="feature-status" title="${esc(status)}">${esc(status)}</div></div>${primary ? `<button class="btn btn-sm" data-act="${esc(primary.act)}" data-id="${esc(m.id)}">${esc(primary.label)}</button>` : ''}<label class="switch" title="${enabled ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" aria-label="${esc(displayName)}"${enabled ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label><button type="button" class="feature-chevron" data-expand="${esc(m.id)}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}${esc(displayName)}">${icon('chevron', 16)}</button></div>${open ? featureDetail(p, ui, usable) : ''}</div>`;
+  const status = patchStatusText(p), toneAttr = ui.tone ? ` data-tone="${esc(ui.tone)}"` : '';
+  return `<div class="feature-row${open ? ' is-open' : ''}" data-feature="${esc(m.id)}" data-state="${state}"><div class="feature-head"><span class="feature-icon"${toneAttr}>${icon(ui.icon)}</span><div class="feature-main"><div class="feature-name">${esc(displayName)}${tags.join('')}</div><div class="feature-status" title="${esc(status)}">${esc(status)}</div></div>${primary ? `<button type="button" class="btn btn-sm" data-act="${esc(primary.act)}" data-id="${esc(m.id)}">${esc(primary.label)}</button>` : ''}<label class="switch" title="${enabled ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" aria-label="${esc(displayName)}"${enabled ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label><button type="button" class="feature-chevron" data-open-drawer="${esc(m.id)}" title="查看详情与配置" aria-label="打开${esc(displayName)}详情与配置">${icon('chevronRight', 16)}</button></div></div>`;
 }
 
 function renderNav() {
@@ -178,25 +254,6 @@ function renderNav() {
     const view = 'group:' + g.id;
     return `<button type="button" class="nav-item" data-nav="${esc(view)}"${currentView === view ? ' aria-current="page"' : ''} title="${esc(g.label)}（${on}/${items.length} 项已开启）">${icon(g.icon)}<span>${esc(g.label)}</span>${badge}</button>`;
   }).join('');
-}
-
-function preserveRowState(render) {
-  const drafts = new Map(), focus = pendingRowFocus;
-  pendingRowFocus = null;
-  document.querySelectorAll('#patch-list .feature-row.is-open [data-fk][data-draft]').forEach(el => {
-    drafts.set(`${el.closest('.feature-row').dataset.feature}|${el.dataset.fk}`, { v: el.value, c: el.dataset.cleared || '', p: el.placeholder });
-  });
-  render();
-  document.querySelectorAll('#patch-list .feature-row.is-open [data-fk]').forEach(el => {
-    const d = drafts.get(`${el.closest('.feature-row').dataset.feature}|${el.dataset.fk}`);
-    if (!d) return;
-    el.value = d.v; el.dataset.draft = '1';
-    if (!d.c) return;
-    el.dataset.cleared = d.c; el.placeholder = d.p;
-    el.closest('.secret-input-wrap')?.querySelector('[data-clear-secret]')?.classList.add('hidden');
-  });
-  const next = focus && document.querySelector(`#patch-list [data-feature="${focus.id}"]`);
-  (focus?.act ? next?.querySelector(`[data-act="${focus.act}"]`) : next?.querySelector(`[data-fk="${focus.fk}"]`))?.focus();
 }
 
 function renderPatchGroup() {
@@ -212,9 +269,5 @@ function renderPatchGroup() {
   $('#recommend-banner').classList.toggle('hidden', !(!vis.some(patchEnabled) && vis.some(p => p.meta.default_enabled && p.status?.available)));
   const main = items.filter(p => !isExperimentalPatch(p)), exp = items.filter(isExperimentalPatch);
   const list = (xs) => `<div class="feature-list panel">${xs.map(featureRow).join('')}</div>`;
-  preserveRowState(() => { $('#patch-list').innerHTML = (main.length ? list(main) : '') + (exp.length ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span><span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}` : ''); });
+  $('#patch-list').innerHTML = (main.length ? list(main) : '') + (exp.length ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span><span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}` : '');
 }
-document.addEventListener('focusin', (e) => {
-  const row = e.target.closest?.('#patch-list .feature-row');
-  pendingRowFocus = row ? { id: row.dataset.feature, act: e.target.dataset.act || '', fk: e.target.dataset.fk || '' } : null;
-});

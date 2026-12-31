@@ -1,33 +1,31 @@
-/* FnTools 方向 B 设计令牌（系统原生 · 轻磨砂桌面风）与侧栏框架 */
+/* FnTools 双主题设计令牌（纯黑曜石夜景 / 清爽日间）与侧栏框架 */
 :root {
-  --bg: #12151d;
-  --bg-ambient: radial-gradient(780px 440px at 6% 0%, rgba(59, 139, 255, 0.11), transparent 62%),
-                radial-gradient(660px 460px at 94% 10%, rgba(41, 207, 141, 0.065), transparent 60%);
-  --bg-sidebar: rgba(23, 27, 37, 0.76);
-  --bg2: rgba(29, 34, 46, 0.88);
-  --bg2-solid: #1d222e;
-  --bg3: rgba(255, 255, 255, 0.075);
-  --bg-elevated: rgba(38, 44, 59, 0.92);
-  --bg-card-hover: rgba(255, 255, 255, 0.05);
-  --ctl-hover: rgba(255, 255, 255, 0.125);
-  --seg-thumb: rgba(255, 255, 255, 0.14);
-  --line: rgba(255, 255, 255, 0.09);
-  --line-light: rgba(255, 255, 255, 0.16);
-  --line-soft: rgba(255, 255, 255, 0.07);
-  --line-strong: rgba(255, 255, 255, 0.17);
-  --top-glow: inset 0 1px 0 rgba(255, 255, 255, 0.105);
-  --fg: #f4f7fc;
-  --fg2: #a5b0c6;
-  --fg3: #76829b;
+  --bg: #090a0d;
+  --bg-sidebar: rgba(14, 15, 19, 0.92);
+  --bg2: #12141a;
+  --bg2-solid: #12141a;
+  --bg3: #1a1d26;
+  --bg-elevated: #161921;
+  --bg-card-hover: rgba(255, 255, 255, 0.036);
+  --ctl-hover: #222633;
+  --seg-thumb: #2c3344;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-light: rgba(255, 255, 255, 0.14);
+  --line-soft: rgba(255, 255, 255, 0.06);
+  --line-strong: rgba(255, 255, 255, 0.2);
+  --top-glow: inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  --fg: #f3f5f9;
+  --fg2: #a8b0c2;
+  --fg3: #838ca1;
   --acc: #3b8bff;
   --acc-hover: #2579f7;
-  --acc-subtle: rgba(59, 139, 255, 0.18);
+  --acc-subtle: rgba(59, 139, 255, 0.16);
   --ok: #29cf8d;
-  --ok-subtle: rgba(41, 207, 141, 0.16);
+  --ok-subtle: rgba(41, 207, 141, 0.14);
   --warn: #f5b142;
-  --warn-subtle: rgba(245, 177, 66, 0.16);
+  --warn-subtle: rgba(245, 177, 66, 0.14);
   --err: #ff5d5d;
-  --err-subtle: rgba(255, 93, 93, 0.16);
+  --err-subtle: rgba(255, 93, 93, 0.14);
   --radius-xs: 7px;
   --radius-sm: 10px;
   --radius: 16px;
@@ -35,18 +33,18 @@
   --control-h: 32px;
   --control-h-sm: 28px;
   --sidebar-w: 224px;
-  --shadow-sm: 0 4px 18px rgba(0, 0, 0, 0.22), var(--top-glow);
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.34), var(--top-glow);
-  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  --shadow-drawer: -12px 0 38px rgba(0, 0, 0, 0.4);
-  --scrim: rgba(7, 10, 16, 0.62);
-  --surface-soft: rgba(255, 255, 255, 0.045);
-  --surface-hover: rgba(255, 255, 255, 0.08);
-  --tile-bg: rgba(255, 255, 255, 0.055);
-  --nav-active-bg: rgba(59, 139, 255, 0.22);
+  --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.28), var(--top-glow);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45), var(--top-glow);
+  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-drawer: -14px 0 42px rgba(0, 0, 0, 0.52);
+  --scrim: rgba(0, 0, 0, 0.66);
+  --surface-soft: rgba(255, 255, 255, 0.032);
+  --surface-hover: rgba(255, 255, 255, 0.068);
+  --tile-bg: #171a22;
+  --nav-active-bg: rgba(59, 139, 255, 0.18);
   --nav-active-fg: #ffffff;
-  --nav-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  --switch-track: rgba(255, 255, 255, 0.17);
+  --nav-active-shadow: inset 0 0 0 1px rgba(59, 139, 255, 0.28);
+  --switch-track: rgba(255, 255, 255, 0.18);
   --switch-thumb: #ffffff;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -59,46 +57,44 @@
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     color-scheme: light;
-    --bg: #edf1f7;
-    --bg-ambient: radial-gradient(780px 440px at 6% 0%, rgba(10, 108, 255, 0.085), transparent 60%),
-                  radial-gradient(660px 440px at 95% 8%, rgba(14, 164, 108, 0.06), transparent 58%);
-    --bg-sidebar: rgba(247, 249, 253, 0.8);
-    --bg2: rgba(255, 255, 255, 0.92);
+    --bg: #f3f5f9;
+    --bg-sidebar: rgba(248, 250, 253, 0.92);
+    --bg2: #ffffff;
     --bg2-solid: #ffffff;
     --bg3: #ffffff;
-    --bg-elevated: rgba(248, 250, 254, 0.96);
-    --bg-card-hover: rgba(15, 23, 42, 0.032);
-    --ctl-hover: #f3f6fb;
+    --bg-elevated: #f8fafc;
+    --bg-card-hover: rgba(15, 23, 42, 0.03);
+    --ctl-hover: #f1f4f9;
     --seg-thumb: #ffffff;
     --line: rgba(15, 23, 42, 0.08);
-    --line-light: rgba(15, 23, 42, 0.15);
-    --line-soft: rgba(15, 23, 42, 0.065);
-    --line-strong: rgba(15, 23, 42, 0.15);
+    --line-light: rgba(15, 23, 42, 0.14);
+    --line-soft: rgba(15, 23, 42, 0.06);
+    --line-strong: rgba(15, 23, 42, 0.18);
     --top-glow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
-    --fg: #141822;
+    --fg: #11151f;
     --fg2: #525d73;
-    --fg3: #7b869d;
+    --fg3: #7a8599;
     --acc: #0a6cff;
     --acc-hover: #005be6;
-    --acc-subtle: rgba(10, 108, 255, 0.11);
+    --acc-subtle: rgba(10, 108, 255, 0.1);
     --ok: #0ea46c;
-    --ok-subtle: rgba(14, 164, 108, 0.11);
+    --ok-subtle: rgba(14, 164, 108, 0.1);
     --warn: #c47400;
-    --warn-subtle: rgba(217, 119, 6, 0.12);
+    --warn-subtle: rgba(217, 119, 6, 0.11);
     --err: #dc3535;
     --err-subtle: rgba(220, 53, 53, 0.1);
-    --shadow-sm: 0 4px 18px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.035);
     --shadow: 0 12px 30px rgba(15, 23, 42, 0.095), 0 2px 6px rgba(15, 23, 42, 0.04);
     --shadow-lg: 0 24px 60px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
     --shadow-drawer: -12px 0 36px rgba(15, 23, 42, 0.14);
     --scrim: rgba(15, 23, 42, 0.36);
     --ring: 0 0 0 3px rgba(10, 108, 255, 0.24);
-    --surface-soft: rgba(15, 23, 42, 0.038);
+    --surface-soft: rgba(15, 23, 42, 0.035);
     --surface-hover: rgba(15, 23, 42, 0.065);
-    --tile-bg: #f3f6fb;
+    --tile-bg: #f3f5f9;
     --nav-active-bg: #0a6cff;
     --nav-active-fg: #ffffff;
-    --nav-active-shadow: 0 4px 12px rgba(10, 108, 255, 0.28);
+    --nav-active-shadow: 0 4px 12px rgba(10, 108, 255, 0.24);
     --switch-track: rgba(15, 23, 42, 0.16);
     --switch-thumb: #ffffff;
   }
@@ -106,46 +102,44 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #edf1f7;
-  --bg-ambient: radial-gradient(780px 440px at 6% 0%, rgba(10, 108, 255, 0.085), transparent 60%),
-                radial-gradient(660px 440px at 95% 8%, rgba(14, 164, 108, 0.06), transparent 58%);
-  --bg-sidebar: rgba(247, 249, 253, 0.8);
-  --bg2: rgba(255, 255, 255, 0.92);
+  --bg: #f3f5f9;
+  --bg-sidebar: rgba(248, 250, 253, 0.92);
+  --bg2: #ffffff;
   --bg2-solid: #ffffff;
   --bg3: #ffffff;
-  --bg-elevated: rgba(248, 250, 254, 0.96);
-  --bg-card-hover: rgba(15, 23, 42, 0.032);
-  --ctl-hover: #f3f6fb;
+  --bg-elevated: #f8fafc;
+  --bg-card-hover: rgba(15, 23, 42, 0.03);
+  --ctl-hover: #f1f4f9;
   --seg-thumb: #ffffff;
   --line: rgba(15, 23, 42, 0.08);
-  --line-light: rgba(15, 23, 42, 0.15);
-  --line-soft: rgba(15, 23, 42, 0.065);
-  --line-strong: rgba(15, 23, 42, 0.15);
+  --line-light: rgba(15, 23, 42, 0.14);
+  --line-soft: rgba(15, 23, 42, 0.06);
+  --line-strong: rgba(15, 23, 42, 0.18);
   --top-glow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  --fg: #141822;
+  --fg: #11151f;
   --fg2: #525d73;
-  --fg3: #7b869d;
+  --fg3: #7a8599;
   --acc: #0a6cff;
   --acc-hover: #005be6;
-  --acc-subtle: rgba(10, 108, 255, 0.11);
+  --acc-subtle: rgba(10, 108, 255, 0.1);
   --ok: #0ea46c;
-  --ok-subtle: rgba(14, 164, 108, 0.11);
+  --ok-subtle: rgba(14, 164, 108, 0.1);
   --warn: #c47400;
-  --warn-subtle: rgba(217, 119, 6, 0.12);
+  --warn-subtle: rgba(217, 119, 6, 0.11);
   --err: #dc3535;
   --err-subtle: rgba(220, 53, 53, 0.1);
-  --shadow-sm: 0 4px 18px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.035);
   --shadow: 0 12px 30px rgba(15, 23, 42, 0.095), 0 2px 6px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 24px 60px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
   --shadow-drawer: -12px 0 36px rgba(15, 23, 42, 0.14);
   --scrim: rgba(15, 23, 42, 0.36);
   --ring: 0 0 0 3px rgba(10, 108, 255, 0.24);
-  --surface-soft: rgba(15, 23, 42, 0.038);
+  --surface-soft: rgba(15, 23, 42, 0.035);
   --surface-hover: rgba(15, 23, 42, 0.065);
-  --tile-bg: #f3f6fb;
+  --tile-bg: #f3f5f9;
   --nav-active-bg: #0a6cff;
   --nav-active-fg: #ffffff;
-  --nav-active-shadow: 0 4px 12px rgba(10, 108, 255, 0.28);
+  --nav-active-shadow: 0 4px 12px rgba(10, 108, 255, 0.24);
   --switch-track: rgba(15, 23, 42, 0.16);
   --switch-thumb: #ffffff;
 }
@@ -156,7 +150,7 @@
 html.has-version-banner { --banner-offset: 44px; }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; scrollbar-color: var(--line-light) transparent; scrollbar-width: thin; }
-body { margin: 0; background-color: var(--bg); background-image: var(--bg-ambient); background-attachment: fixed; color: var(--fg); font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; transition: background-color .22s ease, color .22s ease; }
+body { margin: 0; background-color: var(--bg); color: var(--fg); font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; transition: background-color .2s ease, color .2s ease; }
 h1, h2, h3 { text-wrap: balance; }
 p { text-wrap: pretty; }
 ::selection { background: color-mix(in srgb, var(--acc) 28%, transparent); }
