@@ -126,7 +126,7 @@ const toast = (msg, kind = '') => {
   if (!host) return;
   const key = `${kind}|${msg}`;
   [...host.children].forEach(ch => { if (ch.dataset.toastKey === key) ch.remove(); });
-  while (host.children.length >= 3) host.firstElementChild?.remove();
+  while (host.children.length >= 2) host.firstElementChild?.remove();
   const el = mkEl('div', 'toast-item' + (kind ? ' ' + kind : ''));
   el.dataset.toastKey = key;
   if (kind === 'err') el.setAttribute('role', 'alert');
@@ -134,7 +134,7 @@ const toast = (msg, kind = '') => {
   const closeBtn = Object.assign(mkEl('button', 'toast-close', '×'), { type: 'button', title: '关闭提示' });
   closeBtn.setAttribute('aria-label', '关闭提示');
   el.appendChild(closeBtn);
-  const ttl = kind === 'err' || kind === 'warn' ? 5500 : 2800;
+  const ttl = kind === 'err' || kind === 'warn' ? 5000 : 2400;
   let timer = null;
   const dismiss = () => { clearTimeout(timer); el.remove(); };
   const arm = (ms = ttl) => { clearTimeout(timer); timer = setTimeout(dismiss, ms); };
@@ -205,6 +205,7 @@ const ICONS = {
   users: '<circle cx="9" cy="7.5" r="3.5" fill="currentColor" fill-opacity="0.18"/><path d="M3 20v-1.5A4.5 4.5 0 0 1 7.5 14h3A4.5 4.5 0 0 1 15 18.5V20M16 4.5a3 3 0 0 1 0 5.8M21 20v-1.5a4 4 0 0 0-3-3.8"/>',
   docker: '<path d="M3.5 13h17v2.5a4.5 4.5 0 0 1-4.5 4.5H8a4.5 4.5 0 0 1-4.5-4.5V13Z" fill="currentColor" fill-opacity="0.16"/><path d="M7 13V9.2h3V13M10.5 13V9.2h3V13M14 13V9.2h3V13M10.5 9.2V5.8h3v3.4"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
+  chevronLeft: '<path d="m15 6-6 6 6 6"/>',
   chevronRight: '<path d="m9 6 6 6-6 6"/>',
   alert: '<path d="M10.3 3.9 2.1 18a2 2 0 0 0 1.7 3h16.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" fill="currentColor" fill-opacity="0.16"/><path d="M12 9v4M12 17h.01"/>',
   check: '<circle cx="12" cy="12" r="9.5" fill="currentColor" fill-opacity="0.16"/><path d="m8.2 12.2 2.6 2.6 5.2-5.4"/>',

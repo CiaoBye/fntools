@@ -70,92 +70,44 @@
     <div id="ov-body"></div>
   </section>
   <section id="tab-icons" class="hidden" aria-label="图标管理">
-    <header class="ic-topbar">
-      <div class="ic-topbar-left">
-        <h2 class="ic-topbar-title">图标</h2>
-        <div class="seg" role="tablist" aria-label="图标分类">
-          <button type="button" role="tab" data-wb-tab="images" aria-selected="true">镜像</button>
-          <button type="button" role="tab" data-wb-tab="containers" aria-selected="false" tabindex="-1">容器</button>
-          <button type="button" role="tab" data-wb-tab="compose" aria-selected="false" tabindex="-1">Compose</button>
-          <button type="button" role="tab" data-wb-tab="apps" aria-selected="false" tabindex="-1">系统应用</button>
-        </div>
+    <div class="page-head has-actions">
+      <div><h2>图标</h2><div class="page-sub" id="wb-sub">正在加载图标状态…</div></div>
+      <div class="page-head__actions">
+        <button type="button" class="btn btn-sm" id="wb-auto-detect" title="扫描未设图的自建容器，自动读取 LABEL 或网页图标">识别自建</button>
+        <button type="button" class="btn btn-sm primary" id="wb-auto">自动匹配</button>
+        <button type="button" class="btn btn-sm icon-only" id="wb-settings-btn" title="图标设置与开关" aria-label="图标设置与开关" data-icon="settings" data-icon-size="16"><span class="ic-dot-ind hidden" id="wb-gear-dot"></span></button>
       </div>
-      <div class="ic-topbar-right">
-        <button type="button" class="btn" id="wb-auto-detect" title="扫描未设图的自建容器，自动读取 LABEL 或网页图标">识别自建</button>
-        <button type="button" class="btn primary" id="wb-auto">自动匹配</button>
-        <button type="button" class="btn icon-only" id="wb-settings-btn" title="功能开关、离线缓存与目录设置" aria-label="图标设置与开关">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.09a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span class="ic-dot-ind hidden" id="wb-gear-dot"></span>
-        </button>
-      </div>
-    </header>
+    </div>
     <div id="wb-progress" class="wb-progress hidden" role="status" aria-live="polite"><span class="wb-progress__text" id="wb-progress-text"></span><progress class="wb-progress__bar" id="wb-progress-bar" value="0" max="1"></progress></div>
     <div id="wb-alert" class="ic-notice hidden"></div>
-    <div class="ic-workspace">
-      <div class="ic-pane-left" id="wb-pane-left">
-        <div class="ic-left-search">
-          <div class="field-search" data-icon="search" data-icon-size="15">
-            <input type="text" id="wb-list-search" placeholder="筛选镜像…" aria-label="筛选目标列表">
-            <button type="button" class="field-clear" id="wb-list-clear" aria-label="清除筛选">×</button>
-          </div>
-          <button type="button" class="btn icon-only ghost" id="wb-filter-btn" title="筛选与批量选择" aria-label="筛选与批量选择" aria-expanded="false">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
-            <span class="ic-dot-ind acc hidden" id="wb-filter-dot"></span>
-          </button>
-          <div class="ic-filter-pop hidden" id="wb-filter-pop" role="group" aria-label="筛选与批量选项">
-            <button type="button" class="ic-pop-item" data-wb-filter="all" aria-pressed="true"><span>全部</span><span>✓</span></button>
-            <button type="button" class="ic-pop-item" data-wb-filter="unset" aria-pressed="false"><span>仅未设图</span><span></span></button>
-            <button type="button" class="ic-pop-item" data-wb-filter="custom" aria-pressed="false"><span>仅已替换</span><span></span></button>
-            <div class="ic-pop-sep" id="wb-dangling-sep"></div>
-            <label class="ic-pop-check" id="wb-dangling-wrap" title="显示无标签的悬空旧镜像"><span id="wb-dangling-label">显示无标签镜像</span><input type="checkbox" id="wb-toggle-dangling"></label>
-            <div class="ic-pop-sep"></div>
-            <button type="button" class="ic-pop-item" id="wb-sel-all"><span>全选当前列表</span><span></span></button>
-          </div>
-        </div>
-        <div id="wb-list" class="ic-target-scroll"><div class="ic-empty-note">加载中…</div></div>
-        <div id="wb-batch-float" class="ic-batch-float hidden">
-          <span id="wb-batch-count">已选 0 项</span>
-          <button type="button" class="btn btn-sm ghost" id="wb-batch-cancel">取消</button>
-        </div>
+    <div class="ic-toolbar">
+      <div class="seg" role="tablist" aria-label="图标分类">
+        <button type="button" role="tab" data-wb-tab="images" aria-selected="true">镜像</button>
+        <button type="button" role="tab" data-wb-tab="containers" aria-selected="false" tabindex="-1">容器</button>
+        <button type="button" role="tab" data-wb-tab="compose" aria-selected="false" tabindex="-1">Compose</button>
+        <button type="button" role="tab" data-wb-tab="apps" aria-selected="false" tabindex="-1">系统应用</button>
       </div>
-      <div class="ic-pane-right">
-        <div id="wb-target" class="ic-target-head"><div class="ic-target-text"><p>请在左侧选择目标</p></div></div>
-        <div class="ic-picker-bar">
-          <div class="ic-picker-left">
-            <div class="field-search" data-icon="search" data-icon-size="15">
-              <input type="text" id="wb-lib-search" placeholder="搜索图标（中英文，如 emby / 下载）" aria-label="搜索图标库">
-              <button type="button" class="field-clear" id="wb-lib-clear" aria-label="清除搜索">×</button>
-            </div>
-            <div class="seg" role="tablist" aria-label="图标来源">
-              <button type="button" role="tab" data-wb-src="hd" aria-selected="true">高清库</button>
-              <button type="button" role="tab" data-wb-src="selfhst" aria-selected="false" tabindex="-1">Selfh.st</button>
-              <button type="button" role="tab" data-wb-src="dash" aria-selected="false" tabindex="-1">极简库</button>
-              <button type="button" role="tab" data-wb-src="local" aria-selected="false" tabindex="-1">本地</button>
-              <button type="button" role="tab" data-wb-src="used" aria-selected="false" tabindex="-1">已用</button>
-            </div>
-          </div>
-          <button type="button" class="btn btn-sm" id="wb-toggle-import">上传 / 直链</button>
-        </div>
-        <div id="wb-import-drawer" class="ic-import-drawer hidden">
-          <label class="btn btn-sm">选择 PNG<input type="file" id="wb-lib-upload" accept="image/png" class="sr-only"></label>
-          <input type="text" id="wb-lib-url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链（切换目标保留）" aria-label="PNG 图标直链地址">
-          <button type="button" class="btn btn-sm primary" id="wb-lib-url-apply">应用</button>
-        </div>
-        <div id="wb-grid-scroll" class="ic-grid-scroll">
-          <div id="wb-probe-wrap" class="hidden"><div class="ic-section-label" id="wb-probe-label">从容器探测到的图标</div><div id="wb-probe-row" class="ic-rec-row"></div></div>
-          <div id="wb-rec-wrap" class="hidden"><div class="ic-section-label">推荐匹配</div><div id="wb-rec-row" class="ic-rec-row"></div></div>
-          <div id="wb-lib-section-label" class="ic-section-label">全部图标</div>
-          <div id="wb-lib-grid" class="ic-icon-grid"></div>
-        </div>
-        <footer class="ic-pager-foot">
-          <span id="wb-lib-summary"></span>
-          <div class="ic-pager-btns">
-            <button type="button" class="btn btn-sm ghost" id="wb-lib-prev">上一页</button>
-            <span id="wb-lib-page"></span>
-            <button type="button" class="btn btn-sm ghost" id="wb-lib-next">下一页</button>
-          </div>
-        </footer>
+      <div class="seg" id="wb-status-seg" role="group" aria-label="图标状态筛选">
+        <button type="button" data-wb-filter="all" aria-pressed="true">全部</button>
+        <button type="button" data-wb-filter="unset" aria-pressed="false">未设图</button>
+        <button type="button" data-wb-filter="custom" aria-pressed="false">已替换</button>
       </div>
+      <div class="ic-toolbar__right">
+        <div class="field-search" data-icon="search" data-icon-size="15">
+          <input type="text" id="wb-list-search" placeholder="筛选镜像…" aria-label="筛选目标列表" autocomplete="off">
+          <button type="button" class="field-clear" id="wb-list-clear" aria-label="清除筛选">×</button>
+        </div>
+        <button type="button" class="btn btn-sm ghost hidden" id="wb-dangling-btn" aria-pressed="false" title="显示无标签的悬空旧镜像">无标签</button>
+        <button type="button" class="btn btn-sm" id="wb-batch-toggle" aria-pressed="false">多选</button>
+      </div>
+    </div>
+    <div id="wb-gallery" class="ic-gallery"><div class="ic-empty-note ic-grid-span">加载中…</div></div>
+    <div id="wb-batch-bar" class="settings-save-bar ic-batch-bar hidden">
+      <span class="ic-batch-bar__count" id="wb-batch-count">已选 0 项</span>
+      <button type="button" class="btn btn-sm" id="wb-sel-all">全选当前</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-sm" id="wb-batch-cancel">退出多选</button>
+      <button type="button" class="btn btn-sm primary" id="wb-batch-apply" disabled>批量换图标</button>
     </div>
   </section>
   <section id="tab-patches">

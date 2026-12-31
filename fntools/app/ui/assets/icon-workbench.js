@@ -1,8 +1,7 @@
 const DOCKER_PATCH = '/api/patch-custom/docker-icon-manager', APPICON_PATCH = '/api/patch-custom/fnos-app-icons', COMPOSE_PATCH = '/api/patch-custom/compose-icons';
 const isLocalDockerSource = (source) => { const s = String(source || ''); return s === 'docker' || s === 'upload' || s === 'url' || s === 'reuse' || s.startsWith('auto-'); };
 const dockerIconUrl = (source, name, slug = '', ver = '') => {
-  const s = String(source || '');
-  const src = (s === 'docker' || s === 'upload' || s === 'url' || s === 'reuse' || s.startsWith('auto-')) ? 'docker' : s;
+  const src = isLocalDockerSource(source) ? 'docker' : String(source || '');
   return `/api/docker-icon?source=${encodeURIComponent(src)}&name=${encodeURIComponent(src === 'docker' ? (slug || name) : name)}${ver ? '&v=' + encodeURIComponent(ver) : ''}`;
 };
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp|x-icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/;
@@ -107,31 +106,28 @@ function ensureIconWorkbench() {
     compose: { label: 'Compose', patchId: 'compose-icons', patchName: 'Compose 项目图标', searchPh: '筛选项目…' },
     apps: { label: '系统应用', patchId: 'fnos-app-icons', patchName: '系统应用图标', searchPh: '筛选应用…' },
   };
-  const EMPTY_THUMB_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/></svg>';
-  const EMPTY_HERO_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/></svg>';
+  const EMPTY_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/></svg>';
 
-  const alertEl = q('#wb-alert'), paneLeftEl = q('#wb-pane-left'), listEl = q('#wb-list'), listSearchEl = q('#wb-list-search');
-  const filterBtn = q('#wb-filter-btn'), filterDotEl = q('#wb-filter-dot'), filterPopEl = q('#wb-filter-pop');
-  const danglingSepEl = q('#wb-dangling-sep'), danglingWrapEl = q('#wb-dangling-wrap'), danglingLabelEl = q('#wb-dangling-label'), danglingCbEl = q('#wb-toggle-dangling');
-  const selAllBtn = q('#wb-sel-all'), batchFloatEl = q('#wb-batch-float'), batchCountEl = q('#wb-batch-count'), batchCancelEl = q('#wb-batch-cancel');
-  const targetEl = q('#wb-target'), probeWrapEl = q('#wb-probe-wrap'), probeLabelEl = q('#wb-probe-label'), probeRowEl = q('#wb-probe-row');
-  const recWrapEl = q('#wb-rec-wrap'), recRowEl = q('#wb-rec-row'), libSectionLabelEl = q('#wb-lib-section-label'), gridEl = q('#wb-lib-grid');
-  const summaryEl = q('#wb-lib-summary'), pageEl = q('#wb-lib-page'), prevBtn = q('#wb-lib-prev'), nextBtn = q('#wb-lib-next');
-  const libSearchEl = q('#wb-lib-search'), toggleImportBtn = q('#wb-toggle-import'), importDrawerEl = q('#wb-import-drawer'), urlInputEl = q('#wb-lib-url');
-  const autoDetectBtn = q('#wb-auto-detect'), autoBtn = q('#wb-auto'), settingsBtn = q('#wb-settings-btn'), gearDotEl = q('#wb-gear-dot'), pickerBarEl = q('.ic-picker-bar'), progressEl = q('#wb-progress'), progressTextEl = q('#wb-progress-text'), progressBarEl = q('#wb-progress-bar');
+  const subEl = q('#wb-sub'), alertEl = q('#wb-alert'), galleryEl = q('#wb-gallery'), listSearchEl = q('#wb-list-search');
+  const statusSegEl = q('#wb-status-seg'), danglingBtn = q('#wb-dangling-btn'), batchToggleBtn = q('#wb-batch-toggle');
+  const batchBarEl = q('#wb-batch-bar'), batchCountEl = q('#wb-batch-count'), selAllBtn = q('#wb-sel-all'), batchCancelEl = q('#wb-batch-cancel'), batchApplyBtn = q('#wb-batch-apply');
+  const autoDetectBtn = q('#wb-auto-detect'), autoBtn = q('#wb-auto'), settingsBtn = q('#wb-settings-btn'), gearDotEl = q('#wb-gear-dot');
+  const progressEl = q('#wb-progress'), progressTextEl = q('#wb-progress-text'), progressBarEl = q('#wb-progress-bar');
 
-  let activeTab = 'images', composeMounted = true, showDangling = false, listFilter = '', statusFilter = 'all';
+  let activeTab = 'images', composeMounted = true, showDangling = false, listFilter = '', statusFilter = 'all', batchMode = false;
   const itemsByTab = { images: [], containers: [], compose: [], apps: [] };
   const loadedByTab = { images: false, containers: false, compose: false, apps: false };
   const currentByTab = { images: null, containers: null, compose: null, apps: null };
   const loadSeqByTab = { images: 0, containers: 0, compose: 0, apps: 0 };
   const selectedKeys = new Set(), recCache = new Map();
   let lib = { q: '', source: 'hd', page: 1, pages: 1, total: 0, items: [] }, libBooted = false, usedIcons = [], usedBooted = false;
-  let recItems = [], probeState = { key: '', label: '', items: [] }, libSeq = 0, recSeq = 0, usedSeq = 0, applying = false;
-  const busyEls = [targetEl, pickerBarEl, gridEl, recRowEl, probeRowEl, importDrawerEl];
+  let recItems = [], probeState = { key: '', label: '', items: [] }, savedUrlDraft = '';
+  let libSeq = 0, recSeq = 0, usedSeq = 0, applying = false;
+  let picker = null;
+
   const setBusy = (on, text = '', done = 0, total = 1) => {
     section.classList.toggle('is-busy', on); section.setAttribute('aria-busy', String(on));
-    busyEls.forEach(el => { el.inert = on; });
+    picker?.panel?.classList.toggle('is-busy', on);
     progressEl.classList.toggle('hidden', !on);
     if (on) { progressTextEl.textContent = text; progressBarEl.max = Math.max(1, total); progressBarEl.value = done; }
   };
@@ -177,18 +173,19 @@ function ensureIconWorkbench() {
     return it.icon?.external && it.slug ? dockerIconUrl('docker', it.slug, it.slug, '') : '';
   };
 
-  section.addEventListener('error', (e) => {
+  const onImgError = (e) => {
     const img = e.target;
     if (!(img instanceof HTMLImageElement)) return;
-    const wrap = img.closest('.ic-t-thumb, .ic-target-preview');
-    if (wrap) { wrap.classList.add('is-empty'); wrap.innerHTML = wrap.classList.contains('ic-target-preview') ? EMPTY_HERO_SVG : EMPTY_THUMB_SVG; return; }
+    const wrap = img.closest('.ic-card__thumb, .ic-target-preview');
+    if (wrap) { wrap.classList.add('is-empty'); wrap.innerHTML = EMPTY_SVG; return; }
     img.classList.add('ic-img-broken');
-  }, true);
+  };
+  section.addEventListener('error', onImgError, true);
 
+  const baseRows = () => (itemsByTab[activeTab] || []).filter(it => activeTab !== 'images' || showDangling || !isDanglingImage(it));
   const visibleRows = () => {
     const needle = listFilter.trim().toLowerCase();
-    return (itemsByTab[activeTab] || []).filter(it => {
-      if (activeTab === 'images' && !showDangling && isDanglingImage(it)) return false;
+    return baseRows().filter(it => {
       if (statusFilter === 'unset' && !isItemUnset(it)) return false;
       if (statusFilter === 'custom' && !isItemCustom(it)) return false;
       return !needle || it.title.toLowerCase().includes(needle) || (it.subtitle || '').toLowerCase().includes(needle) || (it.searchExtra || '').toLowerCase().includes(needle);
@@ -203,6 +200,55 @@ function ensureIconWorkbench() {
     else if (it.kind === 'compose') hints.push(it.title, it.projectName, repoShort(it.icon?.inherited_image));
     else if (it.kind === 'app') hints.push(APP_RECOMMEND_HINTS[it.appId], it.title, it.appId?.replace(/^trim[._]/, ''));
     return hints.filter(Boolean).join(',');
+  };
+
+  const cardStateMeta = (it) => {
+    if (it.kind === 'image') {
+      const used = it.raw?.used_by?.length || 0, suffix = used ? ` · ${used} 个容器` : '';
+      if (it.icon?.overridden) return { cls: 'warn', text: '已被系统覆盖' + suffix, warn: true };
+      if (it.icon?.assigned) return { cls: 'custom', text: '已替换' + suffix };
+      if (it.icon?.external) return { cls: 'ext', text: '外部图标' + suffix };
+      return { cls: '', text: '未设图' + suffix };
+    }
+    if (it.kind === 'container') {
+      const img = (it.raw?.image || '').split('/').pop();
+      if (it.custom) return { cls: 'custom', text: '容器独立' + (img ? ` · ${img}` : '') };
+      if (it.imageIcon) return { cls: 'inherited', text: '继承镜像' + (img ? ` · ${img}` : '') };
+      return { cls: '', text: '未设图' + (img ? ` · ${img}` : '') };
+    }
+    if (it.kind === 'compose') {
+      if (it.icon?.assigned) return { cls: 'custom', text: '独立图标' };
+      if (it.icon?.inherited) return { cls: 'inherited', text: `继承 ${(it.icon.inherited_image || it.icon.inherited_slug).split('/').pop()}` };
+      return { cls: '', text: '未设图' };
+    }
+    if (isAppUnmounted(it)) return { cls: 'warn', text: '未挂载 · 需恢复', warn: true };
+    return it.assigned ? { cls: 'custom', text: '已替换' } : { cls: '', text: '默认图标' };
+  };
+
+  const renderSummaryAndFilters = () => {
+    const all = baseRows(), unsetN = all.filter(isItemUnset).length, customN = all.filter(isItemCustom).length;
+    const lbl = TAB_META[activeTab].label;
+    if (loadedByTab[activeTab]) {
+      const bits = [`${all.length} 个${lbl}`];
+      if (customN) bits.push(`${customN} 项已替换`);
+      if (unsetN) bits.push(`${unsetN} 项待设图`);
+      else if (all.length) bits.push('全部已有图标');
+      subEl.textContent = bits.join(' · ');
+    }
+    const labels = { all: '全部', unset: unsetN ? `未设图 ${unsetN}` : '未设图', custom: '已替换' };
+    statusSegEl.querySelectorAll('[data-wb-filter]').forEach(btn => {
+      const f = btn.dataset.wbFilter;
+      btn.setAttribute('aria-pressed', String(f === statusFilter));
+      btn.textContent = labels[f] || f;
+    });
+    const danglingCount = activeTab === 'images' ? itemsByTab.images.filter(isDanglingImage).length : 0;
+    danglingBtn.classList.toggle('hidden', activeTab !== 'images' || danglingCount === 0);
+    danglingBtn.setAttribute('aria-pressed', String(showDangling));
+    danglingBtn.textContent = `无标签 (${danglingCount})`;
+    batchToggleBtn.setAttribute('aria-pressed', String(batchMode));
+    batchBarEl.classList.toggle('hidden', !batchMode);
+    batchCountEl.textContent = `已选 ${selectedKeys.size} 项`;
+    batchApplyBtn.disabled = selectedKeys.size === 0;
   };
 
   const renderGearDot = () => {
@@ -252,212 +298,35 @@ function ensureIconWorkbench() {
     alertEl.classList.add('hidden'); alertEl.innerHTML = '';
   };
 
-  const renderFilterMenu = () => {
-    const danglingCount = activeTab === 'images' ? itemsByTab.images.filter(isDanglingImage).length : 0;
-    const showDangRow = activeTab === 'images' && danglingCount > 0;
-    danglingSepEl.classList.toggle('hidden', !showDangRow); danglingWrapEl.classList.toggle('hidden', !showDangRow);
-    danglingLabelEl.textContent = `无标签镜像 (${danglingCount})`; danglingCbEl.checked = showDangling;
-    filterPopEl.querySelectorAll('[data-wb-filter]').forEach(btn => {
-      const on = btn.dataset.wbFilter === statusFilter;
-      btn.setAttribute('aria-pressed', String(on)); btn.lastElementChild.textContent = on ? '✓' : '';
-    });
-    filterDotEl.classList.toggle('hidden', statusFilter === 'all' && !(showDangRow && showDangling));
-  };
-
-  const mark = (cls, title) => `<span class="ic-state-mark ${cls}" title="${title}" role="img" aria-label="${title}"></span>`;
-  const rowMarkHtml = (it) => {
-    if (it.kind === 'container') return it.custom ? mark('custom', '容器独立图标') : (it.imageIcon ? mark('inherited', '继承镜像图标') : '');
-    if (it.kind === 'compose') return it.icon?.assigned ? mark('custom', '独立图标') : (it.icon?.inherited ? mark('inherited', '继承镜像图标') : '');
-    if (it.kind === 'app') return isAppUnmounted(it) ? mark('warn', '未挂载') : (it.assigned ? mark('custom', '已替换') : '');
-    return it.icon?.overridden ? mark('warn', '已被系统覆盖') : it.icon?.assigned ? mark('custom', '已替换') : it.icon?.external ? mark('ext', '外部已有图标') : '';
-  };
-
-  const syncListSelectionState = () => {
-    const cur = getCurrent();
-    paneLeftEl.classList.toggle('has-checks', selectedKeys.size > 0);
-    batchFloatEl.classList.toggle('hidden', selectedKeys.size === 0);
-    batchCountEl.textContent = `已选 ${selectedKeys.size} 项`;
-    listEl.querySelectorAll('.ic-t-row').forEach(row => {
-      const btn = row.querySelector('[data-key]'), cb = row.querySelector('[data-check-key]');
-      const key = btn?.dataset.key || '', active = Boolean(cur && cur.key === key), checked = selectedKeys.has(key);
-      row.classList.toggle('is-active', active);
-      row.classList.toggle('is-checked', checked);
-      if (btn) btn.setAttribute('aria-pressed', String(active));
-      if (cb && cb.checked !== checked) cb.checked = checked;
-    });
-  };
-  const refreshSelectionViews = () => { syncListSelectionState(); renderTargetHead(); renderRecommendations(); renderLibrary(); };
-
-  const renderList = () => {
-    renderFilterMenu();
-    const rows = visibleRows(), cur = getCurrent();
-    paneLeftEl.classList.toggle('has-checks', selectedKeys.size > 0);
-    batchFloatEl.classList.toggle('hidden', selectedKeys.size === 0);
-    batchCountEl.textContent = `已选 ${selectedKeys.size} 项`;
+  const renderGallery = () => {
+    renderSummaryAndFilters();
+    const rows = visibleRows();
     if (!rows.length) {
-      listEl.innerHTML = `<div class="ic-empty-note">${listFilter || statusFilter !== 'all' ? '当前筛选下没有匹配项 <button type="button" class="btn btn-sm ghost ic-mt-sm" id="wb-reset-filter">重置筛选</button>' : '暂无项目'}</div>`;
-      const resetBtn = listEl.querySelector('#wb-reset-filter');
-      if (resetBtn) resetBtn.onclick = () => { listFilter = listSearchEl.value = ''; statusFilter = 'all'; renderList(); };
+      galleryEl.innerHTML = `<div class="panel ic-grid-span"><div class="empty-state"><b>${listFilter || statusFilter !== 'all' ? '没有匹配的图标项' : '暂无项目'}</b>${listFilter || statusFilter !== 'all' ? '可调整筛选条件或清空关键词。<div class="ic-mt-sm"><button type="button" class="btn btn-sm" id="wb-reset-filter">重置筛选</button></div>' : '当前分类下还没有可管理的项目。'}</div></div>`;
+      const resetBtn = galleryEl.querySelector('#wb-reset-filter');
+      if (resetBtn) resetBtn.onclick = () => { listFilter = listSearchEl.value = ''; statusFilter = 'all'; renderGallery(); };
       return;
     }
-    listEl.innerHTML = rows.map(it => {
-      const active = cur && cur.key === it.key, checked = selectedKeys.has(it.key), url = itemThumbUrl(it);
-      const thumb = url ? `<div class="ic-t-thumb${it.icon?.external ? ' is-ext' : ''}"><img src="${url}" alt="" loading="lazy" decoding="async"></div>` : `<div class="ic-t-thumb is-empty">${EMPTY_THUMB_SVG}</div>`;
-      const stateDot = it.kind === 'container' ? `<span class="state-dot ${it.state === 'running' ? 'on' : ''}" title="${esc(it.status || it.state || '')}"></span>` : '';
-      return `<div class="ic-t-row${active ? ' is-active' : ''}${checked ? ' is-checked' : ''}"><input type="checkbox" class="ic-t-check" data-check-key="${esc(it.key)}" aria-label="勾选 ${esc(it.title)}"${checked ? ' checked' : ''}><button type="button" class="ic-t-btn" data-key="${esc(it.key)}" aria-pressed="${Boolean(active)}">${thumb}<div class="ic-t-meta"><div class="ic-t-name">${stateDot}<span class="txt">${esc(it.title)}</span></div><div class="ic-t-sub">${esc(it.subtitle || '')}</div></div>${rowMarkHtml(it)}</button></div>`;
+    const shortImg = (t) => { const ps = t.split('/'), last = ps[ps.length - 1]; return /^(?:server|app|web|main|core|api|ui|client|backend|frontend|service|bot|proxy|agent|runner)(?::|$)/i.test(last) && ps.length >= 2 ? `${ps[ps.length - 2]}/${last}` : last; };
+    galleryEl.innerHTML = rows.map(it => {
+      const selected = batchMode && selectedKeys.has(it.key), url = itemThumbUrl(it), st = cardStateMeta(it);
+      const displayTitle = it.kind === 'image' && it.title.includes('/') ? shortImg(it.title) : it.title;
+      const thumb = url ? `<div class="ic-card__thumb${it.icon?.external ? ' is-ext' : ''}"><img src="${url}" alt="" loading="lazy" decoding="async"></div>` : `<div class="ic-card__thumb is-empty">${EMPTY_SVG}</div>`;
+      const runDot = it.kind === 'container' ? `<span class="state-dot ${it.state === 'running' ? 'on' : ''}" title="${esc(it.status || it.state || '')}"></span>` : '';
+      const tail = batchMode ? `<span class="ic-card__check" aria-hidden="true">${selected ? '✓' : ''}</span>` : `<span class="ic-card__arrow" aria-hidden="true">${icon('chevronRight', 15)}</span>`;
+      return `<button type="button" class="ic-card${selected ? ' is-selected' : ''}${st.warn ? ' is-warn' : ''}" data-key="${esc(it.key)}" title="${esc(it.title)}"${batchMode ? ` aria-pressed="${selected}"` : ''}>${thumb}<div class="ic-card__meta"><div class="ic-card__title">${runDot}<span class="txt">${esc(displayTitle)}</span></div><div class="ic-card__sub"><span class="ic-state-mark ${st.cls}"></span><span class="txt">${esc(st.text)}</span></div></div>${tail}</button>`;
     }).join('');
-    listEl.querySelectorAll('[data-check-key]').forEach(cb => {
-      cb.onchange = () => { if (cb.checked) selectedKeys.add(cb.dataset.checkKey); else selectedKeys.delete(cb.dataset.checkKey); refreshSelectionViews(); };
-    });
-    listEl.querySelectorAll('[data-key]').forEach(btn => {
-      btn.onclick = () => {
-        setCurrent((itemsByTab[activeTab] || []).find(x => x.key === btn.dataset.key) || null);
-        syncListSelectionState(); renderTargetHead(); renderLibrary(); loadRecommendations();
+    galleryEl.querySelectorAll('[data-key]').forEach(card => {
+      card.onclick = () => {
+        const key = card.dataset.key, item = (itemsByTab[activeTab] || []).find(x => x.key === key);
+        if (!item) return;
+        if (batchMode) {
+          if (selectedKeys.has(key)) selectedKeys.delete(key); else selectedKeys.add(key);
+          renderGallery(); return;
+        }
+        setCurrent(item); openPickerDrawer(false);
       };
     });
-  };
-
-  const renderTargetHead = () => {
-    const checkedItems = selectedKeys.size ? (itemsByTab[activeTab] || []).filter(x => selectedKeys.has(x.key)) : [];
-    if (checkedItems.length) {
-      const names = checkedItems.slice(0, 4).map(x => x.title).join('、') + (checkedItems.length > 4 ? ` 等 ${checkedItems.length} 项` : '');
-      targetEl.innerHTML = `<div class="ic-target-text"><h3>批量套用 · 已选 ${checkedItems.length} 项</h3><p>${esc(names)}</p></div><div class="ic-target-acts"><button class="btn btn-sm" id="wb-batch-top-cancel" type="button">退出批量</button></div>`;
-      targetEl.querySelector('#wb-batch-top-cancel').onclick = () => { selectedKeys.clear(); refreshSelectionViews(); };
-      renderProbeCandidates(); return;
-    }
-    const cur = getCurrent();
-    if (!cur) { targetEl.innerHTML = '<div class="ic-target-text"><p>请在左侧选择目标</p></div>'; return; }
-    const thumbUrl = itemThumbUrl(cur);
-    const thumb = thumbUrl ? `<div class="ic-target-preview${cur.icon?.external ? ' is-ext' : ''}"><img src="${thumbUrl}" alt=""></div>` : `<div class="ic-target-preview is-empty">${EMPTY_HERO_SVG}</div>`;
-    let sub = '', acts = '';
-    if (cur.kind === 'image') {
-      const assigned = Boolean(cur.icon?.assigned), usedCount = cur.raw?.used_by?.length || 0;
-      sub = `${cur.slug}${usedCount ? ` · ${usedCount} 个容器共用` : ''} · ${cur.icon?.overridden ? '已被系统覆盖' : assigned ? '已替换' : cur.icon?.external ? '外部图标' : '默认图标'}`;
-      if (usedCount > 0) acts += '<button class="btn btn-sm" id="wb-act-probe" type="button" title="从该镜像运行中的容器读取 LABEL 或网页图标">抓取网页图标</button>';
-      if (cur.icon?.overridden) acts += '<button class="btn btn-sm" id="wb-act-reapply" type="button">重应用</button><button class="btn btn-sm ghost" id="wb-act-forget" type="button">放弃</button>';
-      if (assigned) acts += '<button class="btn btn-sm" id="wb-act-restore" type="button">还原</button>';
-    } else if (cur.kind === 'container') {
-      sub = `${cur.raw?.image || ''} · ${cur.custom ? '容器独立图标' : (cur.imageIcon ? '继承镜像图标' : '默认图标')}`;
-      acts += '<button class="btn btn-sm" id="wb-act-probe" type="button" title="从该容器读取 LABEL 或本机网页图标">抓取网页图标</button>';
-      if (cur.custom) acts += '<button class="btn btn-sm" id="wb-act-restore" type="button">恢复继承</button>';
-    } else if (cur.kind === 'compose') {
-      const folder = (cur.folder || '').split('/').pop() || cur.projectName;
-      sub = cur.icon?.assigned ? `${folder} · 独立图标` : cur.icon?.inherited ? `自动继承 ${cur.icon.inherited_image || cur.icon.inherited_slug}` : `${folder} · 默认图标`;
-      acts += '<button class="btn btn-sm" id="wb-act-probe" type="button" title="从该 Compose 项目运行中的容器抓取网页图标">抓取网页图标</button>';
-      if (cur.icon?.assigned) acts += `<button class="btn btn-sm" id="wb-act-restore" type="button">${cur.icon?.inherited_slug ? '恢复继承' : '还原'}</button>`;
-    } else if (cur.kind === 'app') {
-      const unmounted = isAppUnmounted(cur);
-      sub = `${cur.appId} · ${unmounted ? '未挂载' : (cur.assigned ? '已替换' : '默认图标')}`;
-      if (unmounted) acts += '<button class="btn btn-sm" id="wb-act-reapply" type="button">恢复挂载</button><button class="btn btn-sm ghost" id="wb-act-forget" type="button">放弃</button>';
-      if (cur.assigned) acts += '<button class="btn btn-sm" id="wb-act-restore" type="button">还原</button>';
-    }
-    targetEl.innerHTML = `${thumb}<div class="ic-target-text"><h3>${esc(cur.title)}</h3>${sub ? `<p>${esc(sub)}</p>` : ''}</div>${acts ? `<div class="ic-target-acts">${acts}</div>` : ''}`;
-    renderProbeCandidates();
-
-    const probeBtn = targetEl.querySelector('#wb-act-probe');
-    if (probeBtn) probeBtn.onclick = async () => {
-      const body = cur.kind === 'container' ? { container: cur.containerName } : cur.kind === 'compose' ? { compose_project: cur.title || cur.projectName } : { slug: cur.slug };
-      probeBtn.disabled = true; probeBtn.textContent = '探测中…';
-      try {
-        const res = await api(`${DOCKER_PATCH}/probe`, { method: 'POST', body }), cands = res.candidates || [];
-        probeState = cands.length ? { key: `${cur.kind}:${cur.key}`, label: `从容器「${res.container || cur.title}」探测到 ${cands.length} 个图标（点击直接应用）`, items: cands } : { key: '', label: '', items: [] };
-        renderProbeCandidates();
-        toast(res.message || (cands.length ? `探测到 ${cands.length} 个图标` : '未探测到可用的网页图标'), cands.length ? 'ok' : 'warn');
-      } catch (err) { toast('探测失败：' + (err.message || err), 'err'); }
-      finally { if (probeBtn.isConnected) { probeBtn.disabled = false; probeBtn.textContent = '抓取网页图标'; } }
-    };
-    const restoreBtn = targetEl.querySelector('#wb-act-restore');
-    if (restoreBtn) restoreBtn.onclick = async () => {
-      const title = cur.kind === 'container' || (cur.kind === 'compose' && cur.icon?.inherited_slug) ? '恢复继承镜像图标？' : '还原默认图标？';
-      if (!await askConfirm({ title, desc: `将清除「${cur.title}」的自定义图标。`, confirmText: '确认' })) return;
-      try {
-        let res;
-        if (cur.kind === 'image') { res = await api(`${DOCKER_PATCH}/restore`, { method: 'POST', body: { slug: cur.slug } }); loadedByTab.containers = loadedByTab.compose = false; }
-        else if (cur.kind === 'container') res = await api(`${DOCKER_PATCH}/container-restore`, { method: 'POST', body: { container: cur.containerName } });
-        else if (cur.kind === 'compose') res = await api(`${COMPOSE_PATCH}/restore`, { method: 'POST', body: { project: cur.projectName } });
-        else res = await api(`${APPICON_PATCH}/restore`, { method: 'POST', body: { app: cur.appId } });
-        const r = (res.results || [])[0] || {};
-        toast(r.message || (res.restored ? '已还原' : '未还原'), r.status === 'failed' || r.status === 'skipped' ? 'warn' : 'ok');
-        await Promise.all([loadTab(activeTab, true), loadUsedIcons()]); loadPatches().catch(() => {});
-      } catch (err) { toast('还原失败：' + err.message, 'err'); }
-    };
-    const reapplyBtn = targetEl.querySelector('#wb-act-reapply');
-    if (reapplyBtn) reapplyBtn.onclick = async () => {
-      try {
-        const res = await api(cur.kind === 'app' ? `${APPICON_PATCH}/reapply` : `${DOCKER_PATCH}/reapply`, { method: 'POST', body: cur.kind === 'app' ? { app: cur.appId } : { slug: cur.slug } });
-        toast(res.reapplied ? '已重新应用' : (res.message || '无需处理'), res.reapplied ? 'ok' : 'warn');
-        await loadTab(activeTab, true); loadPatches().catch(() => {});
-      } catch (err) { toast('操作失败：' + err.message, 'err'); }
-    };
-    const forgetBtn = targetEl.querySelector('#wb-act-forget');
-    if (forgetBtn) forgetBtn.onclick = async () => {
-      if (!await askConfirm({ title: '放弃记录？', desc: '仅移除记录，不动当前图标文件。', confirmText: '放弃' })) return;
-      try {
-        const res = await api(cur.kind === 'app' ? `${APPICON_PATCH}/forget` : `${DOCKER_PATCH}/forget`, { method: 'POST', body: cur.kind === 'app' ? { app: cur.appId } : { slug: cur.slug } });
-        toast(res.message || '已放弃记录', res.status === 'forgotten' ? 'ok' : 'warn');
-        await Promise.all([loadTab(activeTab, true), loadUsedIcons()]); loadPatches().catch(() => {});
-      } catch (err) { toast('操作失败：' + err.message, 'err'); }
-    };
-  };
-
-  const renderProbeCandidates = () => {
-    const cur = getCurrent(), curKey = cur ? `${cur.kind}:${cur.key}` : '';
-    const show = Boolean(probeState.items.length && probeState.key === curKey && selectedKeys.size === 0);
-    probeWrapEl.classList.toggle('hidden', !show);
-    if (!show) { probeRowEl.innerHTML = ''; return; }
-    probeLabelEl.textContent = probeState.label || '从容器探测到的图标';
-    probeRowEl.innerHTML = probeState.items.map((it, idx) => {
-      const dim = it.width && it.height ? `${it.width}×${it.height}` : (it.mime === 'image/svg+xml' ? 'SVG' : it.origin);
-      return `<button type="button" class="ic-rec-pill" data-probe-idx="${idx}" title="${esc(it.source_url || it.origin)}"><img alt=""><span>${esc(dim)}${it.ready_png ? '' : ' · 自动转PNG'}</span></button>`;
-    }).join('');
-    probeRowEl.querySelectorAll('[data-probe-idx]').forEach(btn => {
-      const it = probeState.items[Number(btn.dataset.probeIdx)], imgEl = btn.querySelector('img');
-      if (imgEl && it && isSafeImageDataUrl(it.data_url)) imgEl.src = it.data_url;
-      btn.onclick = async () => {
-        if (!it) return;
-        const frozen = snapshotTargets(), frozenTitle = frozen.targets[0]?.title || cur?.title || 'web-icon';
-        try {
-          const b64 = it.ready_png && it.png_base64 ? it.png_base64 : await dataUrlToPngBase64(it.data_url, 256);
-          await applyToTargets({ image_base64: b64, name: frozenTitle + '.png' }, '容器网页图标', frozen);
-        } catch (err) { toast('转换或应用失败：' + (err.message || err), 'err'); }
-      };
-    });
-  };
-
-  const renderRecommendations = () => {
-    const show = recItems.length > 0 && selectedKeys.size === 0 && lib.source !== 'used' && !lib.q.trim();
-    recWrapEl.classList.toggle('hidden', !show);
-    if (!show) { recRowEl.innerHTML = ''; return; }
-    recRowEl.innerHTML = recItems.map(it => `<button type="button" class="ic-rec-pill" data-rec="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"><img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy"><span>${esc(it.label)}</span></button>`).join('');
-    recRowEl.querySelectorAll('[data-rec]').forEach(btn => {
-      btn.onclick = () => {
-        const [source, name] = btn.dataset.rec.split('|');
-        applyToTargets({ source, name }, recItems.find(i => i.source === source && i.name === name)?.label || name);
-      };
-    });
-  };
-
-  const loadRecommendations = async () => {
-    const qStr = buildHints(getCurrent()), src = ['hd', 'selfhst', 'dash', 'local'].includes(lib.source) ? lib.source : 'hd';
-    if (!qStr) { ++recSeq; recItems = []; renderRecommendations(); return; }
-    const cacheKey = `${src}:${qStr}`;
-    if (recCache.has(cacheKey)) { ++recSeq; recItems = recCache.get(cacheKey); renderRecommendations(); return; }
-    const seq = ++recSeq;
-    try {
-      const res = await api(`${DOCKER_PATCH}/recommend?q=${encodeURIComponent(qStr)}&source=${encodeURIComponent(src)}&limit=6`);
-      if (seq !== recSeq || !section.isConnected) return;
-      recItems = res.items || []; recCache.set(cacheKey, recItems); renderRecommendations();
-    } catch (_) { if (seq === recSeq) { recItems = []; renderRecommendations(); } }
-  };
-
-  const loadUsedIcons = async () => {
-    const seq = ++usedSeq;
-    try {
-      const res = await api(`${DOCKER_PATCH}/used-icons`);
-      if (seq !== usedSeq || !section.isConnected) return;
-      usedIcons = res.items || []; usedBooted = true;
-      if (lib.source === 'used') renderLibrary();
-    } catch (_) {}
   };
 
   const applyOne = async (target, payload) => {
@@ -482,22 +351,19 @@ function ensureIconWorkbench() {
   };
 
   const snapshotTargets = () => ({
-    tab: activeTab, hadBatch: selectedKeys.size > 0,
-    targets: selectedKeys.size ? (itemsByTab[activeTab] || []).filter(x => selectedKeys.has(x.key)).map(x => ({ ...x })) : (getCurrent() ? [{ ...getCurrent() }] : []),
+    tab: activeTab, hadBatch: Boolean(picker?.batch),
+    targets: picker?.batch ? (itemsByTab[activeTab] || []).filter(x => selectedKeys.has(x.key)).map(x => ({ ...x })) : (getCurrent() ? [{ ...getCurrent() }] : []),
   });
 
   const applyToTargets = async (payload, label, frozen = null) => {
     if (applying) return;
     const snap = frozen || snapshotTargets(), targetTab = snap.tab, targets = snap.targets || [];
     if (!isPatchOn(targetTab)) { toast(`请先开启「${TAB_META[targetTab].patchName}」`, 'warn'); return; }
-    if (!targets.length) { toast('请先在左侧选择目标', 'warn'); return; }
+    if (!targets.length) { toast('请先选择目标', 'warn'); return; }
     if (targets.length > 1) {
       const ok = await askConfirm({
-        title: `批量替换 ${targets.length} 项图标`,
-        desc: `将把图标「${label}」应用到已勾选的 ${targets.length} 个目标。`,
-        list: targets.slice(0, 6).map(t => t.title || t.key),
-        note: targets.length > 6 ? `仅展示前 6 项，共 ${targets.length} 项。` : '',
-        confirmText: '确认替换',
+        title: `批量替换 ${targets.length} 项图标`, desc: `将把图标「${label}」应用到已勾选的 ${targets.length} 个目标。`,
+        list: targets.slice(0, 6).map(t => t.title || t.key), note: targets.length > 6 ? `仅展示前 6 项，共 ${targets.length} 项。` : '', confirmText: '确认替换',
       });
       if (!ok) return;
     }
@@ -517,17 +383,168 @@ function ensureIconWorkbench() {
         } catch (err) { failCount++; lastErr = err.message || String(err); failedNames.push(target.title || target.key); }
       }
       if (targets.length === 1) toast(okCount ? `已替换「${targets[0].title}」为 ${label}` : '替换失败：' + lastErr, okCount ? 'ok' : 'err');
-      else toast(`批量应用完成：成功 ${okCount} 项${failCount ? `，失败 ${failCount} 项（已保留勾选：${failedNames.slice(0, 3).join('、')}${failedNames.length > 3 ? '…' : ''}；${lastErr}）` : ''}`, failCount ? 'warn' : 'ok');
+      else toast(`批量应用完成：成功 ${okCount} 项${failCount ? `，失败 ${failCount} 项（${failedNames.slice(0, 3).join('、')}${failedNames.length > 3 ? '…' : ''}；${lastErr}）` : ''}`, failCount ? 'warn' : 'ok');
       if (targetTab === 'images' && okCount) loadedByTab.containers = loadedByTab.compose = false;
+      if (snap.hadBatch && selectedKeys.size === 0) { batchMode = false; picker?.close?.(); }
       setBusy(true, '应用完成，正在刷新列表…', targets.length, targets.length);
       await Promise.all([loadTab(targetTab, true), loadUsedIcons()]); loadPatches().catch(() => {});
     } finally { applying = false; setBusy(false); }
   };
 
-  const renderLibrary = () => {
+  const renderPickerHeadAndOps = () => {
+    if (!picker) return;
+    const { headEl, opsEl } = picker;
+    if (picker.batch) {
+      const items = (itemsByTab[activeTab] || []).filter(x => selectedKeys.has(x.key));
+      const names = items.slice(0, 3).map(x => x.title).join('、') + (items.length > 3 ? ` 等 ${items.length} 项` : '');
+      headEl.innerHTML = `<div class="ic-target-text"><h3>批量换图标 · 已选 ${items.length} 项</h3><p>${esc(names || '未选择目标')}</p></div><button type="button" class="btn btn-sm ghost icon-only" data-pk-close aria-label="关闭">✕</button>`;
+      opsEl.innerHTML = `<span class="muted">点击下方任意图标即可批量套用</span><span class="spacer"></span><button type="button" class="btn btn-sm" data-pk-import aria-expanded="${!picker.importEl.classList.contains('hidden')}">上传 / 直链</button>`;
+      bindPickerHeaderButtons(); return;
+    }
     const cur = getCurrent();
+    if (!cur) { picker.close(); return; }
+    const rows = visibleRows(), idx = rows.findIndex(x => x.key === cur.key);
+    const thumbUrl = itemThumbUrl(cur), st = cardStateMeta(cur);
+    const thumb = thumbUrl ? `<div class="ic-target-preview${cur.icon?.external ? ' is-ext' : ''}"><img src="${thumbUrl}" alt=""></div>` : `<div class="ic-target-preview is-empty">${EMPTY_SVG}</div>`;
+    headEl.innerHTML = `${thumb}<div class="ic-target-text"><h3 title="${esc(cur.title)}">${esc(cur.title)}</h3><p>${esc(st.text)}</p></div><div class="ic-picker-head__nav"><button type="button" class="btn btn-sm ghost icon-only" data-pk-step="-1" title="上一个"${idx <= 0 ? ' disabled' : ''}>${icon('chevronLeft', 15)}</button><button type="button" class="btn btn-sm ghost icon-only" data-pk-step="1" title="下一个"${idx < 0 || idx >= rows.length - 1 ? ' disabled' : ''}>${icon('chevronRight', 15)}</button><button type="button" class="btn btn-sm ghost icon-only" data-pk-close aria-label="关闭">✕</button></div>`;
+    let acts = '';
+    const canProbe = (cur.kind === 'image' && (cur.raw?.used_by?.length || 0) > 0) || cur.kind === 'container' || cur.kind === 'compose';
+    if (canProbe) acts += '<button type="button" class="btn btn-sm" data-pk-act="probe" title="从运行中容器读取 LABEL 或网页图标">抓取网页图标</button>';
+    if ((cur.kind === 'image' && cur.icon?.overridden) || (cur.kind === 'app' && isAppUnmounted(cur))) {
+      acts += `<button type="button" class="btn btn-sm" data-pk-act="reapply">${cur.kind === 'app' ? '恢复挂载' : '重应用'}</button><button type="button" class="btn btn-sm ghost" data-pk-act="forget">放弃</button>`;
+    }
+    if ((cur.kind === 'image' && cur.icon?.assigned) || (cur.kind === 'container' && cur.custom) || (cur.kind === 'compose' && cur.icon?.assigned) || (cur.kind === 'app' && cur.assigned)) {
+      const lbl = cur.kind === 'container' || (cur.kind === 'compose' && cur.icon?.inherited_slug) ? '恢复继承' : '还原';
+      acts += `<button type="button" class="btn btn-sm" data-pk-act="restore">${lbl}</button>`;
+    }
+    opsEl.innerHTML = `${acts}<span class="spacer"></span><button type="button" class="btn btn-sm" data-pk-import aria-expanded="${!picker.importEl.classList.contains('hidden')}">上传 / 直链</button>`;
+    bindPickerHeaderButtons(cur, rows, idx);
+  };
+
+  const bindPickerHeaderButtons = (cur = null, rows = [], idx = -1) => {
+    if (!picker) return;
+    picker.headEl.querySelector('[data-pk-close]').onclick = () => picker.close();
+    picker.headEl.querySelectorAll('[data-pk-step]').forEach(btn => {
+      btn.onclick = () => {
+        const next = rows[idx + Number(btn.dataset.pkStep)];
+        if (!next) return;
+        setCurrent(next); probeState = { key: '', label: '', items: [] };
+        renderPickerHeadAndOps(); renderPickerProbe(); renderPickerLibrary(); loadRecommendations();
+      };
+    });
+    const impBtn = picker.opsEl.querySelector('[data-pk-import]');
+    if (impBtn) impBtn.onclick = () => {
+      const hidden = picker.importEl.classList.toggle('hidden');
+      impBtn.setAttribute('aria-expanded', String(!hidden));
+      if (!hidden) picker.urlEl.focus();
+    };
+    const probeBtn = picker.opsEl.querySelector('[data-pk-act="probe"]');
+    if (probeBtn && cur) probeBtn.onclick = async () => {
+      const body = cur.kind === 'container' ? { container: cur.containerName } : cur.kind === 'compose' ? { compose_project: cur.title || cur.projectName } : { slug: cur.slug };
+      probeBtn.disabled = true; probeBtn.textContent = '探测中…';
+      try {
+        const res = await api(`${DOCKER_PATCH}/probe`, { method: 'POST', body }), cands = res.candidates || [];
+        probeState = cands.length ? { key: `${cur.kind}:${cur.key}`, label: `从容器「${res.container || cur.title}」探测到 ${cands.length} 个图标（点击应用）`, items: cands } : { key: '', label: '', items: [] };
+        renderPickerProbe();
+        toast(res.message || (cands.length ? `探测到 ${cands.length} 个图标` : '未探测到可用的网页图标'), cands.length ? 'ok' : 'warn');
+      } catch (err) { toast('探测失败：' + (err.message || err), 'err'); }
+      finally { if (probeBtn.isConnected) { probeBtn.disabled = false; probeBtn.textContent = '抓取网页图标'; } }
+    };
+    const run = async (ep, body, okMsg, reloadUsed = false) => {
+      try {
+        const res = await api(ep, { method: 'POST', body });
+        toast(okMsg(res), res.ok === false ? 'warn' : 'ok');
+        await (reloadUsed ? Promise.all([loadTab(activeTab, true), loadUsedIcons()]) : loadTab(activeTab, true));
+        loadPatches().catch(() => {});
+      } catch (err) { toast('操作失败：' + err.message, 'err'); }
+    };
+    const restoreBtn = picker.opsEl.querySelector('[data-pk-act="restore"]');
+    if (restoreBtn && cur) restoreBtn.onclick = async () => {
+      const title = cur.kind === 'container' || (cur.kind === 'compose' && cur.icon?.inherited_slug) ? '恢复继承镜像图标？' : '还原默认图标？';
+      if (!await askConfirm({ title, desc: `将清除「${cur.title}」的自定义图标。`, confirmText: '确认' })) return;
+      const [ep, body] = cur.kind === 'image' ? [`${DOCKER_PATCH}/restore`, { slug: cur.slug }]
+        : cur.kind === 'container' ? [`${DOCKER_PATCH}/container-restore`, { container: cur.containerName }]
+        : cur.kind === 'compose' ? [`${COMPOSE_PATCH}/restore`, { project: cur.projectName }] : [`${APPICON_PATCH}/restore`, { app: cur.appId }];
+      if (cur.kind === 'image') loadedByTab.containers = loadedByTab.compose = false;
+      await run(ep, body, (res) => (res.results?.[0]?.message) || (res.restored ? '已还原' : '未还原'), true);
+    };
+    const reapplyBtn = picker.opsEl.querySelector('[data-pk-act="reapply"]');
+    if (reapplyBtn && cur) reapplyBtn.onclick = () => run(cur.kind === 'app' ? `${APPICON_PATCH}/reapply` : `${DOCKER_PATCH}/reapply`, cur.kind === 'app' ? { app: cur.appId } : { slug: cur.slug }, (res) => res.reapplied ? '已重新应用' : (res.message || '无需处理'));
+    const forgetBtn = picker.opsEl.querySelector('[data-pk-act="forget"]');
+    if (forgetBtn && cur) forgetBtn.onclick = async () => {
+      if (!await askConfirm({ title: '放弃记录？', desc: '仅移除记录，不动当前图标文件。', confirmText: '放弃' })) return;
+      await run(cur.kind === 'app' ? `${APPICON_PATCH}/forget` : `${DOCKER_PATCH}/forget`, cur.kind === 'app' ? { app: cur.appId } : { slug: cur.slug }, (res) => res.message || '已放弃记录', true);
+    };
+  };
+
+  const renderPickerProbe = () => {
+    if (!picker) return;
+    const cur = getCurrent(), curKey = cur ? `${cur.kind}:${cur.key}` : '';
+    const show = Boolean(!picker.batch && probeState.items.length && probeState.key === curKey);
+    picker.probeWrap.classList.toggle('hidden', !show);
+    if (!show) { picker.probeRow.innerHTML = ''; return; }
+    picker.probeLabel.textContent = probeState.label || '从容器探测到的图标';
+    picker.probeRow.innerHTML = probeState.items.map((it, idx) => {
+      const dim = it.width && it.height ? `${it.width}×${it.height}` : (it.mime === 'image/svg+xml' ? 'SVG' : it.origin);
+      return `<button type="button" class="ic-rec-pill" data-probe-idx="${idx}" title="${esc(it.source_url || it.origin)}"><img alt=""><span>${esc(dim)}${it.ready_png ? '' : ' · 转PNG'}</span></button>`;
+    }).join('');
+    picker.probeRow.querySelectorAll('[data-probe-idx]').forEach(btn => {
+      const it = probeState.items[Number(btn.dataset.probeIdx)], imgEl = btn.querySelector('img');
+      if (imgEl && it && isSafeImageDataUrl(it.data_url)) imgEl.src = it.data_url;
+      btn.onclick = async () => {
+        if (!it) return;
+        const frozen = snapshotTargets(), frozenTitle = frozen.targets[0]?.title || cur?.title || 'web-icon';
+        try {
+          const b64 = it.ready_png && it.png_base64 ? it.png_base64 : await dataUrlToPngBase64(it.data_url, 256);
+          await applyToTargets({ image_base64: b64, name: frozenTitle + '.png' }, '容器网页图标', frozen);
+        } catch (err) { toast('转换或应用失败：' + (err.message || err), 'err'); }
+      };
+    });
+  };
+
+  const renderPickerRecs = () => {
+    if (!picker) return;
+    const show = !picker.batch && recItems.length > 0 && lib.source !== 'used' && !lib.q.trim();
+    picker.recWrap.classList.toggle('hidden', !show);
+    if (!show) { picker.recRow.innerHTML = ''; return; }
+    picker.recRow.innerHTML = recItems.map(it => `<button type="button" class="ic-rec-pill" data-rec="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"><img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy"><span>${esc(it.label)}</span></button>`).join('');
+    picker.recRow.querySelectorAll('[data-rec]').forEach(btn => {
+      btn.onclick = () => {
+        const [source, name] = btn.dataset.rec.split('|');
+        applyToTargets({ source, name }, recItems.find(i => i.source === source && i.name === name)?.label || name);
+      };
+    });
+  };
+
+  const loadRecommendations = async () => {
+    if (!picker || picker.batch) return;
+    const qStr = buildHints(getCurrent()), src = ['hd', 'selfhst', 'dash', 'local'].includes(lib.source) ? lib.source : 'hd';
+    if (!qStr) { ++recSeq; recItems = []; renderPickerRecs(); return; }
+    const cacheKey = `${src}:${qStr}`;
+    if (recCache.has(cacheKey)) { ++recSeq; recItems = recCache.get(cacheKey); renderPickerRecs(); return; }
+    const seq = ++recSeq;
+    try {
+      const res = await api(`${DOCKER_PATCH}/recommend?q=${encodeURIComponent(qStr)}&source=${encodeURIComponent(src)}&limit=6`);
+      if (seq !== recSeq || !picker) return;
+      recItems = res.items || []; recCache.set(cacheKey, recItems); renderPickerRecs();
+    } catch (_) { if (seq === recSeq) { recItems = []; renderPickerRecs(); } }
+  };
+
+  const loadUsedIcons = async () => {
+    const seq = ++usedSeq;
+    try {
+      const res = await api(`${DOCKER_PATCH}/used-icons`);
+      if (seq !== usedSeq || !section.isConnected) return;
+      usedIcons = res.items || []; usedBooted = true;
+      if (lib.source === 'used') renderPickerLibrary();
+    } catch (_) {}
+  };
+
+  const renderPickerLibrary = () => {
+    if (!picker) return;
+    const cur = picker.batch ? null : getCurrent(), { libLabel, gridEl, summaryEl, pageEl, prevBtn, nextBtn } = picker;
     if (lib.source === 'used') {
-      libSectionLabelEl.textContent = '可复用图标';
+      libLabel.textContent = '可复用图标';
       const needle = lib.q.trim().toLowerCase();
       const filtered = usedIcons.filter(it => !needle || (it.label || '').toLowerCase().includes(needle) || (it.name || '').toLowerCase().includes(needle) || (it.used_in || []).some(u => String(u).toLowerCase().includes(needle)));
       if (!filtered.length) gridEl.innerHTML = `<div class="ic-empty-note ic-grid-span">${usedIcons.length ? '没有匹配的已用图标' : '暂无已用图标'}</div>`;
@@ -541,26 +558,26 @@ function ensureIconWorkbench() {
           };
         });
       }
-      summaryEl.textContent = `本机已使用 ${filtered.length} 个图标 · 零外网下载`; pageEl.textContent = '1 / 1';
+      summaryEl.textContent = `本机已用 ${filtered.length} 个图标`; pageEl.textContent = '1 / 1';
       prevBtn.disabled = nextBtn.disabled = true; return;
     }
-    libSectionLabelEl.textContent = ({ hd: 'HD-Icons 高清圆角库', selfhst: 'Selfh.st 自托管超全库', dash: 'Dashboard Icons 极简库', local: '本地自备图标目录' })[lib.source] || '图标库';
-    if (!lib.items.length) gridEl.innerHTML = `<div class="ic-empty-note ic-grid-span">${lib.source === 'local' ? '本地自备目录暂无 PNG 图标（可在右上角「设置 → 自备图标目录」放入自定义 PNG 后刷新）' : '没有找到图标'}</div>`;
+    libLabel.textContent = ({ hd: 'HD-Icons 高清圆角库', selfhst: 'Selfh.st 自托管库', dash: 'Dashboard 极简库', local: '本地自备图标目录' })[lib.source] || '图标库';
+    if (!lib.items.length) gridEl.innerHTML = `<div class="ic-empty-note ic-grid-span">${lib.source === 'local' ? '本地自备目录暂无 PNG 图标（可在右上角「图标设置 → 图标库与存储」指定目录）' : '没有找到匹配图标'}</div>`;
     else {
-      gridEl.innerHTML = lib.items.map(it => `<button type="button" class="ic-tile${!selectedKeys.size && currentMatchesIcon(cur, it.source, it.name) ? ' is-current' : ''}" data-icon-item="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"><div class="ic-tile-box"><img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy"></div><span class="ic-tile-name">${esc(it.label)}</span></button>`).join('');
+      gridEl.innerHTML = lib.items.map(it => `<button type="button" class="ic-tile${cur && currentMatchesIcon(cur, it.source, it.name) ? ' is-current' : ''}" data-icon-item="${esc(it.source)}|${esc(it.name)}" title="${esc(it.label)}"><div class="ic-tile-box"><img src="${dockerIconUrl(it.source, it.name)}" alt="" loading="lazy"></div><span class="ic-tile-name">${esc(it.label)}</span></button>`).join('');
       gridEl.querySelectorAll('[data-icon-item]').forEach(btn => {
         btn.onclick = () => { const [source, name] = btn.dataset.iconItem.split('|'); applyToTargets({ source, name }, lib.items.find(i => i.source === source && i.name === name)?.label || name); };
       });
     }
-    summaryEl.textContent = lib.source === 'local' ? `本地共 ${lib.total} 个 PNG 图标` : `共 ${lib.total} 个图标`;
+    summaryEl.textContent = lib.source === 'local' ? `本地共 ${lib.total} 个 PNG` : `共 ${lib.total} 个图标`;
     pageEl.textContent = `${lib.page} / ${lib.pages}`; prevBtn.disabled = lib.page <= 1; nextBtn.disabled = lib.page >= lib.pages;
   };
 
   const loadLibrary = async (page = lib.page) => {
     libBooted = true;
-    if (lib.source === 'used') { renderLibrary(); return; }
+    if (lib.source === 'used') { renderPickerLibrary(); return; }
     const seq = ++libSeq;
-    gridEl.innerHTML = '<div class="ic-empty-note ic-grid-span">加载图标库…</div>';
+    if (picker) picker.gridEl.innerHTML = '<div class="ic-empty-note ic-grid-span">加载图标库…</div>';
     try {
       const res = await api(`${DOCKER_PATCH}/library?q=${encodeURIComponent(lib.q)}&source=${encodeURIComponent(lib.source)}&page=${page}&limit=60`);
       if (seq !== libSeq || !section.isConnected) return;
@@ -570,13 +587,60 @@ function ensureIconWorkbench() {
       if (seq !== libSeq || !section.isConnected) return;
       lib = { ...lib, items: [], total: 0, pages: 1 }; toast('图标库加载失败：' + err.message, 'err');
     }
-    renderLibrary();
+    renderPickerLibrary();
+  };
+
+  const openPickerDrawer = (batch = false) => {
+    if (picker) picker.close();
+    const overlay = mkEl('div', 'fn-drawer-scrim');
+    overlay.innerHTML = `<div class="card ic-picker-drawer"><div class="ic-picker-head" data-pk="head"></div><div class="ic-picker-ops" data-pk="ops"></div><div class="ic-import-drawer hidden" data-pk="import"><label class="btn btn-sm">选择 PNG<input type="file" data-pk="upload" accept="image/png" class="sr-only"></label><input type="text" data-pk="url" placeholder="或拖拽 PNG 到此处 / 粘贴 PNG 直链" aria-label="PNG 图标直链地址"><button type="button" class="btn btn-sm primary" data-pk="url-apply">应用</button></div><div class="ic-picker-tools"><div class="field-search" data-icon="search" data-icon-size="15"><input type="text" data-pk="search" placeholder="搜索图标（中英文，如 emby / 下载）" aria-label="搜索图标库" autocomplete="off"><button type="button" class="field-clear" data-pk="clear" aria-label="清除搜索">×</button></div><div class="seg" role="tablist" aria-label="图标来源"><button type="button" role="tab" data-wb-src="hd">高清库</button><button type="button" role="tab" data-wb-src="selfhst">Selfh.st</button><button type="button" role="tab" data-wb-src="dash">极简库</button><button type="button" role="tab" data-wb-src="local">本地</button><button type="button" role="tab" data-wb-src="used">已用</button></div></div><div class="ic-picker-scroll"><div class="hidden" data-pk="probe-wrap"><div class="ic-section-label" data-pk="probe-label"></div><div class="ic-rec-row" data-pk="probe-row"></div></div><div class="hidden" data-pk="rec-wrap"><div class="ic-section-label">推荐匹配</div><div class="ic-rec-row" data-pk="rec-row"></div></div><div class="ic-section-label" data-pk="lib-label">全部图标</div><div class="ic-icon-grid" data-pk="grid"></div></div><footer class="ic-pager-foot"><span data-pk="summary"></span><div class="ic-pager-btns"><button type="button" class="btn btn-sm ghost" data-pk="prev">上一页</button><span data-pk="page"></span><button type="button" class="btn btn-sm ghost" data-pk="next">下一页</button></div></footer></div>`;
+    hydrateIcons(overlay);
+    overlay.addEventListener('error', onImgError, true);
+    const p = (k) => overlay.querySelector(`[data-pk="${k}"]`);
+    const panel = overlay.querySelector('.ic-picker-drawer');
+    const close = setupDrawerModal(overlay, batch ? '批量更换图标' : '更换图标', { onClose: () => { picker = null; } });
+    picker = {
+      batch, panel, close, headEl: p('head'), opsEl: p('ops'), importEl: p('import'), urlEl: p('url'), searchEl: p('search'),
+      probeWrap: p('probe-wrap'), probeLabel: p('probe-label'), probeRow: p('probe-row'), recWrap: p('rec-wrap'), recRow: p('rec-row'),
+      libLabel: p('lib-label'), gridEl: p('grid'), summaryEl: p('summary'), pageEl: p('page'), prevBtn: p('prev'), nextBtn: p('next'),
+    };
+    picker.searchEl.value = lib.q;
+    picker.urlEl.value = savedUrlDraft;
+    picker.urlEl.oninput = (e) => { savedUrlDraft = e.target.value; };
+    const syncSrcTabs = () => overlay.querySelectorAll('[data-wb-src]').forEach(x => { const on = x.dataset.wbSrc === lib.source; x.setAttribute('aria-selected', String(on)); x.tabIndex = on ? 0 : -1; });
+    syncSrcTabs();
+    overlay.querySelectorAll('[data-wb-src]').forEach(b => {
+      b.onclick = () => { if (b.dataset.wbSrc === lib.source) return; lib.source = b.dataset.wbSrc; syncSrcTabs(); loadLibrary(1); loadRecommendations(); };
+    });
+    let libTimer = null;
+    picker.searchEl.oninput = (e) => { clearTimeout(libTimer); const v = e.target.value; libTimer = setTimeout(() => { lib.q = v; renderPickerRecs(); loadLibrary(1); }, 240); };
+    p('clear').onclick = () => { clearTimeout(libTimer); picker.searchEl.value = lib.q = ''; renderPickerRecs(); loadLibrary(1); picker.searchEl.focus(); };
+    picker.prevBtn.onclick = () => { if (lib.page > 1) loadLibrary(lib.page - 1); };
+    picker.nextBtn.onclick = () => { if (lib.page < lib.pages) loadLibrary(lib.page + 1); };
+    const handleFile = (file) => {
+      if (!file) return;
+      if (file.type !== 'image/png') { toast('只支持 PNG 图片', 'warn'); return; }
+      if (file.size > 5 * 1024 * 1024) { toast('图片不能超过 5 MB', 'warn'); return; }
+      const frozen = snapshotTargets(), reader = new FileReader();
+      reader.onload = () => applyToTargets({ image_base64: String(reader.result).split(',')[1] || '', name: file.name }, file.name, frozen);
+      reader.readAsDataURL(file);
+    };
+    p('upload').onchange = (e) => { const f = e.target.files?.[0]; e.target.value = ''; handleFile(f); };
+    picker.importEl.ondragover = (e) => { e.preventDefault(); picker.importEl.classList.add('is-drag'); };
+    picker.importEl.ondragleave = () => picker.importEl.classList.remove('is-drag');
+    picker.importEl.ondrop = (e) => { e.preventDefault(); picker.importEl.classList.remove('is-drag'); handleFile(e.dataTransfer?.files?.[0]); };
+    p('url-apply').onclick = () => { const url = picker.urlEl.value.trim(); if (!url) { toast('请先粘贴 PNG 直链', 'warn'); return; } applyToTargets({ url }, '直链图片'); };
+
+    renderPickerHeadAndOps(); renderPickerProbe();
+    if (!libBooted) loadLibrary(1); else renderPickerLibrary();
+    if (!usedBooted) loadUsedIcons();
+    loadRecommendations();
   };
 
   const loadTab = async (tab, force = false) => {
-    if (loadedByTab[tab] && !force) { renderAlert(); renderList(); renderTargetHead(); renderLibrary(); loadRecommendations(); return; }
+    if (loadedByTab[tab] && !force) { renderAlert(); renderGallery(); if (picker) { renderPickerHeadAndOps(); renderPickerLibrary(); } return; }
     const seq = ++loadSeqByTab[tab];
-    if (!loadedByTab[tab]) listEl.innerHTML = '<div class="ic-empty-note">加载中…</div>';
+    if (!loadedByTab[tab]) galleryEl.innerHTML = '<div class="ic-empty-note ic-grid-span">加载中…</div>';
     try {
       if (tab === 'images') {
         const res = await api(`${DOCKER_PATCH}/images`);
@@ -600,10 +664,10 @@ function ensureIconWorkbench() {
       loadedByTab[tab] = true;
       const cur = currentByTab[tab];
       if (cur) currentByTab[tab] = itemsByTab[tab].find(x => x.key === cur.key) || null;
-      if (!currentByTab[tab] && tab === activeTab) currentByTab[tab] = visibleRows()[0] || itemsByTab[tab][0] || null;
     } catch (err) { if (seq !== loadSeqByTab[tab]) return; toast('加载列表失败：' + err.message, 'err'); }
     if (seq === loadSeqByTab[tab] && tab === activeTab && section.isConnected) {
-      renderAlert(); renderList(); renderTargetHead(); renderLibrary(); loadRecommendations();
+      renderAlert(); renderGallery();
+      if (picker) { renderPickerHeadAndOps(); renderPickerProbe(); renderPickerLibrary(); }
     }
   };
 
@@ -611,6 +675,7 @@ function ensureIconWorkbench() {
     section.querySelectorAll('[data-wb-tab]').forEach(b => { const on = b.dataset.wbTab === activeTab; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; });
     autoBtn.classList.toggle('hidden', activeTab !== 'images');
     autoDetectBtn.classList.toggle('hidden', activeTab !== 'images' && activeTab !== 'containers');
+    autoDetectBtn.classList.toggle('primary', activeTab === 'containers');
     listSearchEl.placeholder = TAB_META[activeTab].searchPh;
     if (resetFilter) listFilter = listSearchEl.value = '';
   };
@@ -618,7 +683,7 @@ function ensureIconWorkbench() {
   const switchTab = (next, force = false) => {
     if (!validTabs.includes(next)) next = 'images';
     const changed = next !== activeTab; activeTab = next;
-    if (changed) selectedKeys.clear();
+    if (changed) { selectedKeys.clear(); batchMode = false; picker?.close?.(); }
     syncTabUI(changed);
     return loadTab(activeTab, force);
   };
@@ -645,7 +710,7 @@ function ensureIconWorkbench() {
         } catch (_) { failed++; }
       }
       if (applied > 0) {
-        toast(`已自动识别并应用 ${applied} 个自建容器图标（共检查 ${checked} 个${failed ? `，${failed} 个转换/写入失败` : ''}）`, failed ? 'warn' : 'ok');
+        toast(`已自动识别并应用 ${applied} 个自建容器图标（共检查 ${checked} 个${failed ? `，${failed} 个失败` : ''}）`, failed ? 'warn' : 'ok');
         loadedByTab.images = loadedByTab.containers = loadedByTab.compose = false;
         setBusy(true, '识别完成，正在刷新列表…', conv.length || 1, conv.length || 1);
         await Promise.all([loadTab(activeTab, true), loadUsedIcons()]); loadPatches().catch(() => {});
@@ -655,18 +720,18 @@ function ensureIconWorkbench() {
   };
 
   const openSettingsDrawer = async () => {
-    const overlay = document.createElement('div');
+    const overlay = mkEl('div', 'fn-drawer-scrim');
     overlay.dataset.fnModal = 'icon-settings';
-    const engineDefs = [
+    const engines = [
       { id: 'docker-icon-manager', title: '镜像与容器图标', desc: '镜像换图后容器自动复用；支持单容器覆盖' },
       { id: 'compose-icons', title: 'Compose 项目图标', desc: '只读挂载生效，未单独设图时自动继承镜像' },
-      { id: 'fnos-app-icons', title: '系统应用图标', desc: '只读挂载生效，飞牛大版本升级前建议先关闭' },
+      { id: 'fnos-app-icons', title: '系统应用图标', desc: '只读挂载生效，大版本升级前建议先关闭' },
     ];
-    overlay.innerHTML = `<div class="card ic-settings-panel"><div class="ic-drawer-head"><h3>图标设置与开关</h3><button type="button" class="btn btn-sm ghost icon-only" id="ic-set-close" aria-label="关闭">✕</button></div><div class="ic-drawer-body"><div><div class="ic-set-title">功能开关</div>${engineDefs.map(d => {
+    overlay.innerHTML = `<div class="card fn-feature-drawer"><div class="fn-drawer-head"><span class="feature-icon feature-icon--sm" data-tone="blue">${icon('docker', 16)}</span><div class="fn-drawer-head__meta"><h3>图标设置</h3></div><button type="button" class="btn btn-sm ghost icon-only" id="ic-set-close" aria-label="关闭">✕</button></div><div class="fn-drawer-body"><div class="detail-section"><div class="detail-title">启用范围</div><div class="setting-switch-list">${engines.map(d => {
       const p = PATCHES.find(x => x.meta.id === d.id), on = p ? patchEnabled(p) : false, canToggle = (p ? Boolean(p.status?.available) : true) || on;
-      return `<div class="ic-switch-row"><div><strong>${esc(d.title)}</strong><span>${esc(p?.status?.message || d.desc)}</span></div><label class="switch" title="${on ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-ic-engine="${esc(d.id)}"${on ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div>`;
-    }).join('')}<div class="ic-switch-row"><div><strong>自动识别自建容器图标</strong><span>容器启动时自动读取 LABEL 或本机网页图标（PNG/ICO）并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" id="ic-auto-detect-cb"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span class="ic-sub-text">立即扫描当前未设图的运行中容器</span><button type="button" class="btn btn-sm" id="ic-auto-detect-now">立即扫描</button></div><div class="ic-switch-row ic-mt-sm"><div><strong>自动更新图标库索引</strong><span>每 7 天自动同步 HD-Icons / Selfh.st / Dashboard 最新图标列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" id="ic-index-auto-cb"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="ic-cache-row ic-mt-sm"><span id="ic-index-status" class="ic-sub-text">检查图标索引状态…</span><button type="button" class="btn btn-sm" id="ic-refresh-index">更新索引</button></div></div><div><div class="ic-set-title">离线缓存</div><div class="ic-cache-row"><span data-cache-progress class="ic-sub-text">检查缓存状态…</span><button type="button" class="btn btn-sm" id="wb-lib-cache">下载图标库</button></div></div><div><div class="ic-set-title">自定义目录</div><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label><div class="ic-dir-foot"><button type="button" class="btn btn-sm primary" id="ic-dir-save">保存目录</button></div></div></div></div>`;
-    overlay.querySelector('#ic-set-close').onclick = setupDrawerModal(overlay, '图标设置与开关');
+      return `<div class="setting-switch-row"><div class="setting-switch-row__text"><strong>${esc(d.title)}</strong><span>${esc(p?.status?.message || d.desc)}</span></div><label class="switch" title="${on ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-ic-engine="${esc(d.id)}"${on ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div>`;
+    }).join('')}</div></div><div class="detail-section"><div class="detail-title">自动维护</div><div class="setting-switch-list"><div class="setting-switch-row"><div class="setting-switch-row__text"><strong>自动识别自建容器图标</strong><span>容器启动时读取 LABEL 或网页图标并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" data-instant-cfg="docker_auto_detect_icons" data-instant-patch="docker-icon-manager"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="setting-switch-row"><div class="setting-switch-row__text"><strong>自动更新图标库索引</strong><span>每 7 天同步在线图标库列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" data-instant-cfg="icon_index_auto_update"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div></div></div><details class="ic-adv-box"><summary><span>图标库与存储目录</span><span class="ic-adv-box__summary" data-cache-progress>查看缓存与路径</span><span class="ic-adv-box__chev" aria-hidden="true">${icon('chevron', 15)}</span></summary><div class="ic-adv-box__body"><div class="ic-maint-row"><span data-cache-progress class="ic-cache-idle">检查缓存状态…</span><button type="button" class="btn btn-sm" id="wb-lib-cache">下载图标库</button></div><div class="ic-maint-row"><span id="ic-index-status">检查索引状态…</span><button type="button" class="btn btn-sm" id="ic-refresh-index">更新索引</button></div><div class="detail-form"><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label></div></div></details></div><div class="fn-drawer-foot hidden" id="ic-dir-foot"><span class="fn-drawer-foot__hint">有未保存的目录修改</span><button type="button" class="btn btn-sm ghost" id="ic-dir-discard">放弃</button><button type="button" class="btn btn-sm primary" id="ic-dir-save">保存目录</button></div></div>`;
+    overlay.querySelector('#ic-set-close').onclick = setupDrawerModal(overlay, '图标设置');
     overlay.querySelectorAll('[data-ic-engine]').forEach(cb => {
       cb.onchange = async () => {
         const pid = cb.dataset.icEngine, want = cb.checked; cb.disabled = true;
@@ -677,52 +742,37 @@ function ensureIconWorkbench() {
           if (pid === 'docker-icon-manager') loadedByTab.images = loadedByTab.containers = false;
           else if (pid === 'compose-icons') loadedByTab.compose = false;
           else if (pid === 'fnos-app-icons') loadedByTab.apps = false;
-          await loadPatches();
+          await loadPatches(); renderAlert();
         } catch (err) { toast('操作失败：' + err.message, 'err'); cb.checked = !want; } finally { cb.disabled = false; }
       };
     });
-    const bindConfigToggle = (sel, key, onMsg, offMsg, reapplyDocker = false) => {
-      const cb = overlay.querySelector(sel);
-      if (cb) cb.onchange = async () => {
-        const want = cb.checked; cb.disabled = true;
-        try {
-          const r = await api('/api/config', { method: 'POST', body: { [key]: want } });
-          if (!r.ok || (Array.isArray(r.ignored) && r.ignored.includes(key))) throw new Error(r.error || '配置项未被服务端接受');
-          CONFIG = r.config || { ...CONFIG, [key]: want };
-          if (reapplyDocker && PATCHES.find(x => x.meta.id === 'docker-icon-manager') && patchEnabled(PATCHES.find(x => x.meta.id === 'docker-icon-manager'))) {
-            const er = await api('/api/patches/docker-icon-manager/enable', { method: 'POST', body: {} });
-            if (er && er.ok === false) throw new Error(er.message || '应用开关失败');
-          }
-          toast(want ? onMsg : offMsg, 'ok');
-        } catch (err) { cb.checked = !want; toast('保存失败：' + (err.message || err), 'err'); } finally { cb.disabled = false; }
-      };
-    };
-    bindConfigToggle('#ic-auto-detect-cb', 'docker_auto_detect_icons', '已开启自建容器图标自动识别', '已关闭自建容器图标自动识别', true);
-    bindConfigToggle('#ic-index-auto-cb', 'icon_index_auto_update', '已开启图标库索引自动更新', '已关闭图标库索引自动更新');
-    const autoDetectNowBtn = overlay.querySelector('#ic-auto-detect-now');
-    if (autoDetectNowBtn) autoDetectNowBtn.onclick = () => { if (!applying) runAutoDetectSelfHosted(autoDetectNowBtn); };
-    const indexStatusEl = overlay.querySelector('#ic-index-status');
-    const renderIndexMeta = (st) => {
-      if (!indexStatusEl) return;
+    const idxEl = overlay.querySelector('#ic-index-status');
+    const renderIdx = (st) => {
       const total = Number(st.index_total || 0) || ((st.library?.hd || 0) + (st.library?.selfhst || 0) + (st.library?.dash || 0));
       const ts = Number(st.index_updated_at || 0);
-      indexStatusEl.textContent = `共 ${total} 个在线图标 · 索引 ${ts ? new Date(ts * 1000).toLocaleDateString() : '内置最新'}`;
+      idxEl.textContent = `共 ${total} 个在线图标 · ${ts ? new Date(ts * 1000).toLocaleDateString() : '内置最新'}`;
     };
-    const refreshIndexBtn = overlay.querySelector('#ic-refresh-index');
-    if (refreshIndexBtn) refreshIndexBtn.onclick = async () => {
-      refreshIndexBtn.disabled = true; refreshIndexBtn.textContent = '更新中…';
+    overlay.querySelector('#ic-refresh-index').onclick = async (e) => {
+      const btn = e.currentTarget; btn.disabled = true; btn.textContent = '更新中…';
       try {
         const res = await api(`${DOCKER_PATCH}/refresh-index`, { method: 'POST', body: {} });
         const added = Number(res.total_added || 0), total = Object.values(res.sources || {}).reduce((s, x) => s + Number(x?.total || 0), 0);
         toast(added > 0 ? `图标索引已更新：新增 ${added} 个（共 ${total} 个）` : `图标索引已是最新（共 ${total} 个）`, 'ok');
-        renderIndexMeta({ index_total: total, index_updated_at: res.updated_at });
-        recCache.clear(); if (lib.source !== 'used') loadLibrary(1);
+        renderIdx({ index_total: total, index_updated_at: res.updated_at });
+        recCache.clear(); if (lib.source !== 'used' && libBooted) loadLibrary(1);
       } catch (err) { toast('更新索引失败：' + (err.message || err), 'err'); }
-      finally { if (refreshIndexBtn.isConnected) { refreshIndexBtn.disabled = false; refreshIndexBtn.textContent = '更新索引'; } }
+      finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '更新索引'; } }
     };
     overlay.querySelector('#wb-lib-cache').onclick = () => dockerCacheAll().catch(err => toast('图标库下载失败：' + err.message, 'err'));
+    const dirLocal = overlay.querySelector('#ic-dir-local'), dirCache = overlay.querySelector('#ic-dir-cache'), dirFoot = overlay.querySelector('#ic-dir-foot');
+    const syncDirDirty = () => {
+      const dirty = dirLocal.value.trim() !== (CONFIG.icon_local_dir ?? '') || dirCache.value.trim() !== (CONFIG.icon_cache_dir ?? '');
+      dirFoot.classList.toggle('hidden', !dirty);
+    };
+    dirLocal.oninput = dirCache.oninput = syncDirDirty;
+    overlay.querySelector('#ic-dir-discard').onclick = () => { dirLocal.value = CONFIG.icon_local_dir ?? ''; dirCache.value = CONFIG.icon_cache_dir ?? ''; syncDirDirty(); };
     overlay.querySelector('#ic-dir-save').onclick = async (e) => {
-      const btn = e.currentTarget, body = { icon_local_dir: overlay.querySelector('#ic-dir-local').value.trim(), icon_cache_dir: overlay.querySelector('#ic-dir-cache').value.trim() };
+      const btn = e.currentTarget, body = { icon_local_dir: dirLocal.value.trim(), icon_cache_dir: dirCache.value.trim() };
       btn.disabled = true;
       try {
         const r = await api('/api/config', { method: 'POST', body });
@@ -732,78 +782,46 @@ function ensureIconWorkbench() {
           const res = await api('/api/patches/docker-icon-manager/enable', { method: 'POST', body: {} });
           if (!res.ok) throw new Error(res.message || '重新应用失败');
         }
-        toast('目录设置已保存', 'ok'); await loadPatches(); if (lib.source !== 'used') loadLibrary(1);
+        syncDirDirty(); toast('目录设置已保存', 'ok'); await loadPatches(); if (lib.source !== 'used' && libBooted) loadLibrary(1);
       } catch (err) { toast('保存失败：' + (err.message || err), 'err'); } finally { btn.disabled = false; }
     };
     try {
       const st = await api(`${DOCKER_PATCH}/cache-status`);
-      if (overlay.isConnected) { renderDockerCacheProgress(st); renderIndexMeta(st); if (st.running) watchDockerCache(); }
+      if (overlay.isConnected) { renderDockerCacheProgress(st); renderIdx(st); if (st.running) watchDockerCache(); }
     } catch (_) {}
   };
 
   section.querySelectorAll('[data-wb-tab]').forEach(b => { b.onclick = () => { if (b.dataset.wbTab !== activeTab) switchTab(b.dataset.wbTab); }; });
-  section.querySelectorAll('[data-wb-src]').forEach(b => {
-    b.onclick = () => {
-      const next = b.dataset.wbSrc; if (next === lib.source) return;
-      lib.source = next;
-      section.querySelectorAll('[data-wb-src]').forEach(x => { const on = x.dataset.wbSrc === lib.source; x.setAttribute('aria-selected', String(on)); x.tabIndex = on ? 0 : -1; });
-      loadLibrary(1); loadRecommendations();
-    };
-  });
+  statusSegEl.querySelectorAll('[data-wb-filter]').forEach(b => { b.onclick = () => { statusFilter = b.dataset.wbFilter; renderGallery(); }; });
+  danglingBtn.onclick = () => { showDangling = !showDangling; renderGallery(); };
+  batchToggleBtn.onclick = () => { batchMode = !batchMode; if (!batchMode) selectedKeys.clear(); renderGallery(); };
+  selAllBtn.onclick = () => { visibleRows().forEach(r => selectedKeys.add(r.key)); renderGallery(); };
+  batchCancelEl.onclick = () => { batchMode = false; selectedKeys.clear(); renderGallery(); };
+  batchApplyBtn.onclick = () => { if (selectedKeys.size) openPickerDrawer(true); };
+  autoDetectBtn.onclick = () => runAutoDetectSelfHosted(autoDetectBtn);
+  autoBtn.onclick = () => dockerAutoMatch().catch(err => toast('自动匹配失败：' + err.message, 'err'));
+  settingsBtn.onclick = () => openSettingsDrawer().catch(() => {});
   section.querySelectorAll('[role="tablist"]').forEach(tl => {
     tl.onkeydown = (e) => {
       const tabs = [...tl.querySelectorAll('[role="tab"]')], i = tabs.indexOf(document.activeElement);
       const n = ({ ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 })[e.key];
       if (i < 0 || n === undefined) return;
-      e.preventDefault();
-      const next = tabs[(n + tabs.length) % tabs.length];
-      next.focus(); next.click();
+      e.preventDefault(); const next = tabs[(n + tabs.length) % tabs.length]; next.focus(); next.click();
     };
   });
-  const closePop = () => { filterPopEl.classList.add('hidden'); filterBtn.setAttribute('aria-expanded', 'false'); };
-  filterBtn.onclick = (e) => { e.stopPropagation(); filterBtn.setAttribute('aria-expanded', String(!filterPopEl.classList.toggle('hidden'))); };
-  document.addEventListener('click', (e) => { if (!filterPopEl.classList.contains('hidden') && !filterPopEl.contains(e.target) && !filterBtn.contains(e.target)) closePop(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !filterPopEl.classList.contains('hidden')) { e.preventDefault(); closePop(); filterBtn.focus(); } });
-  filterPopEl.querySelectorAll('[data-wb-filter]').forEach(btn => { btn.onclick = () => { statusFilter = btn.dataset.wbFilter; closePop(); renderList(); renderTargetHead(); }; });
-  danglingCbEl.onchange = (e) => { showDangling = Boolean(e.target.checked); renderList(); };
-  selAllBtn.onclick = () => { visibleRows().forEach(r => selectedKeys.add(r.key)); closePop(); refreshSelectionViews(); };
-  batchCancelEl.onclick = () => { selectedKeys.clear(); refreshSelectionViews(); };
-  autoDetectBtn.onclick = () => runAutoDetectSelfHosted(autoDetectBtn);
-  autoBtn.onclick = () => dockerAutoMatch().catch(err => toast('自动匹配失败：' + err.message, 'err'));
-  settingsBtn.onclick = () => openSettingsDrawer().catch(() => {});
-
-  let listTimer = null, libTimer = null;
-  listSearchEl.oninput = (e) => { clearTimeout(listTimer); const v = e.target.value; listTimer = setTimeout(() => { listFilter = v; renderList(); }, 180); };
-  libSearchEl.oninput = (e) => { clearTimeout(libTimer); const v = e.target.value; libTimer = setTimeout(() => { lib.q = v; renderRecommendations(); loadLibrary(1); }, 260); };
-  q('#wb-list-clear').onclick = () => { clearTimeout(listTimer); listSearchEl.value = listFilter = ''; renderList(); listSearchEl.focus(); };
-  q('#wb-lib-clear').onclick = () => { clearTimeout(libTimer); libSearchEl.value = lib.q = ''; renderRecommendations(); loadLibrary(1); libSearchEl.focus(); };
-  prevBtn.onclick = () => { if (lib.page > 1) loadLibrary(lib.page - 1); };
-  nextBtn.onclick = () => { if (lib.page < lib.pages) loadLibrary(lib.page + 1); };
-  toggleImportBtn.onclick = () => { const hidden = importDrawerEl.classList.toggle('hidden'); toggleImportBtn.setAttribute('aria-expanded', String(!hidden)); if (!hidden) urlInputEl.focus(); };
-  const handleUploadFile = (file) => {
-    if (!file) return;
-    if (file.type !== 'image/png') { toast('只支持 PNG 图片', 'warn'); return; }
-    if (file.size > 5 * 1024 * 1024) { toast('图片不能超过 5 MB', 'warn'); return; }
-    const frozen = snapshotTargets(), reader = new FileReader();
-    reader.onload = () => applyToTargets({ image_base64: String(reader.result).split(',')[1] || '', name: file.name }, file.name, frozen);
-    reader.readAsDataURL(file);
-  };
-  q('#wb-lib-upload').onchange = (e) => { const f = e.target.files?.[0]; e.target.value = ''; handleUploadFile(f); };
-  importDrawerEl.ondragover = (e) => { e.preventDefault(); importDrawerEl.classList.add('is-drag'); };
-  importDrawerEl.ondragleave = () => importDrawerEl.classList.remove('is-drag');
-  importDrawerEl.ondrop = (e) => { e.preventDefault(); importDrawerEl.classList.remove('is-drag'); handleUploadFile(e.dataTransfer?.files?.[0]); };
-  q('#wb-lib-url-apply').onclick = () => { const url = urlInputEl.value.trim(); if (!url) { toast('请先粘贴 PNG 直链', 'warn'); return; } applyToTargets({ url }, '直链图片'); };
+  let listTimer = null;
+  listSearchEl.oninput = (e) => { clearTimeout(listTimer); const v = e.target.value; listTimer = setTimeout(() => { listFilter = v; renderGallery(); }, 180); };
+  q('#wb-list-clear').onclick = () => { clearTimeout(listTimer); listSearchEl.value = listFilter = ''; renderGallery(); listSearchEl.focus(); };
 
   iconWb = {
     isBusy: () => applying, setExternalBusy: (on, text = '', done = 0, total = 1) => { applying = on; setBusy(on, text, done, total); },
     onAutoMatchApplied: async () => { loadedByTab.containers = loadedByTab.compose = false; if (currentView === 'group:docker') await Promise.all([loadTab('images', true), loadUsedIcons()]); else loadedByTab.images = false; },
-    prepareTab: (tab) => { if (!validTabs.includes(tab) || tab === activeTab) return; activeTab = tab; selectedKeys.clear(); syncTabUI(true); },
+    prepareTab: (tab) => { if (!validTabs.includes(tab) || tab === activeTab) return; activeTab = tab; selectedKeys.clear(); batchMode = false; syncTabUI(true); },
     activate: async ({ tab = null, refreshActiveTab = true, refreshUsed = false } = {}) => {
       const tasks = [];
       if (tab && validTabs.includes(tab)) tasks.push(switchTab(tab, refreshActiveTab));
       else if (refreshActiveTab || !loadedByTab[activeTab]) tasks.push(loadTab(activeTab, refreshActiveTab));
-      else renderAlert();
-      if (!libBooted) tasks.push(loadLibrary(1));
+      else { renderAlert(); renderGallery(); }
       if (!usedBooted || refreshUsed) tasks.push(loadUsedIcons());
       await Promise.all(tasks);
     },
