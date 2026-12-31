@@ -1,12 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#4f8ff7"/>
-      <stop offset="1" stop-color="#1f5fe0"/>
+    <linearGradient id="fn-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#273146"/>
+      <stop offset="100%" stop-color="#141925"/>
+    </linearGradient>
+    <linearGradient id="fn-acc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#76aeff"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="fn-tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d2dced"/>
+    </linearGradient>
+    <linearGradient id="fn-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.42)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.12)"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
-  <g transform="translate(13.5 13.5) scale(1.54)" fill="#fff" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+  <rect width="64" height="64" rx="15" fill="url(#fn-bg)"/>
+  <rect x="0.85" y="0.85" width="62.3" height="62.3" rx="14.15" fill="none" stroke="url(#fn-rim)" stroke-width="1.6"/>
+  <rect x="13" y="14" width="16.5" height="16.5" rx="4.5" fill="url(#fn-tile)"/>
+  <rect x="13" y="34.5" width="16.5" height="16.5" rx="4.5" fill="url(#fn-tile)" opacity="0.88"/>
+  <rect x="33.5" y="34.5" width="16.5" height="16.5" rx="4.5" fill="url(#fn-tile)" opacity="0.6"/>
+  <g transform="translate(42.5 21.5) rotate(12)">
+    <rect x="-8.5" y="-8.5" width="17" height="17" rx="4.5" fill="url(#fn-acc)"/>
+    <rect x="-7.75" y="-7.75" width="15.5" height="15.5" rx="3.75" fill="none" stroke="rgba(255,255,255,0.46)" stroke-width="1"/>
+    <circle cx="0" cy="0" r="2.4" fill="#ffffff"/>
   </g>
 </svg>

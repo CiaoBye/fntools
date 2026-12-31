@@ -221,4 +221,35 @@ $('#btn-upd-apply')?.addEventListener('click', async (e) => {
   } catch (err) { btn.disabled = false; btn.textContent = prevText; toast(err.message || '启动升级失败', 'err'); await refreshUpdateStatus(); }
 });
 
+const THEME_KEY = 'fntools.theme', RAIL_KEY = 'fntools.rail';
+const THEME_META = {
+  auto: { icon: 'monitor', label: '跟随系统', next: 'light' },
+  light: { icon: 'sun', label: '浅色', next: 'dark' },
+  dark: { icon: 'moon', label: '深色', next: 'auto' },
+};
+function syncThemeControl() {
+  const mode = document.documentElement.dataset.theme || 'auto', meta = THEME_META[mode] || THEME_META.auto, btn = $('#btn-theme');
+  if (!btn) return;
+  btn.innerHTML = icon(meta.icon, 16);
+  btn.title = `外观：${meta.label}（点击切换）`;
+  btn.setAttribute('aria-label', btn.title);
+}
+function syncRailControl() {
+  const btn = $('#btn-rail');
+  if (btn) btn.title = document.documentElement.classList.contains('rail-collapsed') ? '展开侧栏' : '收起侧栏';
+}
+$('#btn-theme')?.addEventListener('click', () => {
+  const cur = document.documentElement.dataset.theme || 'auto', next = (THEME_META[cur] || THEME_META.auto).next;
+  if (next === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = next;
+  try { next === 'auto' ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, next); } catch (_) {}
+  syncThemeControl();
+});
+$('#btn-rail')?.addEventListener('click', () => {
+  const collapsed = document.documentElement.classList.toggle('rail-collapsed');
+  syncRailControl();
+  try { collapsed ? localStorage.setItem(RAIL_KEY, '1') : localStorage.removeItem(RAIL_KEY); } catch (_) {}
+});
+syncThemeControl();
+syncRailControl();
 boot();

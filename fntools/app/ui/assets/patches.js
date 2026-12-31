@@ -29,22 +29,22 @@ const CONFIG_PATCH_DEPS = {
 };
 
 const FEATURE_UI = {
-  'hide-no-avatar-actors': { icon: 'userX', settings: [{ k: 'filter_crew', label: '无头像的幕后人员', type: 'bool', on: '同时隐藏', off: '保留（只隐藏演员）' }] },
+  'hide-no-avatar-actors': { icon: 'userX', tone: 'indigo', settings: [{ k: 'filter_crew', label: '无头像的幕后人员', type: 'bool', on: '同时隐藏', off: '保留（只隐藏演员）' }] },
   'emby-poster-sync': {
-    icon: 'refresh', needsEnabled: true, primary: { act: 'poll', label: '扫描变更' },
+    icon: 'refresh', tone: 'blue', needsEnabled: true, primary: { act: 'poll', label: '扫描变更' },
     ops: [{ act: 'poll', label: '扫描变更' }, { act: 'poll-force', label: '全量重新同步' }, { act: 'diagnose', label: '匹配诊断' }, { act: 'poster-exceptions', label: '同步异常清单', readOnly: true }, { act: 'poster-unlock', label: '解除海报锁定' }],
     settings: [{ k: 'poll_interval', label: '轮询间隔（秒，0 为关闭）', type: 'number' }, { k: 'image_types', label: '同步的图片类型', type: 'array', placeholder: 'Primary,Backdrop,Logo' }],
     note: 'Emby 连接在「设置」中配置。',
   },
   'library-cover-sync': {
-    icon: 'image', needsEnabled: true, primary: { act: 'libcover-sync', label: '立即同步' },
+    icon: 'image', tone: 'emerald', needsEnabled: true, primary: { act: 'libcover-sync', label: '立即同步' },
     ops: [{ act: 'libcover-sync', label: '立即同步' }, { act: 'libcover-plan', label: '预览匹配' }, { act: 'libcover-restore', label: '还原默认封面' }],
     settings: [{ k: 'library_cover_interval', label: '检查间隔（秒，0 为关闭）', type: 'number' }],
     note: '按库名同步 Emby 封面，连接在「设置」中配置；停用保留已有封面。',
   },
-  'poster-search-all-langs': { icon: 'image', note: 'TMDB / Fanart 密钥与代理在「设置」中配置。' },
+  'poster-search-all-langs': { icon: 'image', tone: 'teal', note: 'TMDB / Fanart 密钥与代理在「设置」中配置。' },
   'music-artist-cover': {
-    icon: 'portrait',
+    icon: 'portrait', tone: 'blue',
     primary: (p) => { const n = p.status?.details?.stats?.has_local || 0; return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面` } : null; },
     ops: [
       { act: 'music-import-local', label: '导入歌手封面' }, { act: 'music-force-refresh', label: '重导歌手封面' },
@@ -59,16 +59,16 @@ const FEATURE_UI = {
     note: '歌手封面仅读取 artist.*（避免误读 cover.jpg）；专辑封面按内容哈希优先导入独占专辑目录的 Cover.*/cover.*/folder.*（自动跳过多专辑共享目录与冲突目录）。',
   },
   'music-metadata-sync': {
-    icon: 'tag', primary: { act: 'music-metadata-drift', label: '检测差异' },
+    icon: 'tag', tone: 'teal', primary: { act: 'music-metadata-drift', label: '检测差异' },
     ops: [{ act: 'music-metadata-drift', label: '检测元数据差异' }, { act: 'music-fill-missing-years', label: '补齐空缺年份' }, { act: 'music-album-maintenance', label: '整理重复专辑' }, { act: 'lyrics-import-candidates', label: '本地歌词待导入', readOnly: true }],
     note: '开关控制扫描后自动补年份；差异检测、专辑整理与手动补齐随时可用。',
   },
   'music-auto-refresh': {
-    icon: 'tag', settings: [{ k: 'music_auto_refresh_interval', label: '检测间隔（秒，默认 300）', type: 'number', min: 30 }],
+    icon: 'refresh', tone: 'indigo', settings: [{ k: 'music_auto_refresh_interval', label: '检测间隔（秒，默认 300）', type: 'number', min: 30 }],
     note: '开启后按间隔检测变更并自动刷新、兜底年份与合并重复专辑，连续失败自动停止。',
   },
   'music-artist-align': {
-    icon: 'users', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
+    icon: 'users', tone: 'amber', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
     primary: (p) => {
       const a = p.status?.details?.align;
       return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0 || (a?.fold_combo_enabled && (a?.combo_artists_count || 0) > 0))
@@ -79,7 +79,7 @@ const FEATURE_UI = {
     note: '默认仅对齐合唱曲目客串歌手；开启合体归并前可先预览待归并清单（自动保护乐队名），关闭总开关按记录完整还原。',
   },
   'docker-icon-manager': {
-    icon: 'docker', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },
+    icon: 'docker', tone: 'blue', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },
     ops: [{ act: 'docker-manage', label: '管理图标' }, { act: 'docker-auto', label: '自动匹配' }, { act: 'docker-cache-all', label: '下载图标库' }],
     settings: [
       { k: 'icon_local_dir', label: '自备图标目录', type: 'text', placeholder: '留空用数据目录 icons-local' },
@@ -88,12 +88,12 @@ const FEATURE_UI = {
     note: '镜像换图后，容器与 Compose 自动复用；也可按容器单独覆盖。',
   },
   'fnos-app-icons': {
-    icon: 'image', needsEnabled: true, primary: { act: 'appicon-manage', label: '管理图标' },
+    icon: 'image', tone: 'emerald', needsEnabled: true, primary: { act: 'appicon-manage', label: '管理图标' },
     ops: [{ act: 'appicon-manage', label: '管理图标' }],
     note: '只读挂载生效，飞牛大版本升级前建议先关闭。',
   },
   'compose-icons': {
-    icon: 'box', needsEnabled: true, primary: { act: 'compose-manage', label: '管理图标' },
+    icon: 'box', tone: 'indigo', needsEnabled: true, primary: { act: 'compose-manage', label: '管理图标' },
     ops: [{ act: 'compose-manage', label: '管理图标' }],
     note: '未单独设图时自动继承镜像图标；只读挂载生效，大版本升级前建议先关闭。',
   },
@@ -164,7 +164,8 @@ function featureRow(p) {
   if (state === 'error') tags.push('<span class="feature-tag err">需处理</span>');
   if (state === 'unsupported') tags.push('<span class="feature-tag warn">环境不支持</span>');
   const status = patchStatusText(p);
-  return `<div class="feature-row${open ? ' is-open' : ''}" data-feature="${esc(m.id)}" data-state="${state}"><div class="feature-head"><span class="feature-icon">${icon(ui.icon)}</span><div class="feature-main"><div class="feature-name">${esc(displayName)}${tags.join('')}</div><div class="feature-status" title="${esc(status)}">${esc(status)}</div></div>${primary ? `<button class="btn btn-sm" data-act="${esc(primary.act)}" data-id="${esc(m.id)}">${esc(primary.label)}</button>` : ''}<label class="switch" title="${enabled ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" aria-label="${esc(displayName)}"${enabled ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label><button type="button" class="feature-chevron" data-expand="${esc(m.id)}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}${esc(displayName)}">${icon('chevron', 16)}</button></div>${open ? featureDetail(p, ui, usable) : ''}</div>`;
+  const toneAttr = ui.tone ? ` data-tone="${esc(ui.tone)}"` : '';
+  return `<div class="feature-row${open ? ' is-open' : ''}" data-feature="${esc(m.id)}" data-state="${state}"><div class="feature-head"><span class="feature-icon"${toneAttr}>${icon(ui.icon)}</span><div class="feature-main"><div class="feature-name">${esc(displayName)}${tags.join('')}</div><div class="feature-status" title="${esc(status)}">${esc(status)}</div></div>${primary ? `<button class="btn btn-sm" data-act="${esc(primary.act)}" data-id="${esc(m.id)}">${esc(primary.label)}</button>` : ''}<label class="switch" title="${enabled ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-act="toggle" data-id="${esc(m.id)}" aria-label="${esc(displayName)}"${enabled ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label><button type="button" class="feature-chevron" data-expand="${esc(m.id)}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}${esc(displayName)}">${icon('chevron', 16)}</button></div>${open ? featureDetail(p, ui, usable) : ''}</div>`;
 }
 
 function renderNav() {
@@ -173,9 +174,9 @@ function renderNav() {
   if (vis.some(p => !NAV_GROUPS.some(g => g.id === patchGroupOf(p)))) NAV.push({ id: 'other', icon: 'box', label: '其他' });
   $('#nav-groups').innerHTML = NAV.map(g => {
     const items = groupItems(g.id), on = items.filter(patchEnabled).length, broken = items.filter(p => rowState(p) === 'error').length;
-    const dot = broken ? `<span class="nav-dot" data-s="err" title="${broken} 项功能需处理" role="img" aria-label="${broken} 项功能需处理"></span>` : '';
+    const badge = broken ? `<span class="nav-dot" data-s="err" title="${broken} 项功能需处理" role="img" aria-label="${broken} 项功能需处理"></span>` : `<span class="nav-count">${on}/${items.length}</span>`;
     const view = 'group:' + g.id;
-    return `<button type="button" class="nav-item" data-nav="${esc(view)}"${currentView === view ? ' aria-current="page"' : ''} title="${on}/${items.length} 项已开启">${icon(g.icon)}<span>${esc(g.label)}</span>${dot}</button>`;
+    return `<button type="button" class="nav-item" data-nav="${esc(view)}"${currentView === view ? ' aria-current="page"' : ''} title="${esc(g.label)}（${on}/${items.length} 项已开启）">${icon(g.icon)}<span>${esc(g.label)}</span>${badge}</button>`;
   }).join('');
 }
 

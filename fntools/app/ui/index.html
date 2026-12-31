@@ -2,14 +2,15 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>飞牛工具箱</title>
-<link rel="icon" href="images/logo.svg" type="image/svg+xml">
+<link rel="icon" href="images/logo.svg?v=__ASSET_V__" type="image/svg+xml">
 <style>
-:root { --bg:#101114; --fg:#f2f3f7; --fg2:#a9adbb; --acc:#3b82f6; --warn:#f59e0b; --line-light:#3a3e4b; }
+:root { --bg:#12151d; --fg:#f4f7fc; --fg2:#a5b0c6; --acc:#3b8bff; --warn:#f5b142; --line-light:rgba(255,255,255,.16); }
 @media (prefers-color-scheme: light) {
-  :root { --bg:#f3f4f8; --fg:#17181d; --fg2:#555a6b; --acc:#2563eb; --warn:#b45309; --line-light:#c9cedb; }
+  :root:not([data-theme="dark"]) { --bg:#edf1f7; --fg:#141822; --fg2:#545f75; --acc:#0a6cff; --warn:#c47400; --line-light:rgba(15,23,42,.16); }
 }
+:root[data-theme="light"] { --bg:#edf1f7; --fg:#141822; --fg2:#545f75; --acc:#0a6cff; --warn:#c47400; --line-light:rgba(15,23,42,.16); }
 .hidden { display:none !important; }
 #boot-mask { position:fixed; inset:0; z-index:99999; display:flex; align-items:center; justify-content:center; background:var(--bg); }
 #boot-mask.is-hidden { display:none; }
@@ -21,6 +22,7 @@
 .boot-desc { font-size:13px; color:var(--fg2); line-height:1.6; margin-bottom:14px; }
 .boot-card .btn { margin:0 auto; }
 </style>
+<script>(function(){try{var t=localStorage.getItem('fntools.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;if(localStorage.getItem('fntools.rail')==='1')document.documentElement.classList.add('rail-collapsed');}catch(_){}})();</script>
 <link rel="stylesheet" href="/assets/tokens.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/layout.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/assets/components.css?v=__ASSET_V__">
@@ -39,20 +41,27 @@
 <div id="busy-bar" role="progressbar" aria-label="正在处理" aria-hidden="true"></div>
 <div class="app">
 <aside class="sidebar">
-  <div class="brand"><img src="images/logo.svg" alt=""><h1>飞牛工具箱</h1></div>
+  <div class="brand">
+    <img src="images/logo.svg?v=__ASSET_V__" alt="">
+    <h1>飞牛工具箱</h1>
+    <button type="button" class="btn icon-only ghost rail-toggle" id="btn-rail" title="收起侧栏" aria-label="收起或展开侧栏" data-icon="railLeft" data-icon-size="15"></button>
+  </div>
   <nav aria-label="主导航">
-    <button type="button" class="nav-item" data-nav="home" data-icon="home">总览</button>
+    <button type="button" class="nav-item" data-nav="home" data-icon="home" title="总览"><span>总览</span></button>
     <div class="nav-label">功能</div>
     <div id="nav-groups"></div>
     <div class="nav-label">系统</div>
-    <button type="button" class="nav-item" data-nav="backups" data-icon="shield">备份</button>
-    <button type="button" class="nav-item" data-nav="logs" data-icon="logs">日志</button>
-    <button type="button" class="nav-item" data-nav="config" data-icon="settings">设置</button>
+    <button type="button" class="nav-item" data-nav="backups" data-icon="shield" title="备份"><span>备份</span></button>
+    <button type="button" class="nav-item" data-nav="logs" data-icon="logs" title="日志"><span>日志</span></button>
+    <button type="button" class="nav-item" data-nav="config" data-icon="settings" title="设置"><span>设置</span></button>
   </nav>
   <div class="sidebar-foot">
     <span class="ver" id="ver">加载中...</span>
     <button type="button" class="ver-up hidden" id="ver-update" title="发现新版本，点击前往更新">有更新</button>
-    <button type="button" class="btn icon-only ghost" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
+    <div class="sidebar-foot__acts">
+      <button type="button" class="btn icon-only ghost" id="btn-theme" title="外观：跟随系统（点击切换）" aria-label="切换深浅色外观"></button>
+      <button type="button" class="btn icon-only ghost" id="refresh" title="刷新状态" aria-label="刷新状态" data-icon="refresh"></button>
+    </div>
   </div>
 </aside>
 <main>
