@@ -83,6 +83,7 @@
 .feature-tag.rec { color: var(--ok); background: var(--ok-subtle); }
 .feature-head .btn { flex-shrink: 0; }
 .feature-status::before { content: ""; display: inline-block; width: 6.5px; height: 6.5px; margin-right: 7px; border-radius: 50%; background: var(--fg3); opacity: .65; vertical-align: 1px; }
+.feature-row--tool .feature-status::before { display: none; }
 .feature-row[data-state="on"] .feature-status::before { background: var(--ok); opacity: 1; box-shadow: 0 0 0 3px var(--ok-subtle); }
 .feature-row[data-state="error"] .feature-status::before { background: var(--err); opacity: 1; box-shadow: 0 0 0 3px var(--err-subtle); }
 .feature-row[data-state="unsupported"] .feature-status::before { background: var(--warn); opacity: 1; box-shadow: 0 0 0 3px var(--warn-subtle); }
@@ -111,7 +112,8 @@
 /* 统一开关配置行（设置页与功能抽屉共用，切换即保存） */
 .setting-switch-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-soft); overflow: hidden; margin-bottom: 14px; }
 .setting-switch-list:last-child { margin-bottom: 0; }
-.setting-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; }
+.setting-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; transition: opacity .16s ease; }
+.setting-switch-row.is-disabled { opacity: .5; }
 .setting-switch-row + .setting-switch-row { border-top: 1px solid var(--line-soft); }
 .setting-switch-row__text { min-width: 0; flex: 1; }
 .setting-switch-row__text strong { display: block; font-size: 13.5px; font-weight: 600; color: var(--fg); }

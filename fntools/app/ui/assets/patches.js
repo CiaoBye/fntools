@@ -28,7 +28,7 @@ const CONFIG_PATCH_DEPS = {
 };
 
 const FEATURE_UI = {
-  'hide-no-avatar-actors': { icon: 'userX', tone: 'indigo', settings: [{ k: 'filter_crew', label: '同时隐藏无头像幕后人员', desc: '开启后同步隐藏导演、编剧等；关闭则仅隐藏演员', type: 'bool' }] },
+  'hide-no-avatar-actors': { icon: 'userX', tone: 'indigo', settings: [{ k: 'filter_crew', label: '同时隐藏无头像幕后人员', desc: '开启后同步隐藏导演、编剧等；关闭则仅隐藏演员', type: 'bool' }], note: '切换后刷新飞牛影视页面生效。' },
   'emby-poster-sync': {
     icon: 'refresh', tone: 'blue', title: 'Emby 海报同步', short: 'Emby 海报', needsEnabled: true, primary: { act: 'poll', label: '扫描变更' },
     ops: [{ act: 'poll', label: '扫描变更' }, { act: 'poll-force', label: '全量重新同步' }, { act: 'diagnose', label: '匹配诊断' }, { act: 'poster-exceptions', label: '同步异常清单', readOnly: true }, { act: 'poster-unlock', label: '解除海报锁定' }],
@@ -39,9 +39,9 @@ const FEATURE_UI = {
     icon: 'image', tone: 'emerald', title: '媒体库封面同步', short: '媒体库封面', needsEnabled: true, primary: { act: 'libcover-sync', label: '立即同步' },
     ops: [{ act: 'libcover-sync', label: '立即同步' }, { act: 'libcover-plan', label: '预览匹配' }, { act: 'libcover-restore', label: '还原默认封面' }],
     settings: [{ k: 'library_cover_interval', label: '检查间隔（秒，0 为关闭）', type: 'number' }],
-    note: '按库名同步 Emby 封面，连接在「设置」中配置；停用保留已有封面。',
+    note: 'Emby 连接在「设置」中配置；停用保留已有封面。',
   },
-  'poster-search-all-langs': { icon: 'image', tone: 'teal', title: '多源海报搜索', note: '支持飞牛原生、TMDB 与 Fanart 三源切换，密钥与代理在「设置」中配置。' },
+  'poster-search-all-langs': { icon: 'image', tone: 'teal', title: '多源海报搜索', note: 'TMDB / Fanart 密钥与代理在「设置」中配置；开启后刷新飞牛影视页面生效。' },
   'music-artist-cover': {
     icon: 'portrait', tone: 'blue', short: '歌手封面',
     primary: (p) => { const n = p.status?.details?.stats?.has_local || 0; return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面`, shortLabel: `导入 ${n} 位` } : null; },
@@ -55,16 +55,16 @@ const FEATURE_UI = {
       { k: 'save_local_artist_jpg', label: '在线换图写回 artist.jpg', desc: '关闭时仅写入飞牛封面库，不改动音乐目录', type: 'bool' },
       { k: 'sync_local_album_covers', label: '自动刷新时同步专辑封面', desc: '仅处理独占专辑目录，自动跳过共享目录', type: 'bool' },
     ],
-    note: '歌手封面仅识别 artist.*，不会误读专辑封面；专辑封面优先导入独占目录的 cover / folder 图片，自动跳过共享目录。',
+    note: '歌手封面仅读取 artist.*；专辑封面仅导入独占目录，自动跳过共享目录。',
   },
   'music-metadata-sync': {
     icon: 'tag', tone: 'teal', short: '曲目信息', primary: { act: 'music-metadata-drift', label: '检测差异' },
     ops: [{ act: 'music-metadata-drift', label: '检测元数据差异' }, { act: 'music-fill-missing-years', label: '补齐空缺年份' }, { act: 'music-album-maintenance', label: '整理重复专辑' }, { act: 'lyrics-import-candidates', label: '本地歌词待导入', readOnly: true }],
-    note: '开关控制扫描后自动补年份；差异检测、专辑整理与手动补齐随时可用。',
+    note: '开关控制扫描后自动补年份，其余工具随时可用。',
   },
   'music-auto-refresh': {
     icon: 'refresh', tone: 'indigo', settings: [{ k: 'music_auto_refresh_interval', label: '检测间隔（秒，默认 300）', type: 'number', min: 30 }],
-    note: '按设定间隔检测曲库变更，自动刷新标签、补齐年份并合并重复专辑。',
+    note: '按间隔检测曲库变化，自动刷新标签、补齐年份并整理重复专辑。',
   },
   'music-artist-align': {
     icon: 'users', tone: 'amber', short: '歌手净化', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
@@ -75,7 +75,7 @@ const FEATURE_UI = {
     },
     ops: [{ act: 'music-align-now', label: '立即增量净化' }, { act: 'music-combo-preview', label: '预览合体歌手归并', readOnly: true }],
     settings: [{ k: 'fold_combo_album_artists', label: '合体专辑艺术家归并', desc: '将合体名归并到首位主歌手，自动保护常见乐队名', type: 'bool' }],
-    note: '默认仅净化合唱客串歌手；开启合体归并前可先预览清单（自动保护乐队名），关闭总开关即可完整还原。',
+    note: '开启合体归并前可先预览清单，关闭总开关即可完整还原。',
   },
   'docker-icon-manager': {
     icon: 'docker', tone: 'blue', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },
@@ -114,10 +114,7 @@ function patchStatusText(p) {
     const assigned = st.details?.assigned || 0;
     return ui.experimentalSummary + (assigned ? ` · 已记录 ${assigned} 个` : '');
   }
-  let msg = st.message || (patchEnabled(p) ? '已开启' : '未开启');
-  const cCustom = st.details?.container_customized_count;
-  if (p.meta.id === 'docker-icon-manager' && cCustom > 0 && !msg.includes('容器独立')) msg += ` · 容器独立 ${cCustom} 个`;
-  return msg;
+  return st.message || (patchEnabled(p) ? '已开启' : '未开启');
 }
 
 function rowState(p) {
@@ -258,7 +255,6 @@ function renderNav() {
 
 function renderPatchGroup() {
   const id = currentView.startsWith('group:') ? currentView.slice(6) : '', g = NAV.find(x => x.id === id) || NAV[0];
-  $('#btn-video-nfo').classList.toggle('hidden', g?.id !== 'media');
   if (!g) {
     $('#page-title').textContent = '功能'; $('#page-sub').textContent = '';
     $('#patch-list').innerHTML = '<div class="card">暂无可用功能</div>'; return;
@@ -269,5 +265,8 @@ function renderPatchGroup() {
   $('#recommend-banner').classList.toggle('hidden', !(!vis.some(patchEnabled) && vis.some(p => p.meta.default_enabled && p.status?.available)));
   const main = items.filter(p => !isExperimentalPatch(p)), exp = items.filter(isExperimentalPatch);
   const list = (xs) => `<div class="feature-list panel">${xs.map(featureRow).join('')}</div>`;
-  $('#patch-list').innerHTML = (main.length ? list(main) : '') + (exp.length ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span><span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}` : '');
+  const mediaTool = g.id === 'media'
+    ? `<div class="list-section">实用工具</div><div class="feature-list panel"><div class="feature-row feature-row--tool" data-act="video-nfo"><div class="feature-head"><span class="feature-icon" data-tone="indigo">${icon('fileText')}</span><div class="feature-main"><div class="feature-name">生成影视 NFO</div><div class="feature-status">为录像、自拍等无法刮削的视频生成本地 NFO 文件</div></div><button type="button" class="btn btn-sm" data-act="video-nfo">生成 NFO</button><span class="feature-chevron" aria-hidden="true">${icon('chevronRight', 16)}</span></div></div></div>`
+    : '';
+  $('#patch-list').innerHTML = (main.length ? list(main) : '') + mediaTool + (exp.length ? `<div class="list-section">实验性 <span class="feature-tag warn">${exp.length}</span><span class="list-section-hint">当前飞牛版本下不生效，建议保持关闭</span></div>${list(exp)}` : '');
 }

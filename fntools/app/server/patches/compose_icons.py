@@ -122,12 +122,14 @@ class ComposeIcons(Patch):
             1 for p in projects if p["name"] not in assignments
             and (_docker_web.norm_key(p.get("raw_name") or p["name"]) in inherited_map or _docker_web.norm_key(p["name"]) in inherited_map)
         )
+        proj_names = {p["name"] for p in projects}
+        active_assigned = sum(1 for n in assignments if n in proj_names)
         parts = [f"{len(projects)} 个项目"]
-        if assignments:
-            parts.append(f"独立 {len(assignments)}")
+        if active_assigned:
+            parts.append(f"独立 {active_assigned}")
         if inherited:
-            parts.append(f"继承镜像 {inherited}")
-        msg = "Docker 页面只读挂载未生效，请恢复挂载" if (enabled and not mounted) else " · ".join(parts)
+            parts.append(f"继承 {inherited}")
+        msg = "只读挂载未生效，请恢复挂载" if (enabled and not mounted) else " · ".join(parts)
         return PatchStatus(
             available=True, enabled=enabled, healthy=None if not enabled else mounted, message=msg,
             details={"projects": len(projects), "assigned": len(assignments), "inherited": inherited,

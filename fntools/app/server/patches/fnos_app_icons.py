@@ -168,7 +168,9 @@ class FnosAppIcons(Patch):
         assignments, enabled = self._assignments(), self._enabled()
         mounted_count = sum(1 for a in assignments if _bind_mount.is_mounted(self._target(a)))
         overridden = [a for a in assignments if self._state_of(a)["overridden"]]
-        msg = f"{len(overridden)} 个图标未挂载，可点「恢复挂载」" if (enabled and overridden) else f"{len(apps)} 个应用，已换 {len(assignments)}"
+        app_set = set(apps)
+        active_assigned = sum(1 for a in assignments if a in app_set)
+        msg = f"{len(overridden)} 个图标未挂载，可恢复挂载" if (enabled and overridden) else f"{len(apps)} 个应用 · 已替换 {active_assigned}"
         return PatchStatus(
             available=True, enabled=enabled, healthy=None if not enabled else (len(overridden) == 0), message=msg,
             details={"apps": len(apps), "assigned": len(assignments), "mounted_count": mounted_count,

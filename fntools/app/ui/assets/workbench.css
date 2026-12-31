@@ -96,7 +96,8 @@
 .ic-adv-box[open] .ic-adv-box__chev { transform: rotate(180deg); color: var(--fg); }
 .ic-adv-box__summary { font-size: 12px; font-weight: 400; color: var(--fg3); margin-left: auto; }
 .ic-adv-box__chev { display: flex; color: var(--fg3); transition: transform .2s var(--ease-out), color .15s; flex-shrink: 0; }
-.ic-adv-box__body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 12px; }
+.ic-adv-box__body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+.ic-adv-box__body .detail-form { padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .ic-maint-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--fg2); }
 .ic-cache-running { color: var(--acc); font-weight: 500; }
 .ic-cache-idle { color: var(--fg2); }

@@ -93,9 +93,9 @@ class HideNoAvatarActors(Patch):
             return PatchStatus(available=False, message="无法唯一定位影视演职人员组件前端资源")
         body = self._read_text(files[0])
         enabled, filter_crew = MARKER in body, bool(ctx.settings.get("filter_crew", False))
-        mode = "同时隐藏无头像幕后人员" if "let c=true" in body else "隐藏无头像演职人员（保留无头像导演）"
+        mode = "同时隐藏无头像演员与幕后人员" if "let c=true" in body else "仅隐藏无头像演员"
         return PatchStatus(available=True, enabled=enabled, healthy=enabled,
-                           message=f"已生效：{mode}；刷新影视页面生效" if enabled else "待启用；启用后将隐藏无头像演员",
+                           message=mode if enabled else "未开启",
                            details={"files": [f.name for f in files], "filter_crew": filter_crew})
 
     def apply(self, ctx: PatchContext) -> ApplyResult:

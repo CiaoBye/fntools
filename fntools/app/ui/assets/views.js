@@ -260,8 +260,8 @@ document.addEventListener('click', async (e) => {
   }
   const head = e.target.closest('.feature-head');
   if (head && (e.target.closest('[data-open-drawer]') || !e.target.closest('button, label, input, select, a'))) {
-    openFeatureDrawer(head.closest('.feature-row').dataset.feature);
-    return;
+    const fid = head.closest('.feature-row')?.dataset.feature;
+    if (fid) { openFeatureDrawer(fid); return; }
   }
   const recBtn = e.target.closest('[data-act="enable-recommended"], #btn-enable-recommended');
   if (recBtn) { enableRecommended(recBtn); return; }

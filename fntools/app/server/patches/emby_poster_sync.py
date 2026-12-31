@@ -185,8 +185,10 @@ class EmbyPosterSync(Patch):
                     messages.append(str(wh["warning"]))
             if unsup := image_types_of(cfg)[1]:
                 messages.append(f"飞牛影视不支持 {'、'.join(unsup)} 图片，已跳过")
+        poll_iv = int(cfg.get("poll_interval") or 0)
+        idle_msg = (f"每 {poll_iv // 60} 分钟轮询" if (poll_iv >= 60 and poll_iv % 60 == 0) else f"每 {poll_iv} 秒轮询") if poll_iv > 0 else "已开启"
         return PatchStatus(available=True, enabled=enabled, healthy=emby_ok and media_ok and not failures,
-                           message="；".join(messages) if messages else "就绪", details=details)
+                           message="；".join(messages) if messages else (idle_msg if enabled else "未开启"), details=details)
 
     def apply(self, ctx: PatchContext) -> ApplyResult:
         cfg = self._cfg(ctx)

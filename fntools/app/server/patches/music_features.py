@@ -137,7 +137,7 @@ class MusicArtistCover(_MusicFeature):
         web_missing = enabled and web_on and not injected
         return PatchStatus(
             available=True, enabled=enabled, healthy=None if not enabled else not web_missing,
-            message=("网页换封面按钮未挂载，可能被飞牛音乐升级覆盖，请关闭后重新开启" if web_missing else f"{stats.get('total', 0)} 位歌手，{stats.get('has_cover', 0)} 位已有封面"),
+            message=("网页换封面按钮未挂载，请关闭后重新开启" if web_missing else f"{stats.get('total', 0)} 位歌手 · {stats.get('has_cover', 0)} 位已有封面"),
             details={"stats": stats, "inject_web_button": web_on, "is_injected": injected},
         )
 
@@ -176,8 +176,8 @@ class MusicMetadataSync(_MusicFeature):
         enabled, injected = _enabled(self.meta.id), self._web_state(ctx)
         return PatchStatus(
             available=True, enabled=enabled, healthy=None if not enabled else injected,
-            message=("网页脚本未挂载，扫描后无法自动补年份，请关闭后重新开启" if enabled and not injected else
-                     "扫描后自动补齐空缺年份" if enabled else "扫描后不自动补年份，可手动检测与补齐"),
+            message=("网页脚本未挂载，请关闭后重新开启" if enabled and not injected else
+                     "扫描后自动补齐空缺年份" if enabled else "未开启 · 可手动检测与补齐"),
             details={"is_injected": injected},
         )
 
@@ -238,17 +238,19 @@ class MusicAutoRefresh(_MusicFeature):
             return missing
         enabled, status = _enabled(self.meta.id), self.watcher.status()
         result, error, ready = status.get("last_success") or {}, status.get("error") or "", (bool(self._token()) if enabled else True)
-        msg = "未开启；开启后自动处理新的文件变更"
+        msg = "未开启"
         if enabled:
-            msg = "等待飞牛音乐管理员登录，会话可用后继续" if not ready else f"每 {auto_refresh_interval()} 秒检测；已建立 {status.get('baseline_count', 0)} 首基线"
+            iv = auto_refresh_interval()
+            iv_txt = f"{iv // 60} 分钟" if (iv >= 60 and iv % 60 == 0) else f"{iv} 秒"
+            msg = "等待飞牛音乐管理员登录" if not ready else f"每 {iv_txt}检测 · {status.get('baseline_count', 0)} 首基线"
             if error:
                 msg += "；" + str(error)
             if status.get("issues_count"):
-                msg += f"；{status['issues_count']} 首已刷新但歌词/名称需手动处理"
+                msg += f"；{status['issues_count']} 首需手动处理"
             if result.get("refreshed"):
-                msg += f"；最近刷新 {result['refreshed']} 首 / {result.get('lyrics_updated', 0)} 份歌词"
+                msg += f"；最近刷新 {result['refreshed']} 首"
             if status.get("missing_files"):
-                msg += f"；{status['missing_files']} 首文件缺失已跳过"
+                msg += f"；跳过 {status['missing_files']} 首缺失文件"
         return PatchStatus(available=True, enabled=enabled, healthy=(ready and not error and status.get("running", False)) if enabled else None,
                            message=msg, details={"auto_refresh": status})
 
@@ -316,18 +318,19 @@ class MusicArtistAlign(_MusicFeature):
         pending_combos = combos if fold_on else 0
         if enabled:
             if guests or pending_tracks or pending_combos:
-                parts = ([f"{pending_combos} 位合体歌手待归并"] if pending_combos else [])
+                parts = ([f"{pending_combos} 位合体待归并"] if pending_combos else [])
                 if guests:
-                    parts.append(f"{guests} 位新增客串歌手待净化")
+                    parts.append(f"{guests} 位客串待净化")
                 elif pending_tracks:
-                    parts.append(f"{pending_tracks} 首曲目待对齐")
-                msg = f"已开启：{album} 位专辑艺术家，另有 {'、'.join(parts)}"
+                    parts.append(f"{pending_tracks} 首待对齐")
+                msg = f"{album} 位专辑艺术家 · {'、'.join(parts)}"
             else:
-                msg = f"已净化：{album} 位专辑艺术家" + ("，关闭开关即可还原" if aligned else "（持续生效中）")
+                msg = f"{album} 位专辑艺术家 · 已净化"
         else:
-            msg = f"{album} 位专辑艺术家，{guests} 位客串歌手" + (f"，{combos} 位合体歌手可归并" if combos else "")
+            extra = ([f"{guests} 位客串待净化"] if guests else []) + ([f"{combos} 位合体可归并"] if combos else [])
+            msg = f"{album} 位专辑艺术家" + (f" · {'、'.join(extra)}" if extra else "")
         if legacy and not aligned:
-            msg += "；存在旧版全表快照（无法自动还原，已保留）"
+            msg += "；存在旧版快照"
         return PatchStatus(available=True, enabled=enabled, healthy=True if enabled else None, message=msg,
                            details={"align": {**stats, "has_journal": aligned, "legacy_snapshot": legacy}})
 

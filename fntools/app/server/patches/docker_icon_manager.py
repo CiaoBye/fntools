@@ -284,10 +284,14 @@ class DockerIconManager(Patch):
         writable, enabled = _probe_writable(icons_dir), self._enabled()
         note = "" if writable else "图标目录不可写，请检查权限"
         if writable and overridden:
-            note = f"有 {len(overridden)} 个图标已被系统覆盖，可在面板里「重新应用」"
-        summary = f"{len(images)} 个镜像 · {len(containers)} 个容器，已换 {len(assignments)}"
-        if container_assignments:
-            summary += f" · 容器独立 {len(container_assignments)}"
+            note = f"{len(overridden)} 个图标已被系统覆盖，可重新应用"
+        cur_slugs = {i["slug"] for i in images}
+        cur_cnames = {c.get("name") for c in containers if c.get("name")}
+        active_assigned = sum(1 for s in assignments if s in cur_slugs)
+        active_c = sum(1 for c in container_assignments if c in cur_cnames)
+        summary = f"{len(images)} 个镜像（已换 {active_assigned}）· {len(containers)} 个容器"
+        if active_c:
+            summary += f"（独立 {active_c}）"
         return PatchStatus(
             available=True, enabled=enabled, healthy=None if writable else False, message=note or summary,
             details={"images": len(images), "containers": len(containers), "assigned": len(assignments),

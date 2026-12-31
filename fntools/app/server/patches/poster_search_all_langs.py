@@ -238,17 +238,20 @@ class PosterSearchAllLanguages(Patch):
         if not enabled and len([v for v in POSTER_VARIANTS if all(body.count(v[k]) == 1 for k in ("source", "preview", "confirm", "state", "refresh", "content"))]) != 1:
             return PatchStatus(available=False, message="影视海报弹窗结构已更新，当前版本暂不支持")
         cloud_compat = FnCloudClient().check_compatibility()
-        msg = ("待启用" if not enabled else
-               "默认飞牛自带海报，可切换 TMDB 与 Fanart 来源；若页面未更新请刷新影视页面（Ctrl+F5 或 Cmd+Shift+R）" if has_current else
-               "检测到历史版本海报补丁，已就绪平滑升级为三源切换（含 Fanart）")
+        if not enabled:
+            msg = "未开启"
+        elif has_current:
+            active_srcs = ["飞牛原生"]
+            missing_keys = []
+            for label, key in (("TMDB", "tmdb_token"), ("Fanart", "fanart_token")):
+                (active_srcs if ctx.settings.get(key) else missing_keys).append(label)
+            msg = " · ".join(active_srcs) + (f"（未配 {' / '.join(missing_keys)}）" if missing_keys else "")
+        else:
+            msg = "检测到旧版海报补丁，可平滑升级为三源切换"
         if MARKER in body:
-            msg += "；检测到旧版刮削注入残留，启用新版将精确清理"
-        if not ctx.settings.get("tmdb_token"):
-            msg += "；TMDB 需配置 API Key"
-        if not ctx.settings.get("fanart_token"):
-            msg += "；Fanart 需配置 API Key"
-        if not cloud_compat.get("compatible"):
-            msg += f"；注意：{cloud_compat.get('message', '原生云端自检未通过')}"
+            msg += "；启用后将清理旧版残留"
+        if enabled and not cloud_compat.get("compatible"):
+            msg += f"；{cloud_compat.get('message', '原生云端自检未通过')}"
         return PatchStatus(available=True, enabled=enabled, healthy=True if enabled else None, message=msg,
                            details={"files": [f.name for f in files], "cloud_compat": cloud_compat,
                                     "version": "v7" if has_current else ("legacy" if has_old else "none")})

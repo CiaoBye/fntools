@@ -194,6 +194,7 @@ const ICONS = {
   film: '<rect x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.16"/><path d="M7.5 4v16M16.5 4v16M3 8.5h4.5M3 12h18M3 15.5h4.5M16.5 8.5H21M16.5 15.5H21"/>',
   music: '<circle cx="6.5" cy="17.5" r="3" fill="currentColor" fill-opacity="0.18"/><circle cx="18" cy="15.5" r="3" fill="currentColor" fill-opacity="0.18"/><path d="M9.5 17.5V5.2l11.5-2.2v12.5"/>',
   box: '<path d="M12 3 3.5 7.7v8.6L12 21l8.5-4.7V7.7L12 3Z" fill="currentColor" fill-opacity="0.16"/><path d="m3.5 7.7 8.5 4.8 8.5-4.8M12 12.5V21"/>',
+  fileText: '<path d="M14 2.5H6.5A2.5 2.5 0 0 0 4 5v14a2.5 2.5 0 0 0 2.5 2.5h11A2.5 2.5 0 0 0 20 19V8.5L14 2.5Z" fill="currentColor" fill-opacity="0.16"/><path d="M14 2.5V8.5h6M8 13h8M8 16.5h5.5"/>',
   shield: '<path d="M12 21.5s7.5-3.8 7.5-9.8V5.5L12 2.5 4.5 5.5v6.2c0 6 7.5 9.8 7.5 9.8Z" fill="currentColor" fill-opacity="0.16"/><path d="m9 12 2.1 2.1 4.2-4.4"/>',
   logs: '<rect x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="m7.5 9.5 2.8 2.5-2.8 2.5M12.5 14.5h4"/>',
   settings: '<path d="M21 5h-7M10 5H3M21 12h-9M8 12H3M21 19h-5M12 19H3"/><circle cx="12" cy="5" r="2" fill="currentColor" fill-opacity="0.22"/><circle cx="10" cy="12" r="2" fill="currentColor" fill-opacity="0.22"/><circle cx="14" cy="19" r="2" fill="currentColor" fill-opacity="0.22"/>',

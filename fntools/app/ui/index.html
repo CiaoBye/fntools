@@ -112,7 +112,7 @@
   </section>
   <section id="tab-patches">
     <div class="page-head">
-      <div class="tool-head"><h2 id="page-title">功能</h2><button type="button" class="btn btn-sm hidden" id="btn-video-nfo" data-act="video-nfo">生成影视 NFO</button></div>
+      <h2 id="page-title">功能</h2>
       <div class="page-sub" id="page-sub"></div>
     </div>
     <div class="recommend-banner hidden" id="recommend-banner">
@@ -122,11 +122,11 @@
     <div id="patch-list"></div>
   </section>
   <section id="tab-config" class="hidden">
-    <div class="page-head"><h2>设置</h2><div class="page-sub">外观偏好、应用更新、媒体服务连接与图片源配置</div></div>
+    <div class="page-head"><h2>设置</h2><div class="page-sub">外观、应用更新、媒体服务与图片源</div></div>
     <div class="setting-card" id="setting-appearance">
       <div class="setting-card__head setting-card__head--inline">
         <div class="setting-card__icon" data-icon="sun"></div>
-        <div class="setting-card__meta"><h3 class="setting-card__title">界面外观</h3><p class="setting-card__desc">默认跟随系统，也可手动切换清爽日间或纯黑夜间模式。</p></div>
+        <div class="setting-card__meta"><h3 class="setting-card__title">界面外观</h3><p class="setting-card__desc">跟随系统，或手动固定日间 / 夜间模式。</p></div>
         <div class="seg" id="theme-seg" role="radiogroup" aria-label="界面外观">
           <button type="button" role="radio" data-theme-opt="auto" aria-checked="true">跟随系统</button>
           <button type="button" role="radio" data-theme-opt="light" aria-checked="false">日间</button>
@@ -137,7 +137,7 @@
     <div class="setting-card" id="setting-update">
       <div class="setting-card__head">
         <div class="setting-card__icon" data-icon="refresh"></div>
-        <div><h3 class="setting-card__title">应用更新 <span class="badge off" id="upd-badge">未检查</span></h3><p class="setting-card__desc" id="upd-desc">检查新版本并核验安装包完整性后，原地平滑升级。</p></div>
+        <div><h3 class="setting-card__title">应用更新 <span class="badge off" id="upd-badge">未检查</span></h3><p class="setting-card__desc" id="upd-desc">检查新版本并在校验后原地升级。</p></div>
       </div>
       <div class="setting-card__body">
         <div class="upd-notes hidden" id="upd-notes"></div>
@@ -177,7 +177,7 @@
     <details class="setting-card" id="setting-advanced">
       <summary class="setting-card__head">
         <div class="setting-card__icon" data-icon="image"></div>
-        <div><h3 class="setting-card__title">图片源与内部服务 <span class="badge off">按需</span></h3><p class="setting-card__desc">TMDB / Fanart 密钥、代理地址与飞牛影视连接。</p></div>
+        <div><h3 class="setting-card__title">图片源与内部服务</h3><p class="setting-card__desc">TMDB / Fanart 密钥、代理与飞牛影视地址。</p></div>
         <span class="setting-card__chevron" data-icon="chevron"></span>
       </summary>
       <div class="setting-card__body">
@@ -205,7 +205,7 @@
   </section>
   <section id="tab-backups" class="hidden">
     <div class="page-head has-actions">
-      <div><h2>备份</h2><div class="page-sub">启用功能前自动留存快照，随时可预演并无损还原。</div></div>
+      <div><h2>备份</h2><div class="page-sub">启用功能前自动快照，随时可预演还原</div></div>
       <div class="page-head__actions">
         <button class="btn btn-sm ghost" id="btn-prune-reverted" title="清理所有已回滚的历史备份">清理已回滚</button>
         <button class="btn btn-sm danger" id="rollback-all" title="停用全部功能并还原文件">全部还原</button>
@@ -214,7 +214,7 @@
     <div id="backup-body"></div>
   </section>
   <section id="tab-logs" class="hidden">
-    <div class="page-head"><h2>日志</h2><div class="page-sub">实时查看最近 300 条运行与审计记录</div></div>
+    <div class="page-head"><h2>日志</h2><div class="page-sub">最近 300 条运行与审计记录</div></div>
     <div class="toolbar">
       <select id="log-type" aria-label="日志类型"><option value="app">应用服务日志</option><option value="audit">安全审计日志</option></select>
       <div class="seg" id="log-filters" role="group" aria-label="日志级别">

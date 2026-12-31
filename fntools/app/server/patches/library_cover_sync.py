@@ -188,9 +188,11 @@ class LibraryCoverSync(Patch):
     def check(self, ctx: PatchContext) -> PatchStatus:
         state = _store.patch_state(self.meta.id)
         last, synced = state.get("last_result") or {}, state.get("synced") or {}
-        msg = (f"最近同步有 {len(last['errors'])} 个媒体库失败，等待重试" if (state.get("enabled") and last.get("errors"))
-               else f"最近同步 {state['last_sync']}，已同步 {len(synced)} 个媒体库" if (state.get("enabled") and state.get("last_sync"))
-               else "就绪")
+        short_ts = str(state.get("last_sync") or "")[5:16] if len(str(state.get("last_sync") or "")) >= 16 else str(state.get("last_sync") or "")
+        msg = (f"{len(last['errors'])} 个媒体库同步失败，等待重试" if (state.get("enabled") and last.get("errors"))
+               else f"已同步 {len(synced)} 个媒体库 · {short_ts}" if (state.get("enabled") and short_ts)
+               else "等待首次同步" if state.get("enabled")
+               else "未开启")
         return PatchStatus(available=True, enabled=bool(state.get("enabled")), healthy=not last.get("errors"),
                            message=msg, details={"synced": len(synced)})
 

@@ -36,10 +36,10 @@ function renderDockerCacheProgress(st) {
   const cached = st.cached_by_source?.hd ?? st.cached_total ?? 0, total = st.library?.hd || 0;
   els.forEach(el => {
     if (st.running) {
-      el.textContent = `下载中 ${st.done}/${st.total}（${st.total ? Math.round(st.done * 100 / st.total) : 0}%${st.failed ? ` · 失败 ${st.failed}` : ''}）`;
+      el.textContent = `高清库下载中 ${st.done}/${st.total}（${st.total ? Math.round(st.done * 100 / st.total) : 0}%${st.failed ? ` · 失败 ${st.failed}` : ''}）`;
       el.classList.add('ic-cache-running'); el.classList.remove('ic-cache-idle');
     } else if (total) {
-      el.textContent = `已缓存 ${cached}/${total}${st.message ? ' · ' + st.message : ''}`;
+      el.textContent = cached >= total ? `高清库已全部缓存（${cached}）` : `高清库已缓存 ${cached}/${total}`;
       el.classList.remove('ic-cache-running'); el.classList.add('ic-cache-idle');
     } else {
       el.textContent = ''; el.classList.remove('ic-cache-running', 'ic-cache-idle');
@@ -253,7 +253,7 @@ function ensureIconWorkbench() {
 
   const renderGearDot = () => {
     gearDotEl.classList.toggle('hidden', !['docker-icon-manager', 'compose-icons', 'fnos-app-icons'].some(id => {
-      const p = PATCHES.find(x => x.meta.id === id); return p && (!patchEnabled(p) || rowState(p) === 'error');
+      const p = PATCHES.find(x => x.meta.id === id); return p && rowState(p) === 'error';
     }));
   };
 
@@ -723,15 +723,22 @@ function ensureIconWorkbench() {
     const overlay = mkEl('div', 'fn-drawer-scrim');
     overlay.dataset.fnModal = 'icon-settings';
     const engines = [
-      { id: 'docker-icon-manager', title: '镜像与容器图标', desc: '镜像换图后容器自动复用；支持单容器覆盖' },
-      { id: 'compose-icons', title: 'Compose 项目图标', desc: '只读挂载生效，未单独设图时自动继承镜像' },
-      { id: 'fnos-app-icons', title: '系统应用图标', desc: '只读挂载生效，大版本升级前建议先关闭' },
+      { id: 'docker-icon-manager', title: '镜像与容器图标', desc: '为镜像设图（容器默认继承，支持单容器覆盖）' },
+      { id: 'compose-icons', title: 'Compose 项目图标', desc: '为项目继承镜像图标或单独指定' },
+      { id: 'fnos-app-icons', title: '系统应用图标', desc: '替换飞牛桌面与系统内置应用图标' },
     ];
+    const dockerOn = isPatchOn('images');
     overlay.innerHTML = `<div class="card fn-feature-drawer"><div class="fn-drawer-head"><span class="feature-icon feature-icon--sm" data-tone="blue">${icon('docker', 16)}</span><div class="fn-drawer-head__meta"><h3>图标设置</h3></div><button type="button" class="btn btn-sm ghost icon-only" id="ic-set-close" aria-label="关闭">✕</button></div><div class="fn-drawer-body"><div class="detail-section"><div class="detail-title">启用范围</div><div class="setting-switch-list">${engines.map(d => {
       const p = PATCHES.find(x => x.meta.id === d.id), on = p ? patchEnabled(p) : false, canToggle = (p ? Boolean(p.status?.available) : true) || on;
-      return `<div class="setting-switch-row"><div class="setting-switch-row__text"><strong>${esc(d.title)}</strong><span>${esc(p?.status?.message || d.desc)}</span></div><label class="switch" title="${on ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-ic-engine="${esc(d.id)}"${on ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div>`;
-    }).join('')}</div></div><div class="detail-section"><div class="detail-title">自动维护</div><div class="setting-switch-list"><div class="setting-switch-row"><div class="setting-switch-row__text"><strong>自动识别自建容器图标</strong><span>容器启动时读取 LABEL 或网页图标并落盘</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" data-instant-cfg="docker_auto_detect_icons" data-instant-patch="docker-icon-manager"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}><span class="slider"></span></label></div><div class="setting-switch-row"><div class="setting-switch-row__text"><strong>自动更新图标库索引</strong><span>每 7 天同步在线图标库列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" data-instant-cfg="icon_index_auto_update"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div></div></div><details class="ic-adv-box"><summary><span>图标库与存储目录</span><span class="ic-adv-box__summary" data-cache-progress>查看缓存与路径</span><span class="ic-adv-box__chev" aria-hidden="true">${icon('chevron', 15)}</span></summary><div class="ic-adv-box__body"><div class="ic-maint-row"><span data-cache-progress class="ic-cache-idle">检查缓存状态…</span><button type="button" class="btn btn-sm" id="wb-lib-cache">下载图标库</button></div><div class="ic-maint-row"><span id="ic-index-status">检查索引状态…</span><button type="button" class="btn btn-sm" id="ic-refresh-index">更新索引</button></div><div class="detail-form"><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label></div></div></details></div><div class="fn-drawer-foot hidden" id="ic-dir-foot"><span class="fn-drawer-foot__hint">有未保存的目录修改</span><button type="button" class="btn btn-sm ghost" id="ic-dir-discard">放弃</button><button type="button" class="btn btn-sm primary" id="ic-dir-save">保存目录</button></div></div>`;
+      const errDesc = p && (!p.status?.available || rowState(p) === 'error') ? (p.status?.message || '') : '';
+      return `<div class="setting-switch-row"><div class="setting-switch-row__text"><strong>${esc(d.title)}</strong><span>${esc(errDesc || d.desc)}</span></div><label class="switch" title="${on ? '点击关闭' : (canToggle ? '点击开启' : '当前环境不支持')}"><input type="checkbox" data-ic-engine="${esc(d.id)}"${on ? ' checked' : ''}${canToggle ? '' : ' disabled'}><span class="slider"></span></label></div>`;
+    }).join('')}</div></div><div class="detail-section"><div class="detail-title">自动维护</div><div class="setting-switch-list"><div class="setting-switch-row${dockerOn ? '' : ' is-disabled'}" id="ic-auto-detect-row"><div class="setting-switch-row__text"><strong>自动识别自建容器图标</strong><span>启动容器时自动读取 LABEL 或网页图标</span></div><label class="switch" title="自动识别自建容器图标"><input type="checkbox" data-instant-cfg="docker_auto_detect_icons" data-instant-patch="docker-icon-manager"${CONFIG.docker_auto_detect_icons !== false ? ' checked' : ''}${dockerOn ? '' : ' disabled'}><span class="slider"></span></label></div><div class="setting-switch-row"><div class="setting-switch-row__text"><strong>自动更新图标库索引</strong><span>每 7 天同步在线图标列表</span></div><label class="switch" title="自动更新图标库索引"><input type="checkbox" data-instant-cfg="icon_index_auto_update"${CONFIG.icon_index_auto_update !== false ? ' checked' : ''}><span class="slider"></span></label></div></div></div><details class="ic-adv-box"><summary><span>图标库与存储目录</span><span class="ic-adv-box__chev" aria-hidden="true">${icon('chevron', 15)}</span></summary><div class="ic-adv-box__body"><div class="ic-maint-row"><span data-cache-progress class="ic-cache-idle">检查缓存状态…</span><button type="button" class="btn btn-sm" id="wb-lib-cache">下载图标库</button></div><div class="ic-maint-row"><span id="ic-index-status">检查索引状态…</span><button type="button" class="btn btn-sm" id="ic-refresh-index">更新索引</button></div><div class="detail-form"><label class="f"><span>自备图标目录</span><input id="ic-dir-local" type="text" value="${esc(CONFIG.icon_local_dir ?? '')}" placeholder="留空用数据目录 icons-local"></label><label class="f"><span>下载缓存目录</span><input id="ic-dir-cache" type="text" value="${esc(CONFIG.icon_cache_dir ?? '')}" placeholder="留空用数据目录 icon-cache"></label></div></div></details></div><div class="fn-drawer-foot hidden" id="ic-dir-foot"><span class="fn-drawer-foot__hint">有未保存的目录修改</span><button type="button" class="btn btn-sm ghost" id="ic-dir-discard">放弃</button><button type="button" class="btn btn-sm primary" id="ic-dir-save">保存目录</button></div></div>`;
     overlay.querySelector('#ic-set-close').onclick = setupDrawerModal(overlay, '图标设置');
+    const syncAutoDetectDep = (on) => {
+      const row = overlay.querySelector('#ic-auto-detect-row'), inp = row?.querySelector('input');
+      row?.classList.toggle('is-disabled', !on);
+      if (inp) inp.disabled = !on;
+    };
     overlay.querySelectorAll('[data-ic-engine]').forEach(cb => {
       cb.onchange = async () => {
         const pid = cb.dataset.icEngine, want = cb.checked; cb.disabled = true;
@@ -739,17 +746,17 @@ function ensureIconWorkbench() {
           const r = await api(`/api/patches/${encodeURIComponent(pid)}/${want ? 'enable' : 'disable'}`, { method: 'POST', body: {} });
           toast(r.ok ? `${want ? '已开启' : '已关闭'}：${r.message || '完成'}` : (r.message || '操作失败'), r.ok ? 'ok' : 'err');
           if (!r.ok) cb.checked = !want;
-          if (pid === 'docker-icon-manager') loadedByTab.images = loadedByTab.containers = false;
+          if (pid === 'docker-icon-manager') { loadedByTab.images = loadedByTab.containers = false; syncAutoDetectDep(cb.checked); }
           else if (pid === 'compose-icons') loadedByTab.compose = false;
           else if (pid === 'fnos-app-icons') loadedByTab.apps = false;
           await loadPatches(); renderAlert();
         } catch (err) { toast('操作失败：' + err.message, 'err'); cb.checked = !want; } finally { cb.disabled = false; }
       };
     });
-    const idxEl = overlay.querySelector('#ic-index-status');
+    const advBox = overlay.querySelector('.ic-adv-box'), idxEl = overlay.querySelector('#ic-index-status');
+    if (advBox) advBox.ontoggle = () => { if (advBox.open) advBox.scrollIntoView({ behavior: 'smooth', block: 'end' }); };
     const renderIdx = (st) => {
-      const total = Number(st.index_total || 0) || ((st.library?.hd || 0) + (st.library?.selfhst || 0) + (st.library?.dash || 0));
-      const ts = Number(st.index_updated_at || 0);
+      const total = Number(st.index_total || 0) || ((st.library?.hd || 0) + (st.library?.selfhst || 0) + (st.library?.dash || 0)), ts = Number(st.index_updated_at || 0);
       idxEl.textContent = `共 ${total} 个在线图标 · ${ts ? new Date(ts * 1000).toLocaleDateString() : '内置最新'}`;
     };
     overlay.querySelector('#ic-refresh-index').onclick = async (e) => {
@@ -758,36 +765,34 @@ function ensureIconWorkbench() {
         const res = await api(`${DOCKER_PATCH}/refresh-index`, { method: 'POST', body: {} });
         const added = Number(res.total_added || 0), total = Object.values(res.sources || {}).reduce((s, x) => s + Number(x?.total || 0), 0);
         toast(added > 0 ? `图标索引已更新：新增 ${added} 个（共 ${total} 个）` : `图标索引已是最新（共 ${total} 个）`, 'ok');
-        renderIdx({ index_total: total, index_updated_at: res.updated_at });
-        recCache.clear(); if (lib.source !== 'used' && libBooted) loadLibrary(1);
+        renderIdx({ index_total: total, index_updated_at: res.updated_at }); recCache.clear(); if (lib.source !== 'used' && libBooted) loadLibrary(1);
       } catch (err) { toast('更新索引失败：' + (err.message || err), 'err'); }
       finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '更新索引'; } }
     };
     overlay.querySelector('#wb-lib-cache').onclick = () => dockerCacheAll().catch(err => toast('图标库下载失败：' + err.message, 'err'));
     const dirLocal = overlay.querySelector('#ic-dir-local'), dirCache = overlay.querySelector('#ic-dir-cache'), dirFoot = overlay.querySelector('#ic-dir-foot');
-    const syncDirDirty = () => {
-      const dirty = dirLocal.value.trim() !== (CONFIG.icon_local_dir ?? '') || dirCache.value.trim() !== (CONFIG.icon_cache_dir ?? '');
-      dirFoot.classList.toggle('hidden', !dirty);
-    };
+    const syncDirDirty = () => dirFoot.classList.toggle('hidden', dirLocal.value.trim() === (CONFIG.icon_local_dir ?? '') && dirCache.value.trim() === (CONFIG.icon_cache_dir ?? ''));
     dirLocal.oninput = dirCache.oninput = syncDirDirty;
     overlay.querySelector('#ic-dir-discard').onclick = () => { dirLocal.value = CONFIG.icon_local_dir ?? ''; dirCache.value = CONFIG.icon_cache_dir ?? ''; syncDirDirty(); };
     overlay.querySelector('#ic-dir-save').onclick = async (e) => {
-      const btn = e.currentTarget, body = { icon_local_dir: dirLocal.value.trim(), icon_cache_dir: dirCache.value.trim() };
-      btn.disabled = true;
+      const btn = e.currentTarget, body = { icon_local_dir: dirLocal.value.trim(), icon_cache_dir: dirCache.value.trim() }; btn.disabled = true;
       try {
-        const r = await api('/api/config', { method: 'POST', body });
-        if (!r.ok) throw new Error(r.error || '保存失败');
+        const r = await api('/api/config', { method: 'POST', body }); if (!r.ok) throw new Error(r.error || '保存失败');
         CONFIG = r.config || { ...CONFIG, ...body };
         if (PATCHES.find(x => x.meta.id === 'docker-icon-manager')?.status?.enabled) {
-          const res = await api('/api/patches/docker-icon-manager/enable', { method: 'POST', body: {} });
-          if (!res.ok) throw new Error(res.message || '重新应用失败');
+          const res = await api('/api/patches/docker-icon-manager/enable', { method: 'POST', body: {} }); if (!res.ok) throw new Error(res.message || '重新应用失败');
         }
         syncDirDirty(); toast('目录设置已保存', 'ok'); await loadPatches(); if (lib.source !== 'used' && libBooted) loadLibrary(1);
       } catch (err) { toast('保存失败：' + (err.message || err), 'err'); } finally { btn.disabled = false; }
     };
     try {
       const st = await api(`${DOCKER_PATCH}/cache-status`);
-      if (overlay.isConnected) { renderDockerCacheProgress(st); renderIdx(st); if (st.running) watchDockerCache(); }
+      if (overlay.isConnected) {
+        renderDockerCacheProgress(st); renderIdx(st);
+        const cBtn = overlay.querySelector('#wb-lib-cache'), hdTotal = st.library?.hd || 0, hdDone = st.cached_by_source?.hd ?? 0;
+        if (cBtn && hdTotal && hdDone >= hdTotal && !st.running) { cBtn.textContent = '已全部缓存'; cBtn.disabled = true; }
+        if (st.running) watchDockerCache();
+      }
     } catch (_) {}
   };
 
