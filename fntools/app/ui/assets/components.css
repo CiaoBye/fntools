@@ -26,7 +26,7 @@
 .seg button { border: 0; background: transparent; color: var(--fg2); font: inherit; font-size: 12.5px; font-weight: 500; min-height: 25px; padding: 3px 12px; border-radius: 9px; cursor: pointer; white-space: nowrap; transition: background-color .16s var(--ease-out), color .15s ease, box-shadow .16s ease; }
 .seg button:hover { color: var(--fg); }
 .seg button:focus-visible { outline-offset: -1px; }
-.seg button[aria-selected="true"], .seg button.active { background: var(--seg-thumb); color: var(--fg); font-weight: 600; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14), var(--top-glow); }
+.seg button[aria-selected="true"], .seg button[aria-checked="true"], .seg button.active { background: var(--seg-thumb); color: var(--fg); font-weight: 600; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14), var(--top-glow); }
 .seg button.err.active { color: var(--err); }
 .seg button.warn.active { color: var(--warn); }
 .seg button.info.active { color: var(--acc); }

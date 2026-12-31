@@ -222,29 +222,38 @@ $('#btn-upd-apply')?.addEventListener('click', async (e) => {
 });
 
 const THEME_KEY = 'fntools.theme', RAIL_KEY = 'fntools.rail';
-const THEME_META = {
-  auto: { icon: 'monitor', label: '跟随系统', next: 'light' },
-  light: { icon: 'sun', label: '浅色', next: 'dark' },
-  dark: { icon: 'moon', label: '深色', next: 'auto' },
-};
+const _themeMql = window.matchMedia?.('(prefers-color-scheme: light)');
+function effectiveTheme() {
+  const mode = document.documentElement.dataset.theme;
+  if (mode === 'light' || mode === 'dark') return mode;
+  return _themeMql?.matches ? 'light' : 'dark';
+}
+function applyThemeMode(mode) {
+  if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
+  try { (mode === 'light' || mode === 'dark') ? localStorage.setItem(THEME_KEY, mode) : localStorage.removeItem(THEME_KEY); } catch (_) {}
+  syncThemeControl();
+}
 function syncThemeControl() {
-  const mode = document.documentElement.dataset.theme || 'auto', meta = THEME_META[mode] || THEME_META.auto, btn = $('#btn-theme');
-  if (!btn) return;
-  btn.innerHTML = icon(meta.icon, 16);
-  btn.title = `外观：${meta.label}（点击切换）`;
-  btn.setAttribute('aria-label', btn.title);
+  const mode = document.documentElement.dataset.theme || 'auto', eff = effectiveTheme(), btn = $('#btn-theme');
+  if (btn) {
+    const toLight = eff === 'dark';
+    btn.innerHTML = icon(toLight ? 'sun' : 'moon', 16);
+    btn.title = toLight ? '切换为浅色外观' : '切换为深色外观';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  document.querySelectorAll('#theme-seg [data-theme-opt]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.themeOpt === mode)));
 }
 function syncRailControl() {
   const btn = $('#btn-rail');
   if (btn) btn.title = document.documentElement.classList.contains('rail-collapsed') ? '展开侧栏' : '收起侧栏';
 }
-$('#btn-theme')?.addEventListener('click', () => {
-  const cur = document.documentElement.dataset.theme || 'auto', next = (THEME_META[cur] || THEME_META.auto).next;
-  if (next === 'auto') delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = next;
-  try { next === 'auto' ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, next); } catch (_) {}
-  syncThemeControl();
+$('#btn-theme')?.addEventListener('click', () => applyThemeMode(effectiveTheme() === 'dark' ? 'light' : 'dark'));
+$('#theme-seg')?.addEventListener('click', (e) => {
+  const opt = e.target.closest('[data-theme-opt]');
+  if (opt) applyThemeMode(opt.dataset.themeOpt);
 });
+_themeMql?.addEventListener?.('change', syncThemeControl);
 $('#btn-rail')?.addEventListener('click', () => {
   const collapsed = document.documentElement.classList.toggle('rail-collapsed');
   syncRailControl();

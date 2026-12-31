@@ -6,51 +6,57 @@ function formatBackupDate(ts) {
 
 let overviewSeq = 0, navBooted = false, patchesReqSeq = 0, backupsReqSeq = 0, logsReqSeq = 0, lastLogLines = [], MUSIC_WEB = null, configDirty = false, embyStatusCache = null;
 
+const OV_NOISE_RE = /^(?:已加载补丁：|FnTools 服务已启动：|海报同步轮询线程已启动|已自动探测并载入|已补完 \d+ 条|补丁 .* 物理已生效|只同步两边都有的)/;
+
 function renderOverview(opts = {}) {
   const seq = ++overviewSeq, vis = visiblePatches(), enabled = vis.filter(patchEnabled), broken = vis.filter(p => rowState(p) === 'error');
-  $('#ov-sub').textContent = `${enabled.length} 项功能已开启` + (broken.length ? ` · ${broken.length} 项需处理` : '');
+  $('#ov-sub').textContent = broken.length
+    ? `${enabled.length} 项已开启 · ${broken.length} 项需处理`
+    : (enabled.length ? `已开启 ${enabled.length} 项功能，全部运行正常` : '尚未开启功能，可随时按需启用');
   const alerts = broken.map(p => `<div class="ov-alert">${icon('alert', 18)}<b>${esc(FEATURE_UI[p.meta.id]?.title || p.meta.name)} · 需处理</b><span>${esc(patchStatusText(p))}</span><button class="btn btn-sm" data-nav="logs">查看日志</button>${canReapply(p) ? `<button class="btn btn-sm primary" data-act="reapply" data-id="${esc(p.meta.id)}">预演并重新应用</button>` : `<button class="btn btn-sm primary" data-patch-open="${esc(p.meta.id)}" data-nav="group:${esc(patchGroupOf(p))}">去处理</button>`}</div>`).join('');
-  const banner = broken.length ? '' : (enabled.length
-    ? `<div class="ov-ok">${icon('check', 18)}所有已开启的功能运行正常</div>`
-    : `<div class="recommend-banner"><span>还没有开启任何功能。推荐功能都可以随时关闭并还原。</span><button class="btn btn-sm primary" data-act="enable-recommended">开启推荐功能</button></div>`);
+  const banner = broken.length || enabled.length ? '' : '<div class="recommend-banner"><span>还没有开启任何功能，推荐功能均可随时关闭并无损还原。</span><button class="btn btn-sm primary" data-act="enable-recommended">开启推荐功能</button></div>';
   const quick = enabled.filter(p => p.status?.enabled && p.status?.available).map(p => {
     const ui = FEATURE_UI[p.meta.id] || {}, pr = typeof ui.primary === 'function' ? ui.primary(p) : ui.primary;
     return pr && !pr.act.endsWith('manage') && !pr.act.endsWith('open-web')
-      ? `<button class="btn btn-sm" data-act="${esc(pr.act)}" data-id="${esc(p.meta.id)}">${esc(ui.title || p.meta.name)}：${esc(pr.label)}</button>` : '';
+      ? `<button class="btn btn-sm" data-act="${esc(pr.act)}" data-id="${esc(p.meta.id)}">${esc(ui.short || ui.title || p.meta.name)} · ${esc(pr.shortLabel || pr.label)}</button>` : '';
   }).join('');
   const embyOn = Boolean(CONFIG.emby_url && CONFIG.emby_token_set) || PATCHES.some(p => ['emby-poster-sync', 'library-cover-sync'].includes(p.meta.id) && patchEnabled(p));
   const embyKey = `${CONFIG.emby_url || ''}|${Boolean(CONFIG.emby_token_set)}`;
   const cachedEmby = embyOn && !opts.probeEmby && embyStatusCache && embyStatusCache.key === embyKey && (Date.now() - embyStatusCache.at) < 60000;
-  const kpi = (label, id, value, ic) => `<div class="ov-kpi"><span class="ov-kpi__label">${icon(ic, 15)}${label}</span><span class="ov-kpi__value" id="${id}">${value}</span></div>`;
-  const legend = NAV.map(g => { const items = groupItems(g.id), on = items.filter(patchEnabled).length; return `<span>${esc(g.label)} ${on}/${items.length}</span>`; }).join('');
-  const breakdown = vis.length ? `<section class="panel ov-breakdown"><div class="ov-breakdown__head"><h3>模块生效概览</h3><span class="ov-breakdown__stat">${enabled.length} 已开启 · ${vis.length - enabled.length} 待启用</span></div><progress class="ov-progress" value="${enabled.length}" max="${vis.length}"></progress><div class="ov-breakdown__legend">${legend}</div></section>` : '';
-  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check')}${kpi('Emby 连接', 'ov-emby', embyOn ? (cachedEmby ? (embyStatusCache.ok ? '在线' : '离线') : '检测中…') : '未配置', 'film')}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield')}</div>${breakdown}<div class="ov-actions"><span class="ov-actions__label">常用操作</span>${quick}<button class="btn btn-sm" data-nav="backups">创建 / 回滚备份</button></div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
+  const groupFoot = NAV.map(g => `${g.label} ${groupItems(g.id).filter(patchEnabled).length}/${groupItems(g.id).length}`).join(' · ');
+  const kpi = (label, id, value, ic, extra = '', foot = '') => `<div class="ov-kpi"><span class="ov-kpi__label">${icon(ic, 15)}${label}</span><span class="ov-kpi__value" id="${id}">${value}</span>${extra}<span class="ov-kpi__foot" id="${id}-foot">${foot}</span></div>`;
+  const prog = vis.length ? `<progress class="ov-progress" value="${enabled.length}" max="${vis.length}"></progress>` : '';
+  const embyInitFoot = !embyOn ? '在设置中连接 Emby' : (cachedEmby ? (embyStatusCache.ok ? '连接正常，同步就绪' : '连接异常，请检查设置') : '正在探测服务状态…');
+  $('#ov-body').innerHTML = `${alerts ? `<div class="ov-alerts">${alerts}</div>` : ''}${banner}<div class="ov-kpis">${kpi('已开启功能', 'ov-enabled', `${enabled.length} / ${vis.length}`, 'check', prog, esc(groupFoot))}${kpi('Emby 服务', 'ov-emby', embyOn ? (cachedEmby ? (embyStatusCache.ok ? '在线' : '离线') : '检测中…') : '未配置', 'film', '', embyInitFoot)}${kpi('最近备份', 'ov-backup', '<span class="skeleton"></span>', 'shield', '', '自动快照保护中')}</div><div class="ov-actions"><div class="ov-section-head"><span class="ov-section-label">常用操作</span><button type="button" class="btn btn-sm ghost" data-nav="backups">管理备份</button></div>${quick ? `<div class="ov-actions__list">${quick}</div>` : ''}</div><section class="panel"><div class="ov-panel__head"><h3 class="ov-title">最近活动</h3><button type="button" class="btn btn-sm ghost" data-nav="logs">全部日志</button></div><div id="ov-activity"><div class="ov-skeleton"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div></section>`;
   const live = () => seq === overviewSeq && currentView === 'home';
-  const setKpi = (id, text, cls, title = '') => {
+  const setKpi = (id, text, cls, title = '', foot = '') => {
     const el = live() && $(id);
     if (!el) return;
     el.textContent = text;
     if (cls) el.dataset.tone = cls; else delete el.dataset.tone;
     if (title) el.title = title; else el.removeAttribute('title');
+    const fel = $(id + '-foot');
+    if (fel && foot) fel.textContent = foot;
   };
-  if (cachedEmby) setKpi('#ov-emby', embyStatusCache.ok ? '在线' : '离线', embyStatusCache.ok ? 'ok' : 'err');
-  else if (embyOn) api('/api/test/emby', { method: 'POST', body: {} }).then(r => { embyStatusCache = { key: embyKey, ok: Boolean(r.ok), at: Date.now() }; setKpi('#ov-emby', r.ok ? '在线' : '离线', r.ok ? 'ok' : 'err'); }).catch(() => { embyStatusCache = { key: embyKey, ok: false, at: Date.now() }; setKpi('#ov-emby', '离线', 'err'); });
+  if (cachedEmby) setKpi('#ov-emby', embyStatusCache.ok ? '在线' : '离线', embyStatusCache.ok ? 'ok' : 'err', '', embyStatusCache.ok ? '连接正常，同步就绪' : '连接异常，请检查设置');
+  else if (embyOn) api('/api/test/emby', { method: 'POST', body: {} }).then(r => { embyStatusCache = { key: embyKey, ok: Boolean(r.ok), at: Date.now() }; setKpi('#ov-emby', r.ok ? '在线' : '离线', r.ok ? 'ok' : 'err', '', r.ok ? '连接正常，同步就绪' : '连接异常，请检查设置'); }).catch(() => { embyStatusCache = { key: embyKey, ok: false, at: Date.now() }; setKpi('#ov-emby', '离线', 'err', '', '连接异常，请检查设置'); });
   api('/api/backups').then(r => {
-    const latest = (r.backups || []).map(b => b.created_at).filter(Boolean).sort().pop();
-    setKpi('#ov-backup', formatBackupDate(latest), '', latest || '');
+    const list = r.backups || [], active = list.filter(b => b.applied && !b.reverted).length;
+    const latest = list.map(b => b.created_at).filter(Boolean).sort().pop();
+    setKpi('#ov-backup', formatBackupDate(latest), '', latest || '', list.length ? `共 ${list.length} 份快照（${active} 份生效中）` : '启用功能时将自动留存');
   }).catch(() => setKpi('#ov-backup', '—'));
   api('/api/logs?type=app&lines=300').then(r => {
     const rows = [];
     for (const raw of (r.lines || []).slice().reverse()) {
       const m = LOG_RE.exec(String(raw).trim());
       if (!m || m[3] === 'http') continue;
-      const lv = (m[2] || '').toUpperCase();
-      if (lv === 'DEBUG') continue;
-      rows.push(`<div class="ov-act ${lv === 'ERROR' ? 'err' : lv.startsWith('WARN') ? 'warn' : ''}"><time>${esc(m[1].slice(11, 16))}</time><i class="ov-act__dot"></i><span>${esc(m[4])}</span></div>`);
+      const lv = (m[2] || '').toUpperCase(), msg = m[4] || '';
+      if (lv === 'DEBUG' || (lv === 'INFO' && OV_NOISE_RE.test(msg))) continue;
+      rows.push(`<div class="ov-act ${lv === 'ERROR' ? 'err' : lv.startsWith('WARN') ? 'warn' : ''}"><time>${esc(m[1].slice(11, 16))}</time><i class="ov-act__dot"></i><span>${esc(msg)}</span></div>`);
       if (rows.length >= 6) break;
     }
     const el = live() && $('#ov-activity');
-    if (el) el.innerHTML = rows.join('') || '<div class="empty-state"><b>暂无活动</b>开启功能或执行操作后，这里会记录最近发生的事。</div>';
+    if (el) el.innerHTML = rows.join('') || '<div class="empty-state"><b>近期运行平稳</b>暂无新的同步记录或告警，可点击右上角查看全部日志。</div>';
   }).catch(() => { const el = live() && $('#ov-activity'); if (el) el.innerHTML = '<div class="empty-state"><b>日志加载失败</b>可到「日志」页查看原始记录。</div>'; });
 }
 
@@ -198,7 +204,7 @@ function setConfigDirty(dirty) {
   const hint = $('#save-hint');
   if (!hint) return;
   hint.classList.toggle('is-dirty', configDirty);
-  hint.textContent = configDirty ? '有未保存的修改' : '修改后点击保存生效';
+  hint.textContent = configDirty ? '有未保存的修改' : '暂无未保存修改';
 }
 window.addEventListener('beforeunload', (e) => { if (configDirty) { e.preventDefault(); e.returnValue = ''; } });
 

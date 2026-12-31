@@ -31,21 +31,21 @@ const CONFIG_PATCH_DEPS = {
 const FEATURE_UI = {
   'hide-no-avatar-actors': { icon: 'userX', tone: 'indigo', settings: [{ k: 'filter_crew', label: '无头像的幕后人员', type: 'bool', on: '同时隐藏', off: '保留（只隐藏演员）' }] },
   'emby-poster-sync': {
-    icon: 'refresh', tone: 'blue', needsEnabled: true, primary: { act: 'poll', label: '扫描变更' },
+    icon: 'refresh', tone: 'blue', title: 'Emby 海报同步', short: 'Emby 海报', needsEnabled: true, primary: { act: 'poll', label: '扫描变更' },
     ops: [{ act: 'poll', label: '扫描变更' }, { act: 'poll-force', label: '全量重新同步' }, { act: 'diagnose', label: '匹配诊断' }, { act: 'poster-exceptions', label: '同步异常清单', readOnly: true }, { act: 'poster-unlock', label: '解除海报锁定' }],
     settings: [{ k: 'poll_interval', label: '轮询间隔（秒，0 为关闭）', type: 'number' }, { k: 'image_types', label: '同步的图片类型', type: 'array', placeholder: 'Primary,Backdrop,Logo' }],
     note: 'Emby 连接在「设置」中配置。',
   },
   'library-cover-sync': {
-    icon: 'image', tone: 'emerald', needsEnabled: true, primary: { act: 'libcover-sync', label: '立即同步' },
+    icon: 'image', tone: 'emerald', title: '媒体库封面同步', short: '媒体库封面', needsEnabled: true, primary: { act: 'libcover-sync', label: '立即同步' },
     ops: [{ act: 'libcover-sync', label: '立即同步' }, { act: 'libcover-plan', label: '预览匹配' }, { act: 'libcover-restore', label: '还原默认封面' }],
     settings: [{ k: 'library_cover_interval', label: '检查间隔（秒，0 为关闭）', type: 'number' }],
     note: '按库名同步 Emby 封面，连接在「设置」中配置；停用保留已有封面。',
   },
-  'poster-search-all-langs': { icon: 'image', tone: 'teal', note: 'TMDB / Fanart 密钥与代理在「设置」中配置。' },
+  'poster-search-all-langs': { icon: 'image', tone: 'teal', title: '多源海报搜索', note: '支持飞牛原生、TMDB 与 Fanart 三源切换，密钥与代理在「设置」中配置。' },
   'music-artist-cover': {
-    icon: 'portrait', tone: 'blue',
-    primary: (p) => { const n = p.status?.details?.stats?.has_local || 0; return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面` } : null; },
+    icon: 'portrait', tone: 'blue', short: '歌手封面',
+    primary: (p) => { const n = p.status?.details?.stats?.has_local || 0; return n ? { act: 'music-import-local', label: `导入 ${n} 位本地封面`, shortLabel: `导入 ${n} 位` } : null; },
     ops: [
       { act: 'music-import-local', label: '导入歌手封面' }, { act: 'music-force-refresh', label: '重导歌手封面' },
       { act: 'music-import-album-covers', label: '导入专辑封面' }, { act: 'music-force-album-covers', label: '重导专辑封面' },
@@ -56,19 +56,19 @@ const FEATURE_UI = {
       { k: 'save_local_artist_jpg', label: '在线换图写回 artist.jpg', type: 'bool', on: '写回歌手目录', off: '只写飞牛封面库' },
       { k: 'sync_local_album_covers', label: '自动刷新时同步专辑封面', type: 'bool', on: '自动同步（仅独占目录）', off: '仅手动导入' },
     ],
-    note: '歌手封面仅读取 artist.*（避免误读 cover.jpg）；专辑封面按内容哈希优先导入独占专辑目录的 Cover.*/cover.*/folder.*（自动跳过多专辑共享目录与冲突目录）。',
+    note: '歌手封面仅识别 artist.*，不会误读专辑封面；专辑封面优先导入独占目录的 cover / folder 图片，自动跳过共享目录。',
   },
   'music-metadata-sync': {
-    icon: 'tag', tone: 'teal', primary: { act: 'music-metadata-drift', label: '检测差异' },
+    icon: 'tag', tone: 'teal', short: '曲目信息', primary: { act: 'music-metadata-drift', label: '检测差异' },
     ops: [{ act: 'music-metadata-drift', label: '检测元数据差异' }, { act: 'music-fill-missing-years', label: '补齐空缺年份' }, { act: 'music-album-maintenance', label: '整理重复专辑' }, { act: 'lyrics-import-candidates', label: '本地歌词待导入', readOnly: true }],
     note: '开关控制扫描后自动补年份；差异检测、专辑整理与手动补齐随时可用。',
   },
   'music-auto-refresh': {
     icon: 'refresh', tone: 'indigo', settings: [{ k: 'music_auto_refresh_interval', label: '检测间隔（秒，默认 300）', type: 'number', min: 30 }],
-    note: '开启后按间隔检测变更并自动刷新、兜底年份与合并重复专辑，连续失败自动停止。',
+    note: '按设定间隔检测曲库变更，自动刷新标签、补齐年份并合并重复专辑。',
   },
   'music-artist-align': {
-    icon: 'users', tone: 'amber', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
+    icon: 'users', tone: 'amber', short: '歌手净化', tag: { cls: 'warn', text: '改数据库' }, confirmToggle: true,
     primary: (p) => {
       const a = p.status?.details?.align;
       return p.status?.enabled && ((a?.guest_artists_count || 0) > 0 || (a?.pending_tracks_count || 0) > 0 || (a?.fold_combo_enabled && (a?.combo_artists_count || 0) > 0))
@@ -76,7 +76,7 @@ const FEATURE_UI = {
     },
     ops: [{ act: 'music-align-now', label: '立即增量净化' }, { act: 'music-combo-preview', label: '预览合体歌手归并', readOnly: true }],
     settings: [{ k: 'fold_combo_album_artists', label: '合体专辑艺术家归并', type: 'bool', on: '归并到首位主歌手', off: '保留原样（默认）' }],
-    note: '默认仅对齐合唱曲目客串歌手；开启合体归并前可先预览待归并清单（自动保护乐队名），关闭总开关按记录完整还原。',
+    note: '默认仅净化合唱客串歌手；开启合体归并前可先预览清单（自动保护乐队名），关闭总开关即可完整还原。',
   },
   'docker-icon-manager': {
     icon: 'docker', tone: 'blue', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },
