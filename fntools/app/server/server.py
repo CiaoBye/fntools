@@ -184,7 +184,7 @@ _DEADLINES = _RequestDeadlines()
 PREVIEW_CONCURRENCY = 4
 _PREVIEW_SLOTS = threading.BoundedSemaphore(PREVIEW_CONCURRENCY)
 _LOCAL_PREVIEW_SLOTS = threading.BoundedSemaphore(16)
-_LOCAL_PREVIEW_PATHS = {"/api/docker-icon", "/api/music-cover"}
+_LOCAL_PREVIEW_PATHS = {"/api/docker-icon"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -201,12 +201,12 @@ class Handler(BaseHTTPRequestHandler):
     COMPOSE_MAP_PATH = "/api/patch-custom/compose-icons/map"
     PUBLIC_GET_API_PATHS = {
         "/api/health", "/api/auth/status", "/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview",
-        "/api/docker-icon", "/api/music-cover", "/api/patch-custom/music-year-review/report",
+        "/api/docker-icon",
         "/api/patch-custom/compose-icons/script.js",
         "/api/patch-custom/music-artist-enhancer/script.js", "/api/patch-custom/music-artist-enhancer/fnmusic_enhancer.js",
     }
     PUBLIC_API_PATHS = PUBLIC_GET_API_PATHS | {"/api/auth/session"}
-    PREVIEW_PATHS = {"/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview", "/api/docker-icon", "/api/music-cover"}
+    PREVIEW_PATHS = {"/api/tmdb-preview", "/api/fn-preview", "/api/fanart-preview", "/api/docker-icon"}
     MUSIC_PREFIX = "/api/patch-custom/music-artist-enhancer/"
     MUSIC_CORS_SUBPATHS = {
         "artists", "status", "search-online", "settings", "missing-years", "ingest-watermark",

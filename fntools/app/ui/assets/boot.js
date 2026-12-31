@@ -209,7 +209,7 @@ $('#btn-upd-apply')?.addEventListener('click', async (e) => {
   if (!target) return;
   const ok = await askConfirm({
     title: `升级到 FnTools v${target}`, desc: `将从 GitHub 下载 v${target} 安装包并校验 SHA-256 后自动安装。`,
-    list: ['现有配置、备份与音乐年度听歌数据会完整保留', '安装过程中服务会短暂重启约 15 秒，完成后页面自动刷新'],
+    list: ['现有配置、备份与补丁启用状态会完整保留', '安装过程中服务会短暂重启约 15 秒，完成后页面自动刷新'],
     confirmText: '开始升级', cancelText: '暂不升级',
   });
   if (!ok) return;

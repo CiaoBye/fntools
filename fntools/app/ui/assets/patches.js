@@ -5,7 +5,7 @@ const NAV_GROUPS = [
 ];
 const KNOWN_GROUPS = {
   'hide-no-avatar-actors': 'media', 'emby-poster-sync': 'media', 'library-cover-sync': 'media', 'poster-search-all-langs': 'media',
-  'music-artist-cover': 'music', 'music-metadata-sync': 'music', 'music-artist-align': 'music', 'music-auto-refresh': 'music', 'music-year-review': 'music',
+  'music-artist-cover': 'music', 'music-metadata-sync': 'music', 'music-artist-align': 'music', 'music-auto-refresh': 'music',
   'docker-icon-manager': 'docker', 'fnos-app-icons': 'docker', 'compose-icons': 'docker',
 };
 const patchGroupOf = (p) => p.meta.group || KNOWN_GROUPS[p.meta.id] || 'other';
@@ -77,11 +77,6 @@ const FEATURE_UI = {
     ops: [{ act: 'music-align-now', label: '立即增量净化' }, { act: 'music-combo-preview', label: '预览合体歌手归并', readOnly: true }],
     settings: [{ k: 'fold_combo_album_artists', label: '合体专辑艺术家归并', type: 'bool', on: '归并到首位主歌手', off: '保留原样（默认）' }],
     note: '默认仅对齐合唱曲目客串歌手；开启合体归并前可先预览待归并清单（自动保护乐队名），关闭总开关按记录完整还原。',
-  },
-  'music-year-review': {
-    icon: 'music', primary: { act: 'music-year-review-open', label: '打开年度总结' },
-    ops: [{ act: 'music-year-review-open', label: '打开年度总结', readOnly: true }, { act: 'music-year-review-collect', label: '立即采集播放' }, { act: 'music-year-review-reset', label: '清空统计记录' }],
-    note: '开关控制后台只读增量采集（全端覆盖且不改音乐库）；打开报告免密直看，支持封面流光 / 液态玻璃 / 胶片四格 / 天青开片四套风格与自适应 iPhone 尺寸海报导出。',
   },
   'docker-icon-manager': {
     icon: 'docker', title: '镜像与容器图标', needsEnabled: true, primary: { act: 'docker-manage', label: '管理图标' },

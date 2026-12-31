@@ -93,16 +93,6 @@ def handle_docker_icon(h: Any, query: dict, srv: Any) -> None:
     h._send(200, content, "image/png", extra={"Cache-Control": "no-cache" if no_cache else "private, max-age=86400"})
 
 
-def handle_music_cover(h: Any, query: dict, srv: Any) -> None:
-    kind, guid = str(query.get("kind") or "album").strip(), str(query.get("guid") or "").strip()
-    p = _patch.get("music-year-review")
-    res = p.cover_bytes(kind, guid) if (p is not None and hasattr(p, "cover_bytes")) else None
-    if not res:
-        return h.json(404, {"error": "封面不存在"})
-    content, mime = res
-    h._send(200, content, mime, extra={"Cache-Control": "private, max-age=86400"})
-
-
 def handle_health(h: Any, query: dict, srv: Any) -> None:
     need, disk = env.version_drift()
     if need:
@@ -363,7 +353,6 @@ def handle_webhook(h: Any, method: str, path: str, srv: Any) -> None:
 _EXACT_ROUTES: dict[tuple[str, str], Any] = {
     ("GET", "/api/auth/status"): handle_auth_status, ("POST", "/api/auth/session"): handle_auth_session,
     ("POST", "/api/auth/logout"): handle_auth_logout, ("GET", "/api/docker-icon"): handle_docker_icon,
-    ("GET", "/api/music-cover"): handle_music_cover,
     ("GET", "/api/health"): handle_health, ("POST", "/api/restart"): handle_restart,
     ("GET", "/api/env"): handle_env, ("GET", "/api/version"): handle_version,
     ("GET", "/api/update/status"): handle_update_status, ("POST", "/api/update/check"): handle_update_check,

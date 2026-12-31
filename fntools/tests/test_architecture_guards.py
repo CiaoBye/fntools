@@ -410,7 +410,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
         if index_lines > 450:
             violations.append(f"app/ui/index.html 达 {index_lines} 行，超过薄入口上限 450 行")
 
-        for path in sorted([*ASSETS_DIR.iterdir(), *(UI_DIR / "year-review").iterdir()]):
+        for path in sorted(ASSETS_DIR.iterdir()):
             if not path.is_file() or path.suffix not in (".css", ".js"):
                 continue
             rel = path.relative_to(UI_DIR).as_posix()
@@ -515,7 +515,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
 
         node = shutil.which("node")
         if node:
-            js_files = sorted([*ASSETS_DIR.glob("*.js"), *(UI_DIR / "year-review").glob("*.js"), UI_DIR / "music_enhancer.js"])
+            js_files = sorted([*ASSETS_DIR.glob("*.js"), UI_DIR / "music_enhancer.js"])
             for js in js_files:
                 proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"node --check {js.relative_to(UI_DIR)} 失败:\n{proc.stderr}")
@@ -524,7 +524,7 @@ class ArchitectureGuardsTest(unittest.TestCase):
         """静态样式一律写进 CSS 类；index.html 与各脚本禁止新增内联 style，图标工作台的存量棘轮只减不增。"""
         pattern = re.compile(r'style="|\.style\.|cssText')
         ceilings = {"index.html": 0, "assets/icon-workbench.js": 0}
-        targets = [UI_DIR / "index.html", UI_DIR / "year-review" / "index.html", *sorted(ASSETS_DIR.glob("*.js")), *sorted((UI_DIR / "year-review").glob("*.js"))]
+        targets = [UI_DIR / "index.html", *sorted(ASSETS_DIR.glob("*.js"))]
         violations = []
         for path in targets:
             rel = path.relative_to(UI_DIR).as_posix()
