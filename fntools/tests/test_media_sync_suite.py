@@ -48,6 +48,7 @@ class MediaClientContractTests(unittest.TestCase):
             self.assertTrue(r1.ok)
             self.assertIn(b'name="image_type"\r\n\r\nposter\r\n', captured[-1][2])
             self.assertEqual(captured[-1][1]["x-trim-client"], "web")
+            self.assertEqual(captured[-1][1]["x-trim-client-version"], "17914")
             self.assertIn("sign=", captured[-1][1]["authx"])
 
             r2 = cli.image_from_cloud(guid="g1", category="movie", photo_type="Primary")
@@ -177,6 +178,22 @@ class MediaSyncAndPatchesTests(unittest.TestCase):
             r2 = patch.disable(p)
             self.assertTrue(r2.ok, r2.message)
             self.assertEqual(gzip.decompress(bundle.read_bytes()).decode("utf-8"), orig_js)
+
+            # 飞牛影视 0.10.0：纯文本（非 gzip）bundle + FU_ANCHOR / React K 往返与还原
+            bundle.unlink()
+            plain_bundle = assets / "main-0100.js"
+            orig_0100 = f'var N={{Director:"Director"}};{hide_no_avatar_actors.FU_ANCHOR}a=u();return n}}'
+            plain_bundle.write_text(orig_0100, encoding="utf-8")
+            r3 = patch.enable(p)
+            self.assertTrue(r3.ok, r3.message)
+            injected = plain_bundle.read_text(encoding="utf-8")
+            self.assertIn("(0,K.useMemo)", injected)
+            self.assertIn("p?.job===N?.Director", injected)
+            self.assertTrue(p.verify(patch.build_ctx(p, with_backup=False))[0])
+            r4 = patch.disable(p)
+            self.assertTrue(r4.ok, r4.message)
+            self.assertEqual(plain_bundle.read_text(encoding="utf-8"), orig_0100)
+            self.assertTrue(p.residue_free(patch.build_ctx(p, with_backup=False)))
 
 
 if __name__ == "__main__":

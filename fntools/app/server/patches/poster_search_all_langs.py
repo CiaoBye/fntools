@@ -80,6 +80,11 @@ POSTER_VARIANTS = (
      "state": '[a,o]=(0,W.useState)(null),{loading:s,data:c,error:u,run:d}=Er(async e=>',
      "refresh": 'f=F(()=>{d(fee(2,5)*100)})', "content": 'children:[h&&(0,G.jsx)(jV,{photoType:n.photo_type}),',
      "api": "R", "react": "W", "runner": "Er", "timer": "fee", "jsx": "G", "title": "jV", "toast": "Fe", "preview_fn": "JE", "cb": "F"},
+    {"source": '(await L.image.getFromCloud(n)).data):{images:[]}', "preview": 'src:QE(d),loader:',
+     "confirm": 'm=F(()=>{if(p){b.info(i(`modals.searchImage.selectRequired`));return}r(a),e()})',
+     "state": '[a,o]=(0,K.useState)(null),{loading:s,data:c,error:u,run:d}=er(async e=>',
+     "refresh": 'f=F(()=>{d(uee(2,5)*100)})', "content": 'children:[h&&(0,q.jsx)(lH,{photoType:n.photo_type}),',
+     "api": "L", "react": "K", "runner": "er", "timer": "uee", "jsx": "q", "title": "lH", "toast": "b", "preview_fn": "QE", "cb": "F"},
 )
 
 
@@ -110,7 +115,7 @@ def restore_poster_search_injections(text: str) -> tuple[str, int]:
         clean, count = clean[:p_start] + variant["source"] + clean[p_end + len('.data):{images:[]}'):], count + 1
     clean, n_leg = re.subn(r'children:\[\(0,J\.jsxs\)\("div",\{className:"flex gap-2 mb-4",children:\[.*?\]\.map\(.*?key\)\)\}\),h&&\(0,J\.jsx\)\(yV,\{photoType:n\.photo_type\}\),', ORIGINAL_CONTENT, clean, flags=re.DOTALL)
     count += n_leg
-    for cur in POSTER_VARIANTS:
+    for cur in ([variant] if variant else POSTER_VARIANTS):
         clean, n_v7 = re.subn(rf'children:\[\(0,{cur["jsx"]}\.jsxs\)\("div",{{className:"fntools-poster-bar",children:\[.*?\)\)\}}\)\]\}}\),', cur["content"], clean, flags=re.DOTALL)
         count += n_v7
     clean, n = re.subn(r'm=(?:z|F)\(async\(\)=>\{/\*FnTools:poster-import:[^*]+\*/.*?r\(selected\),e\(\)\}\)', variant["confirm"] if variant else ORIGINAL_CONFIRM, clean, flags=re.DOTALL)

@@ -12,10 +12,11 @@ MARKER = "/*FnTools:hide-no-avatar-actors:v2*/"
 BH_ANCHOR = "BH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
 UH_ANCHOR = "UH=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
 RU_ANCHOR = "rU=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
-ACTOR_ANCHORS = ((BH_ANCHOR, "q"), (UH_ANCHOR, "G"), (RU_ANCHOR, "W"))
+FU_ANCHOR = "FU=({parentClassName:e,routeType:t,persons:n=[],titleVisible:r=!0})=>{let{t:i}=l(),"
+ACTOR_ANCHORS = ((BH_ANCHOR, "q"), (UH_ANCHOR, "G"), (RU_ANCHOR, "W"), (FU_ANCHOR, "K"))
 MEDIA_ASSETS_DEFAULT = js_bundle.MEDIA_ASSETS_DEFAULT
 _LEGACY_INJECTION = re.compile(
-    r";/\*FnTools:hide-no-avatar-actors:[^*]+\*/n=\(0,(?:q|G|W)\.useMemo\)\(\(\)=>\{let c=(?:true|false);return\(n\|\|\[\]\)\.filter\(p=>\{.*?\}\)\},\[n\]\);let ",
+    r";/\*FnTools:hide-no-avatar-actors:[^*]+\*/n=\(0,(?:q|G|W|K)\.useMemo\)\(\(\)=>\{let c=(?:true|false);return\(n\|\|\[\]\)\.filter\(p=>\{.*?\}\)\},\[n\]\);let ",
     re.DOTALL,
 )
 
@@ -26,7 +27,7 @@ def make_filter_code(filter_crew: bool, react: str = "q") -> str:
         f";{MARKER}n=(0,{react}.useMemo)(()=>{{let c={fc};return(n||[]).filter(p=>"
         '{let s=String(p?.profilePath||p?.profile_path||"").trim();'
         'let f=s.includes("13aMSYBX")||s.includes("Aqon0a2");let h=Boolean(s&&!f);'
-        'let d=(p?.job==="Director"||p?.job==="导演"||(typeof ln!=="undefined"&&p?.job===ln?.Director)||(typeof ze!=="undefined"&&p?.job===ze?.Director)||String(p?.job||"").toLowerCase()==="director");'
+        'let d=(p?.job==="Director"||p?.job==="导演"||(typeof ln!=="undefined"&&p?.job===ln?.Director)||(typeof ze!=="undefined"&&p?.job===ze?.Director)||(typeof N!=="undefined"&&p?.job===N?.Director)||String(p?.job||"").toLowerCase()==="director");'
         "return h||(!c&&d)})},[n]);let "
     )
 

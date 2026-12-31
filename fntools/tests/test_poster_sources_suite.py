@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _helpers as H  # noqa: E402
 
 from clients.fanart import FanartClient, FanartError  # noqa: E402
-from clients.fn_cloud import FnCloudClient, FnCloudError, _OFFICIAL_CLIENT_ID, _OFFICIAL_MATERIAL, check_binary_compatibility  # noqa: E402
+from clients.fn_cloud import AUDITED_SHA256S, FnCloudClient, FnCloudError, _OFFICIAL_CLIENT_ID, _OFFICIAL_MATERIAL, check_binary_compatibility  # noqa: E402
 from clients.tmdb import TmdbClient, TmdbError  # noqa: E402
 from core import patch, store  # noqa: E402
 from patches import poster_search_all_langs  # noqa: E402
@@ -88,6 +88,8 @@ class PosterSourcesTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(creds, (_OFFICIAL_CLIENT_ID, _OFFICIAL_MATERIAL))
         self.assertFalse(check_binary_compatibility(b"not-an-elf")[0])
+        self.assertIn("0.10.0", AUDITED_SHA256S)
+        self.assertEqual(len(AUDITED_SHA256S["0.10.0"]), 64)
 
         # CDN 重定向严格白名单
         good = "https://media-static.fnnas.com/t/p/original/abc123.jpg?x-oss-process=image/resize,w_500"
@@ -126,6 +128,34 @@ class PosterSourcesTests(unittest.TestCase):
             res = patch.enable(p)
             self.assertFalse(res.ok)
             self.assertEqual(bundle.read_text(encoding="utf-8"), orig)
+
+            # 飞牛影视 0.10.0 完整 6 锚点（非 gzip 纯文本）支持启用、校验、切源与无损还原
+            v0100 = poster_search_all_langs.POSTER_VARIANTS[-1]
+            orig_0100 = (
+                f'uH=(n,d)=>({{className:"a",{v0100["preview"]}x}}),'
+                f'fH=({{destroyModal:e,selectedHashPath:t,params:n,onConfirm:r}})=>{{let{{t:i}}=l(),'
+                f'{v0100["state"]}n.guid?(e&&await vt(e),{v0100["source"]}),'
+                f'{v0100["refresh"]},p=!!(s||u||!a),{v0100["confirm"]},h=!0;'
+                f'return(0,q.jsxs)(H.Content,{{{v0100["content"]}(0,q.jsx)(dH,{{}})}})}}'
+            )
+            bundle.write_text(orig_0100, encoding="utf-8")
+            st0 = p.check(patch.build_ctx(p, with_backup=False))
+            self.assertTrue(st0.available and not st0.enabled, st0.message)
+            r_en = patch.enable(p)
+            self.assertTrue(r_en.ok, r_en.message)
+            injected = bundle.read_text(encoding="utf-8")
+            self.assertIn(poster_search_all_langs.IMAGE_MARKER, injected)
+            self.assertIn(poster_search_all_langs.IMPORT_MARKER, injected)
+            self.assertIn('src:n.fntools_preview||QE(d),loader:', injected)
+            self.assertTrue(p.verify(patch.build_ctx(p, with_backup=False))[0])
+            # 脱离备份也应能通过源码还原器精确复原，且 patch.disable 完整还原无残留
+            restored, r_cnt = poster_search_all_langs.restore_poster_search_injections(injected)
+            self.assertEqual(restored, orig_0100)
+            self.assertGreater(r_cnt, 0)
+            r_dis = patch.disable(p)
+            self.assertTrue(r_dis.ok, r_dis.message)
+            self.assertEqual(bundle.read_text(encoding="utf-8"), orig_0100)
+            self.assertTrue(p.residue_free(patch.build_ctx(p, with_backup=False)))
 
 
 if __name__ == "__main__":

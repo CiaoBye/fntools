@@ -26,7 +26,7 @@ _OBFUSCATED_KEY = bytes([
 ])
 SIGN_API_KEY = bytes(b ^ 169 for b in _OBFUSCATED_KEY).decode("utf-8")
 API_BASE, API_BASE_V2 = "/v/api/v1", "/v/api/v2"
-CLIENT_HEADERS = {"X-Trim-Client": "web", "X-Trim-Client-Version": "640"}
+CLIENT_HEADERS = {"X-Trim-Client": "web", "X-Trim-Client-Version": "17914"}
 MEDIA_UPLOAD_MAX_BYTES = 5_000_000
 
 
